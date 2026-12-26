@@ -217,20 +217,19 @@ The wheel pulls the exact `torch` release it was built against. Common problems 
 <details>
 <summary><b>Google Cloud</b>: a ready VM image</summary>
 
-**Needs:** a Google Cloud project with GPU quota and the `gcloud` CLI. The public image family `qix` in project
-`iturai-qix-images` holds the driver, Docker and the qix container. It starts qix at boot.
+**Needs:** a Google Cloud project with GPU quota. The public image family `qix` in project `iturai-qix-images` holds
+the driver, Docker and the qix container. It starts qix at boot.
 
-```bash
-gcloud compute instances create qix-1 --zone us-central1-a --machine-type g2-standard-8 \
-  --image-family qix --image-project iturai-qix-images --boot-disk-size 200GB \
-  --maintenance-policy TERMINATE --metadata user-data=QIX_MODEL=Qwen/Qwen2.5-7B-Instruct
+In the Google Cloud console, open Compute Engine > VM instances > Create instance and set:
 
-# wait for the "qix: READY" line on the serial console (2 to 3 minutes for a small model)
-gcloud compute instances get-serial-port-output qix-1 --zone us-central1-a | grep 'qix:'
+- Machine type: `g2-standard-8`, which has one L4.
+- Boot disk: Custom images, project `iturai-qix-images`, image family `qix`, size 150 GB or more.
+- Availability policy: on host maintenance, terminate.
+- Metadata: key `user-data`, value `QIX_MODEL=Qwen/Qwen2.5-7B-Instruct`.
 
-# qix listens on the VM's 127.0.0.1; reach it through an SSH tunnel
-gcloud compute ssh qix-1 --zone us-central1-a -- -L 8000:localhost:8000
-```
+The serial console (VM instance details > Logs > Serial port 1) prints a line that starts with `qix: READY` once the
+model has loaded, 2 to 3 minutes for a small model. qix listens on the VM's `127.0.0.1:8000`; reach it through an SSH
+tunnel: `ssh -L 8000:127.0.0.1:8000 <user>@<external IP>`.
 
 `g2-standard-8` has one L4. When a zone has no L4 left, try another zone. Settings:
 [docs/user/cloud-images.md](https://github.com/Iturainfra/qix/blob/main/docs/user/cloud-images.md). An AWS AMI and an Azure
