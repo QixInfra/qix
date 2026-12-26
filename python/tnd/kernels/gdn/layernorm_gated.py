@@ -12,11 +12,15 @@
 # Vendored by TND from fla-org/flash-linear-attention at commit
 # fd2b6e4b8888727b9b75a5bf68cdcdd8703711f5, file fla/modules/norm/layernorm_gated.py. Forward
 # only: the backward kernel, the autograd function and the nn.Modules are dropped; `rmsnorm_gated`
-# is a thin forward entry over `layer_norm_fwd`. This kernel is not autotuned upstream.
+# is a thin forward entry over `layer_norm_fwd`. This kernel is not autotuned upstream. Modified
+# (2026-12-24): a program normalises `ROWS` rows instead of one, with rows and warps from
+# `configs.layer_norm_group`.
 
 import torch
 import triton
 import triton.language as tl
+
+from tnd.kernels.gdn import configs
 
 
 @triton.heuristics({"HAS_BIAS": lambda args: args["b"] is not None, "HAS_GATE": lambda args: args["g"] is not None})
@@ -36,17 +40,25 @@ def layer_norm_fwd_kernel_group(
     D,
     eps,
     BD: tl.constexpr,
+    ROWS: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     HAS_GATE: tl.constexpr,
     NORM_BEFORE_GATE: tl.constexpr,
     IS_RMS_NORM: tl.constexpr,
 ):
+    # TND: one program normalises ROWS rows of group i_g (upstream: one row), so a 128-wide row
+    # does not run as a one-warp program of its own (`configs.layer_norm_group`).
     i_t = tl.program_id(0).to(tl.int64)
     i_g = tl.program_id(1).to(tl.int64)
-    x += i_t * stride_x_row + i_g * D
-    y += i_t * stride_y_row + i_g * D
+    o_r = i_t * ROWS + tl.arange(0, ROWS)
+    m_r = o_r < T
+    o_d = tl.arange(0, BD)
+    m_d = o_d < D
+    m = m_r[:, None] & m_d[None, :]
+    x += i_g * D
+    y += i_g * D
     if HAS_GATE:
-        g += i_t * stride_g_row + i_g * D
+        g += i_g * D
     if not IS_RMS_NORM:
         mean += i_g * T
     rstd += i_g * T
@@ -54,33 +66,33 @@ def layer_norm_fwd_kernel_group(
     if HAS_BIAS:
         b += i_g * D
 
-    o_d = tl.arange(0, BD)
-    b_x = tl.load(x + o_d, mask=o_d < D, other=0.).to(tl.float32)
+    b_x = tl.load(x + o_r[:, None] * stride_x_row + o_d[None, :], mask=m, other=0.).to(tl.float32)
+    if HAS_GATE:
+        p_g = g + o_r[:, None] * stride_g_row + o_d[None, :]
     if HAS_GATE and not NORM_BEFORE_GATE:
-        b_g = tl.load(g + o_d, mask=o_d < D, other=0.).to(tl.float32)
+        b_g = tl.load(p_g, mask=m, other=0.).to(tl.float32)
         b_x *= b_g * tl.sigmoid(b_g)
     if not IS_RMS_NORM:
-        b_mean = tl.sum(b_x, axis=0) / D
-        tl.store(mean + i_t, b_mean)
-        b_xbar = tl.where(o_d < D, b_x - b_mean, 0.)
-        b_var = tl.sum(b_xbar * b_xbar, axis=0) / D
+        b_mean = tl.sum(b_x, axis=1) / D
+        tl.store(mean + o_r, b_mean, mask=m_r)
+        b_xbar = tl.where(m, b_x - b_mean[:, None], 0.)
+        b_var = tl.sum(b_xbar * b_xbar, axis=1) / D
     else:
-        b_xbar = tl.where(o_d < D, b_x, 0.)
-        b_var = tl.sum(b_xbar * b_xbar, axis=0) / D
+        b_xbar = tl.where(m, b_x, 0.)
+        b_var = tl.sum(b_xbar * b_xbar, axis=1) / D
     b_rstd = 1 / tl.sqrt(b_var + eps)
-    tl.store(rstd + i_t, b_rstd)
+    tl.store(rstd + o_r, b_rstd, mask=m_r)
 
-    m_d = o_d < D
     b_w = tl.load(w + o_d, mask=m_d).to(tl.float32)
     if HAS_BIAS:
         b_b = tl.load(b + o_d, mask=m_d).to(tl.float32)
-    b_xhat = (b_x - b_mean) * b_rstd if not IS_RMS_NORM else b_x * b_rstd
-    b_y = b_xhat * b_w + b_b if HAS_BIAS else b_xhat * b_w
+    b_xhat = (b_x - b_mean[:, None]) * b_rstd[:, None] if not IS_RMS_NORM else b_x * b_rstd[:, None]
+    b_y = b_xhat * b_w[None, :] + b_b[None, :] if HAS_BIAS else b_xhat * b_w[None, :]
     if HAS_GATE and NORM_BEFORE_GATE:
-        b_g = tl.load(g + o_d, mask=m_d).to(tl.float32)
+        b_g = tl.load(p_g, mask=m, other=0.).to(tl.float32)
         b_y *= b_g * tl.sigmoid(b_g)
 
-    tl.store(y + o_d, b_y, mask=m_d)
+    tl.store(y + o_r[:, None] * stride_y_row + o_d[None, :], b_y, mask=m)
 
 
 def layer_norm_fwd(
@@ -121,8 +133,10 @@ def layer_norm_fwd(
     BD = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
     if group_size > BD:
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
-    num_warps = min(max(BD // 256, 1), 8)
-    grid = (T, G)
+    cfg = configs.layer_norm_group(x.device, BD)
+    grid = (triton.cdiv(T, cfg['ROWS']), G)
+    if grid[0] == 0:
+        return out, mean, rstd
     layer_norm_fwd_kernel_group[grid](
         x=x,
         y=out,
@@ -140,7 +154,7 @@ def layer_norm_fwd(
         BD=BD,
         NORM_BEFORE_GATE=norm_before_gate,
         IS_RMS_NORM=is_rms_norm,
-        num_warps=num_warps,
+        **cfg,
     )
     return out, mean, rstd
 

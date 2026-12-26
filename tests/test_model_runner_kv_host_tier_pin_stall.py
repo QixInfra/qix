@@ -32,6 +32,8 @@ def test_fault_in_runs_in_short_slices_without_hugepage_advice(monkeypatch):
             return 0
 
     monkeypatch.setattr(kvh, "_libc", lambda: Lib())
+    # Linux's value. macOS has none: `_prefault` then takes the memset path, and this fake address (0) segfaults Python.
+    monkeypatch.setattr(kvh, "_MADV_POPULATE_WRITE", 23)
     two = 2 << 20
     assert kvh._prefault(0, 10 << 20, two) == "populate"
     assert [c[1] for c in calls] == [two] * 5

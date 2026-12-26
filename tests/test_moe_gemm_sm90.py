@@ -31,16 +31,32 @@ def _code(path: str) -> str:
     return "\n".join(l.split("//", 1)[0] for l in (REPO / path).read_text(encoding="utf-8").splitlines())
 
 
-def test_load_transform_pads_to_128_and_folds_the_scale_bytes():
-    """gpt-oss's 2880 pads to 2944; every scale byte lands where the collective reads it."""
+def test_load_transform_keeps_the_weights_extents_and_folds_the_scale_bytes(monkeypatch):
+    """gpt-oss's 2880 is stored as 2880: only the scales pad to the kernel's 2944. The weights
+    padded to 2944 (the layout before 2026-12-24, 1.69 GiB more for gpt-oss-120b) are the same
+    bytes plus zero edges, which is what TMA reads past the stored extents."""
+    monkeypatch.delenv("TND_MOE_SM90_DECODE_VARIANT", raising=False)
+    monkeypatch.delenv("TND_MOE_SM90_WEIGHT_LAYOUT", raising=False)
     E, N, K = 2, 2880, 2880
     w = torch.randint(0, 256, (E, N, K // 2), dtype=torch.uint8)
-    s = torch.randint(0, 256, (E, N, K // 32), dtype=torch.uint8)
+    s = torch.randint(0, moe_gemm.SM90_SCALE_MAX + 1, (E, N, K // 32), dtype=torch.uint8)
     wp, folded = moe_gemm.prepare_mxfp4_for_sm90(w, s)
-    assert wp.shape == (E, 2944, 2944 // 2) and folded.shape == (E, 2944 // 64, 2944 // 128, 256)
+    assert wp.shape == (E, N, K // 2) and folded.shape == (E, 2944 // 64, 2944 // 128, 256)
+    assert moe_gemm.sm90_stored_shape(N, K) == (2880, 2880, 2944, 2944)
+    assert moe_gemm.sm90_stored_shape(5760, K) == (5760, 2880, 5760, 2944)
+    assert moe_gemm.sm90_stored_shape(100, 96) == (112, 128, 128, 128)   # whole 16 x 64 word blocks
+    assert (moe_gemm.sm90_pad_bytes(5760, K), moe_gemm.sm90_pad_bytes(N, K)) == (11520, 11648)
     assert wp.is_contiguous() and folded.is_contiguous() and folded.dtype == torch.uint8
-    assert torch.equal(moe_gemm.deinterleave_mxfp4_for_sm90(wp)[:, :N, :K // 2], w)  # kernel word order
-    assert not wp[:, N:].any() and not wp[:, :, K // 2:].any()          # padding is +0.0
+    assert torch.equal(moe_gemm.deinterleave_mxfp4_for_sm90(wp), w)     # kernel word order
+    monkeypatch.setenv("TND_MOE_SM90_WEIGHT_LAYOUT", "tile")            # the A/B arm: padded weights
+    tile_w, tile_s = moe_gemm.prepare_mxfp4_for_sm90(w, s)
+    assert tile_w.shape == (E, 2944, 2944 // 2) and torch.equal(tile_s, folded)
+    assert torch.equal(tile_w[:, :N, :K // 2], wp)                      # the same bytes ...
+    assert not tile_w[:, N:].any() and not tile_w[:, :, K // 2:].any()  # ... plus zero edges
+    assert moe_gemm.sm90_pad_bytes(5760, K) + moe_gemm.sm90_pad_bytes(N, K) == 195840 + 198016
+    with pytest.raises(ValueError, match="stored, tile"):
+        moe_gemm.sm90_weight_layout("padded")
+    monkeypatch.delenv("TND_MOE_SM90_WEIGHT_LAYOUT")
     unfolded = moe_gemm.unfold_mxfp4_scales_for_sm90(folded)
     assert torch.equal(unfolded[:, :N, :K // 32], s)                   # bytes moved, not converted
     assert (unfolded[:, N:] == moe_gemm.SCALE_ONE).all()
@@ -100,11 +116,14 @@ def emulate_w4a16(x, packed, scales, offsets, out_features):
     the 4-bit tile as bf16, then `tCrA_load_4b_layout`), and output v of the converter is MMA
     A-fragment value v: row `t1 + 8*v1`, column `16*(4c + r) + 2*t0 + v0 + 8*v2`
     (`ALayout_64x16`). Scale: fold block `m64 * (K/128) + k128`, byte `(n%16)*16 + (n%64)/16*4 + g`
-    (the load loop and `SmemLayoutWeightScaleExpanded`), value `bits(byte << 23)`. x is
-    zero-filled past its width (TMA), accumulation is fp32, output bf16.
+    (the load loop and `SmemLayoutWeightScaleExpanded`), value `bits(byte << 23)`. The kernel
+    walks whole tiles over the scales' N and K. x is zero-filled past its width and the weights
+    past their stored rows and K (TMA: `prepare_groups` gives each descriptor the stored
+    extents). Accumulation is fp32, output bf16.
     """
-    E, n_pad, half_k = packed.shape
-    k_pad = 2 * half_k
+    E, w_rows, half_k = packed.shape
+    n_pad, k_pad = scales.shape[1] * 64, scales.shape[2] * 128
+    packed = torch.nn.functional.pad(packed, (0, k_pad // 2 - half_k, 0, n_pad - w_rows))
     xp = torch.nn.functional.pad(x, (0, k_pad - x.shape[1])).float()
     n = torch.arange(n_pad).unsqueeze(1)
     k = torch.arange(k_pad).unsqueeze(0)
@@ -133,8 +152,8 @@ def emulate_w4a16(x, packed, scales, offsets, out_features):
 
 
 @pytest.mark.parametrize("interleaved_gate_up,n,k,rows", [
-    (True, 5760, 2880, [0, 1, 6]),       # gate_up: K pads 2880 -> 2944; an empty and a 1-row expert
-    (False, 2880, 2880, [2, 0, 1, 3]),   # down: N and K both pad to 2944
+    (True, 5760, 2880, [0, 1, 6]),       # gate_up: the kernel's K is 2944; an empty and a 1-row expert
+    (False, 2880, 2880, [2, 0, 1, 3]),   # down: the kernel's N and K are both 2944
 ])
 def test_the_stored_stack_decodes_through_the_kernel_to_the_oracle(interleaved_gate_up, n, k, rows):
     """gpt-oss-120b on an H100 (a benchmark run on 2026-11-21) answered every probe with one repeated
@@ -199,28 +218,120 @@ def test_the_vendored_collective_is_recorded_and_unmodified_apache_2():
 
 
 def test_the_token_tile_follows_rows_per_expert_and_mirrors_the_kernel():
-    """Decode batches keep the 16-token kernel; prefill-sized calls take the 64-token one.
+    """Small steps run the 16-token kernel, prompt steps the 64- or the 128-token one.
 
-    The Python mirror must name the tiles the TU instantiates and state the TU's comparison, or a
-    benchmark sized around the switch measures the wrong kernel.
-    """
+    The Python mirror must name the tiles the TU instantiates and state the TU's comparisons, or a
+    benchmark sized around a switch measures the wrong kernel. The scratch function and the launch
+    must name the same kernel per tile, and both prompt kernels fold the scale before the MMA."""
     tu = _code("csrc/quant/moe/moe_gemm_sm90.cu")
-    shape = r" = cute::Shape<cute::_(\d+), cute::_(\d+), cute::_(\d+)>"
-    decode = re.search(r"Sm90MoeTile" + shape, tu)
-    prefill = re.search(r"Sm90MoePrefillTile" + shape, tu)
-    assert decode and prefill, "the TU must name both tiles"
-    assert int(decode.group(2)) == moe_gemm.SM90_DECODE_TOKEN_TILE
-    assert int(prefill.group(2)) == moe_gemm.SM90_PREFILL_TOKEN_TILE
-    # Same weight-row and K tile: one scale fold layout and one N padding serve both kernels.
-    assert (decode.group(1), decode.group(3)) == (prefill.group(1), prefill.group(3)) == ("128", "128")
-    assert "2 * rows >= static_cast<int64_t>(kPrefillTokenTile) * num_experts" in tu
+    want = {"Sm90MoeTile": moe_gemm.SM90_DECODE_TOKEN_TILE,
+            "Sm90MoePrefillTile": moe_gemm.SM90_PREFILL_TOKEN_TILE,
+            "Sm90MoePrefill128Tile": moe_gemm.SM90_WIDE_PREFILL_TOKEN_TILE}
+    for name, tokens in want.items():
+        # Same weight-row and K tile: one scale fold layout and one N padding serve every kernel.
+        assert f"using {name} = cute::Shape<cute::_128, cute::_{tokens}, cute::_128>" in tu, name
+    assert "if (rows <= static_cast<int64_t>(kDecodeTokenTile) * num_experts)" in tu
+    assert "if (rows < static_cast<int64_t>(kPrefillTokenTile) * num_experts)" in tu
+
+    scratch = _function_body(tu, "size_t moe_w4a16_mxfp4_sm90_scratch_bytes(")
+    launch = _function_body(tu, "void launch_moe_w4a16_mxfp4_sm90(")
+    # The tile name comes last: the secret scan reads `...Token...", "<name>"` as a credential.
+    for alias, shape, tile in (("MoeW4A16Sm90Prefill", "Sm90MoePrefillTile", "kPrefillTokenTile"),
+                               ("MoeW4A16Sm90Prefill128", "Sm90MoePrefill128Tile",
+                                "kWidePrefillTokenTile")):
+        assert re.search(rf"token_tile == {tile}\) \{{\s*return moe_gemm::scratch_bytes<{alias}>", scratch)
+        assert re.search(rf"token_tile == {tile}\) \{{\s*moe_gemm::run<{alias}>", launch)
+        assert re.search(rf"using {alias} = moe_gemm::MoeGroupedGemm<[^;]*{shape},[^;]*true>;", tu)
+    # The loader's limit is the kernel's: 2^(s - 1 - shift) must stay a finite bf16.
+    shift = int(re.search(r"kFoldShift = (\d+);", _code("csrc/quant/moe/moe_prescale_mainloop.cuh")).group(1))
+    assert moe_gemm.SM90_SCALE_MAX == 128 + shift
+    w, s = torch.zeros(1, 16, 32, dtype=torch.uint8), torch.full((1, 16, 2), 161, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="scale byte 161"):
+        moe_gemm.prepare_mxfp4_for_sm90(w, s)
 
     tile = moe_gemm.sm90_token_tile
-    # gpt-oss-120b: 128 experts, top-4 -> 32 rows per expert at 1,024 tokens.
-    assert [tile(t, 128, 4) for t in (0, 1, 256, 1023)] == [16] * 4   # every decode batch: today's kernel
-    assert [tile(t, 128, 4) for t in (1024, 4096, 8192)] == [64] * 3
-    # gpt-oss-20b: 32 experts, top-4 -> 256 tokens.
-    assert (tile(255, 32, 4), tile(256, 32, 4)) == (16, 64)
+    # gpt-oss-120b: 128 experts, top-4 -> 16 rows per expert at 512 tokens, 64 at 2,048.
+    assert [tile(t, 128, 4) for t in (0, 1, 256, 512)] == [16] * 4
+    assert [tile(t, 128, 4) for t in (513, 1024, 2047)] == [64] * 3
+    assert [tile(t, 128, 4) for t in (2048, 4096, 8192)] == [128] * 3
+    # gpt-oss-20b: 32 experts, top-4.
+    assert [tile(t, 32, 4) for t in (128, 129, 511, 512)] == [16, 64, 64, 128]
     # The op's own view (top_k = 1, rows already expanded): the GPU suite's 19-row and 4,096-row
-    # cases over 8 experts run the decode and the prefill kernel.
-    assert (tile(19, 8), tile(4096, 8)) == (16, 64)
+    # cases over 8 experts run the 16- and the 128-token kernel.
+    assert (tile(19, 8), tile(4096, 8)) == (16, 128)
+
+
+def _function_body(source: str, signature: str) -> str:
+    """The text of one top-level C++ function: from its signature to the first closing brace
+    at column 0."""
+    start = source.index(signature)
+    return source[start:source.index("\n}\n", start)]
+
+
+def test_every_decode_variant_is_instantiated_and_dispatched_by_scratch_and_run():
+    """`TND_MOE_SM90_DECODE_VARIANT` picks a decode kernel for an A/B.
+
+    The scratch the op allocates must fit the kernel that runs, so the scratch function and the
+    launch map each variant to the same kernel, and every variant name the variable accepts has
+    a kernel. Unset runs the 128 x 16 Pingpong kernel, the fastest measured on 1x H100 (2026-12-24)."""
+    tu = _code("csrc/quant/moe/moe_gemm_sm90.cu")
+    # The names the C++ accepts, in the order it lists them, and the mirror's.
+    table = re.search(r"kDecodeVariants\[\] = \{(.*?)\};", tu, re.S)
+    assert table, "the TU must list its decode variants"
+    names = dict(re.findall(r'\{"(\w+)", DecodeVariant::(\w+)\}', table.group(1)))
+    assert list(names) == list(moe_gemm.SM90_DECODE_VARIANTS), names
+    assert names[moe_gemm.SM90_DEFAULT_DECODE_VARIANT] == "k128Pingpong"
+    assert "return DecodeVariant::k128Pingpong;" in _function_body(tu, "DecodeVariant decode_variant()")
+
+    scratch = _function_body(tu, "size_t moe_w4a16_mxfp4_sm90_scratch_bytes(")
+    launch = _function_body(tu, "void launch_moe_w4a16_mxfp4_sm90(")
+    by_scratch = dict(re.findall(r"case DecodeVariant::(\w+):\s*return moe_gemm::scratch_bytes<(\w+)>",
+                                 scratch))
+    by_launch = dict(re.findall(r"case DecodeVariant::(\w+):\s*moe_gemm::run<(\w+)>", launch))
+    assert set(by_scratch) == set(by_launch) == set(names.values()), (by_scratch, by_launch)
+    assert by_scratch == by_launch, "scratch and launch must name the same kernel per variant"
+    assert by_scratch["k128Coop"] == "MoeW4A16Sm90"   # unset: today's kernel, unchanged
+
+    shape = r"cute::Shape<cute::_(\d+), cute::_(\d+), cute::_(\d+)>"
+    tiles = dict((m.group(1), m.groups()[1:]) for m in re.finditer(r"using (\w+) = " + shape, tu))
+    for name, enum in names.items():
+        alias = by_scratch[enum]
+        inst = re.search(r"using " + alias + r" = moe_gemm::MoeGroupedGemm<\s*cutlass::arch::Sm90,"
+                         r"\s*cutlass::float_e2m1_t,\s*(\w+),\s*Sm90MoeCluster,"
+                         r"\s*cutlass::gemm::(\w+),\s*cutlass::epilogue::(\w+)>;", tu)
+        assert inst, f"{name}: no instantiation of {alias}"
+        rows, tokens, k = tiles[inst.group(1)]
+        want_rows, schedule = moe_gemm.SM90_DECODE_VARIANTS[name]
+        assert (int(rows), int(tokens), int(k)) == (want_rows, moe_gemm.SM90_DECODE_TOKEN_TILE, 128)
+        # The kernel and the epilogue schedule must be the same kind.
+        kind = {"cooperative": "Cooperative", "pingpong": "Pingpong"}[schedule]
+        assert inst.group(2) == f"KernelPtrArrayTmaWarpSpecialized{kind}", (name, inst.group(2))
+        assert inst.group(3) == f"PtrArrayTmaWarpSpecialized{kind}", (name, inst.group(3))
+
+    # The mirror's selector: unset and empty give the default; a bad name is refused.
+    assert moe_gemm.sm90_decode_variant("") == "128pingpong"
+    assert moe_gemm.sm90_decode_variant("128coop") == "128coop"
+    with pytest.raises(ValueError, match="128coop, 256coop, 128pingpong"):
+        moe_gemm.sm90_decode_variant("256")
+
+
+def test_the_scales_are_padded_for_the_decode_variant_in_force(monkeypatch):
+    """`run()` refuses an N that is not a multiple of the tile's weight rows. The kernel's N is
+    the scales': the loader pads them for the variant and stores the weights the same either way."""
+    w = torch.randint(0, 256, (1, 160, 64), dtype=torch.uint8)
+    s = torch.randint(100, 140, (1, 160, 4), dtype=torch.uint8)
+    monkeypatch.delenv("TND_MOE_SM90_DECODE_VARIANT", raising=False)
+    monkeypatch.delenv("TND_MOE_SM90_WEIGHT_LAYOUT", raising=False)
+    base_w, base_s = moe_gemm.prepare_mxfp4_for_sm90(w, s)
+    assert [moe_gemm.pad_rows(n) for n in (5760, 2880)] == [5760, 2944]
+    assert base_w.shape[1] == 160 and base_s.shape[1] * 64 == moe_gemm.pad128(160) == 256
+    for name, (rows, _) in moe_gemm.SM90_DECODE_VARIANTS.items():
+        monkeypatch.setenv("TND_MOE_SM90_DECODE_VARIANT", name)
+        assert all(moe_gemm.pad_rows(n) % rows == 0 for n in (5760, 2880, 160))
+    monkeypatch.setenv("TND_MOE_SM90_DECODE_VARIANT", "256coop")
+    assert [moe_gemm.pad_rows(n) for n in (5760, 2880)] == [5888, 3072]
+    assert moe_gemm.sm90_stored_shape(2880, 2880) == (2880, 2880, 3072, 2944)
+    small_w, small_s = moe_gemm.prepare_mxfp4_for_sm90(w[:, :100], s[:, :100])
+    assert small_w.shape[1] == 112 and small_s.shape[1] == 4    # 100 rows end inside a word block
+    wide_w, wide_s = moe_gemm.prepare_mxfp4_for_sm90(w, s)
+    assert torch.equal(wide_w, base_w) and torch.equal(wide_s, base_s)

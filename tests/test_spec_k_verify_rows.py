@@ -1,6 +1,6 @@
 """Verify rows come from the scheduler's `spec_k`, not from a Python guess.
 
-, phase R build step 3. The C++
+phase R build step 3. The C++
 scheduler writes `spec_k`, the number of draft tokens at the end of each row, into
 the batch dict. A verify row is a row with `spec_k > 0`. Before it, `serve.py`
 guessed "K + 1 tokens and a request seen before", which also matched a prompt's

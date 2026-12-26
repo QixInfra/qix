@@ -64,6 +64,28 @@ def test_cgroup_v2_limit_and_use(tmp_path):
     assert read_cgroup_memory(str(tmp_path)) == (727422337024, 53687091200)
 
 
+def test_cgroup_in_use_leaves_out_inactive_page_cache(tmp_path):
+    # The Vast 1x H100 node of 2026-12-21: 300.5 GiB limit, 172.8 GiB
+    # charged right after the weights fetch, most of it page cache the kernel reclaims.
+    (tmp_path / "memory.max").write_text(str(int(300.5 * GIB)))
+    (tmp_path / "memory.current").write_text(str(int(172.8 * GIB)))
+    (tmp_path / "memory.stat").write_text(
+        f"anon {16 * GIB}\nfile {150 * GIB}\nactive_file {10 * GIB}\n"
+        f"inactive_file {140 * GIB}\n")
+    limit, used = read_cgroup_memory(str(tmp_path))
+    assert (limit, used) == (int(300.5 * GIB), int(172.8 * GIB) - 140 * GIB)
+    total, avail = host_memory((442 * GIB, 429 * GIB), (limit, used))
+    # 267.7 GiB available, not 127.7: the tier is no longer cut by the cache.
+    assert avail == limit - used and avail > 260 * GIB
+    # v1 names the counter total_inactive_file; a cache bigger than usage reads as 0.
+    d = tmp_path / "v1" / "memory"
+    d.mkdir(parents=True)
+    (d / "memory.limit_in_bytes").write_text(str(64 * GIB))
+    (d / "memory.usage_in_bytes").write_text(str(4 * GIB))
+    (d / "memory.stat").write_text(f"total_inactive_file {5 * GIB}\n")
+    assert read_cgroup_memory(str(tmp_path / "v1")) == (64 * GIB, 0)
+
+
 def test_cgroup_without_a_limit_reads_as_none(tmp_path):
     (tmp_path / "memory.max").write_text("max\n")
     (tmp_path / "memory.current").write_text("1\n")

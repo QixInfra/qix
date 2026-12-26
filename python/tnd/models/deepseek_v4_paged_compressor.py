@@ -1721,7 +1721,7 @@ class V4PagedCompressor:
         # block, leaving interior blocks' rings empty -- so a suffix starting
         # at an interior cut carried an EMPTY accumulator and entry j0 missed
         # window j0-1's first-half dims (silently wrong attention on exactly
-        # the 75M agentic shared-prefix shape). Seed a fresh open accumulator
+        # the agentic shared-prefix shape). Seed a fresh open accumulator
         # for entry e//ratio from window [e-ratio, e)'s FIRST-half dims into
         # every block end e strictly inside the span: a block's ring slot for
         # the entry opened at that block's end is then a pure function of that

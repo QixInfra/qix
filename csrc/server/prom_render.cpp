@@ -251,6 +251,20 @@ std::string render_vllm_tokens_prometheus(const LoopCounters &c, const std::stri
   return o;
 }
 
+std::string render_cache_config_prometheus(int32_t block_size, uint64_t num_gpu_blocks) {
+  if (block_size <= 0)
+    return {};
+  std::string o;
+  o.reserve(256);
+  // HELP text is vLLM's. Label order is alphabetical, as prometheus_client writes it.
+  family(o, "vllm:cache_config_info", "gauge", "Information of the LLMEngine CacheConfig");
+  std::string labels = "block_size=\"" + u64(static_cast<uint64_t>(block_size)) + "\",engine=\"0\"";
+  if (num_gpu_blocks != 0)
+    labels += ",num_gpu_blocks=\"" + u64(num_gpu_blocks) + "\"";
+  sample(o, "vllm:cache_config_info", labels, 1);
+  return o;
+}
+
 std::string render_engine_prometheus(const EnginePromSnapshot &e, const std::string &model_name) {
   const std::string m = "model_name=\"" + prom_escape_label(model_name) + "\"";
   std::string o;
@@ -363,6 +377,59 @@ std::string render_engine_prometheus(const EnginePromSnapshot &e, const std::str
   family(o, "tnd_kv_evictions_total", "counter",
          "Cached block hashes dropped so their block could be reused. Since process start.");
   sample(o, "tnd_kv_evictions_total", m, e.kv_evictions);
+  return o;
+}
+
+std::string render_events_prometheus(const tnd::plugin_host::EventStats &s) {
+  if (!s.any)
+    return {};
+  // The order `pump` hands the classes to the provider.
+  static const struct {
+    uint32_t cls;
+    const char *label;
+  } kClasses[] = {{TND_EV_SECURITY, "class=\"security\""},
+                  {TND_EV_ADMIN, "class=\"admin\""},
+                  {TND_EV_USAGE, "class=\"usage\""},
+                  {TND_EV_FAULT, "class=\"fault\""},
+                  {TND_EV_OPERATIONS, "class=\"operations\""}};
+  std::string o;
+  o.reserve(2048);
+  // One family: HELP and TYPE once, then one series per subscribed class.
+  const auto each = [&o, &s](const char *name, const char *type, const char *help,
+                             uint64_t tnd::plugin_host::EventClassStats::*field) {
+    family(o, name, type, help);
+    for (const auto &k : kClasses)
+      if (s.cls[k.cls].on)
+        sample(o, name, k.label, s.cls[k.cls].*field);
+  };
+  using Stats = tnd::plugin_host::EventClassStats;
+  each("tnd_events_written_total", "counter",
+       "Event records the engine produced for a subscribed class, lost ones included. Since the "
+       "provider attached.",
+       &Stats::written);
+  each("tnd_events_lost_total", "counter",
+       "Event records lost: the class's queue was full, or the fault hand-off was. Since the "
+       "provider attached.",
+       &Stats::lost);
+  each("tnd_events_waiting", "gauge",
+       "Event records written and not yet collected by the provider.", &Stats::waiting);
+  each("tnd_events_queue_size", "gauge",
+       "The most event records the class's queue holds. Fixed at start from the running config.",
+       &Stats::size);
+  family(o, "tnd_events_seconds_since_collected", "gauge",
+         "Seconds since the provider last collected the class: took a record of it, or found none "
+         "waiting. Counted from the provider's attach until its first collection.");
+  for (const auto &k : kClasses) {
+    const Stats &c = s.cls[k.cls];
+    if (!c.on)
+      continue;
+    o += "tnd_events_seconds_since_collected{";
+    o += k.label;
+    o += "} ";
+    // A collection that ended after the reading's clock was read gives 0, not a negative time.
+    o += prom_seconds_from_ns(s.now_ns > c.collected_ns ? s.now_ns - c.collected_ns : 0);
+    o += '\n';
+  }
   return o;
 }
 

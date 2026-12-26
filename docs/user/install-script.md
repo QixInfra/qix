@@ -13,15 +13,15 @@ usable `sudo`, gets the same warning. This step is tested with `--dry-run` only.
 yet. Without the prebuilt kernels, qix needs a CUDA toolkit with `nvcc` and `g++` (see
 [installation.md](installation.md)).
 
-With no `--version` and no `--wheel`, the script installs the newest `iturai-qix` release from PyPI (0.1.0, 0.1.2
-and 0.1.3 are published). The script itself is served from the repository's `main` branch at the address below.
+With no `--version` and no `--wheel`, the script installs the newest `iturai-qix` release from PyPI (0.1.4 on
+2026-12-25). The script itself is served from the repository's `main` branch at the address below.
 
 ```bash
 # For your user only: ~/.local/share/qix, commands in ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/Iturintel/qix/main/deploy/install/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Iturainfra/qix/main/deploy/install/install.sh | sh
 
 # For the whole machine, as a systemd service: /opt/qix, commands in /usr/local/bin
-curl -fsSL https://raw.githubusercontent.com/Iturintel/qix/main/deploy/install/install.sh | sudo sh -s -- --service --model Qwen/Qwen2.5-7B-Instruct
+curl -fsSL https://raw.githubusercontent.com/Iturainfra/qix/main/deploy/install/install.sh | sudo sh -s -- --service --model Qwen/Qwen2.5-7B-Instruct
 ```
 
 Then start a server:
@@ -104,6 +104,21 @@ for `--uninstall`. When that package is one of the qix packages, it prints the m
 
 The script does not change your shell start-up files. When `~/.local/bin` is not on `PATH`, it prints the line to
 add.
+
+## What it prints
+
+In a terminal, the two long steps print on one line that rewrites itself: the package install (`uv pip install`)
+and the machine check (`qix-doctor`). Each output line replaces the last, and the line clears when the step ends.
+Then the step's outcome prints:
+
+```text
+qix-install: installed iturai-qix 0.1.4 (87 packages) in 2m 41s
+qix-install: uv's full output: /opt/qix/.qix-install/install.log
+```
+
+When a step fails, its last 20 lines print, with the path of the full log. When the output is not a terminal (a
+pipe, a CI log) or under `--dry-run`, every line prints as before. The logs are `install.log` and `doctor.log` in
+the `.qix-install` folder; `--uninstall` removes them with it.
 
 ## Options
 

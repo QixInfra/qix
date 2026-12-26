@@ -111,7 +111,7 @@ def test_parse_driver_and_torch_cuda():
 
 
 def test_an_sm120_gpu_under_torch_cu128_gets_a_flashinfer_target():
-    #, 1x RTX PRO 6000 (12.0), torch 2.8.0+cu128: FlashInfer kept no target arch and the
+    # 1x RTX PRO 6000 (12.0), torch 2.8.0+cu128: FlashInfer kept no target arch and the
     # first prefill plan died "FlashInfer requires GPUs with sm75 or higher". 12.0a served.
     assert lf.parse_compute_caps("12.0\n12.0\n") == [(12, 0), (12, 0)]
     assert lf.flashinfer_arch_list([(12, 0)], "12.8", {})[0] == "12.0a"

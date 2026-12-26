@@ -6,7 +6,7 @@
 //   dequant(w[e])[n, k] = convert<bf16>(w[e][n, k]) * scale[e][k / group][n]
 //
 // One launch runs every expert's GEMM. The per-expert row counts stay on the
-// GPU: a small kernel (fill_group_args) turns `offsets` into CUTLASS's per-group
+// GPU: a small kernel (prepare_groups) turns `offsets` into CUTLASS's per-group
 // problem shapes, pointers and strides, and CUTLASS reads them from device
 // memory. There is no host sync, so the call can sit inside a CUDA graph.
 //
@@ -75,6 +75,7 @@
 
 #include "csrc/quant/cutlass_hw_info.cuh"
 #include "csrc/quant/moe/moe_group_args.h"
+#include "csrc/quant/moe/moe_prescale_mainloop.cuh"
 
 namespace {
 namespace moe_gemm {
@@ -93,7 +94,7 @@ using ProblemShape = cutlass::gemm::GroupProblemShape<cute::Shape<int, int, int>
 // expert's weight [N, K] with K contiguous (CUTLASS "ColumnMajor" B).
 // ----------------------------------------------------------------------------
 template <class Arch, class ElementW, class TileShape, class ClusterShape,
-          class KernelSchedule, class EpilogueSchedule>
+          class KernelSchedule, class EpilogueSchedule, bool PrescaleWeights = false>
 struct MoeGroupedGemm {
   using LayoutX = cutlass::layout::RowMajor;
   using LayoutW = cutlass::layout::ColumnMajor;
@@ -143,7 +144,7 @@ struct MoeGroupedGemm {
   // 32-wide chunk into that chunk's accumulator, then applies the chunk's
   // scale (kPostMma). kPreMmaE8M0, its other mode, folds the scale before the
   // MMA and is MXFP4 x FP8 only, so it does not serve bf16 activations.
-  using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilderMixedInput<
+  using PostScaleMainloop = typename cutlass::gemm::collective::CollectiveBuilderMixedInput<
       Arch, cutlass::arch::OpClassTensorOp,
       cute::tuple<ElementW, ElementScale>, LayoutW_T*, AlignmentW,
       ElementX, LayoutX_T*, AlignmentX,
@@ -152,6 +153,12 @@ struct MoeGroupedGemm {
           sizeof(typename CollectiveEpilogue::SharedStorage))>,
       KernelSchedule,
       cutlass::gemm::collective::MixedInputScaleMode::kPostMma>::CollectiveOp;
+  using CollectiveMainloop =
+      cute::conditional_t<PrescaleWeights, tnd_moe::PrescaleBf16Mainloop<PostScaleMainloop>,
+                          PostScaleMainloop>;
+  // The epilogue's alpha: it undoes the shift the folded weights carry.
+  static constexpr float OutputScale =
+      PrescaleWeights ? static_cast<float>(uint64_t(1) << tnd_moe::kFoldShift) : 1.0f;
 
   using GemmKernel =
       cutlass::gemm::kernel::GemmUniversal<ProblemShape, CollectiveMainloop, CollectiveEpilogue>;
@@ -174,7 +181,7 @@ struct GroupArrays {
   // The vendored collective takes its TMA descriptors prebuilt
   // (can_implement refuses null pointers): one 3D descriptor over all experts'
   // weights, which it indexes by the group, and one per expert over that
-  // expert's rows of x. build_tma_descriptors writes both on the device.
+  // expert's rows of x. prepare_groups writes both on the device.
   cute::TmaDescriptor* desc_w;  // [1]
   cute::TmaDescriptor* desc_x;  // [E]
   typename G::UnderlyingShape* shapes;
@@ -227,32 +234,46 @@ GroupArrays<G> carve(void* base, int E) {
   return a;
 }
 
-// One thread per expert. The strides do not depend on the row count (each is
-// fixed by N, K and the group), so the host computes them once and they arrive
-// by value; only the shapes and pointers change per call.
+// The operands of one call and the strides of one group. The strides do not
+// depend on the row count (each is fixed by N, K and the group), so the host
+// computes them once and they arrive by value; only the shapes and pointers
+// change per call.
 template <class G>
-__global__ void fill_group_args(GroupArrays<G> a, const int64_t* offsets, int E, int N, int K,
-                                int x_row, int group, const uint8_t* w, const ElementX* x,
-                                const ElementScale* s, ElementD* out,
-                                typename G::StrideW sw, typename G::StrideX sx,
-                                typename G::StrideS ss, typename G::StrideD sd) {
-  const int e = blockIdx.x * blockDim.x + threadIdx.x;
-  if (e >= E) return;
+struct GroupInputs {
+  const int64_t* offsets;
+  const uint8_t* w;
+  const ElementX* x;
+  const ElementScale* s;
+  ElementD* out;
+  typename G::StrideW sw;
+  typename G::StrideX sx;
+  typename G::StrideS ss;
+  typename G::StrideD sd;
+};
+
+// Writes expert e's entry of every argument array and returns its row range.
+template <class G>
+__device__ tnd::moe::GroupView fill_group_args(const GroupArrays<G>& a, const GroupInputs<G>& in,
+                                               int e, int N, int K, int w_rows, int w_k,
+                                               int x_row, int group) {
   const tnd::moe::GroupView v =
-      tnd::moe::group_view(offsets, e, N, K, G::WeightBits, group, x_row);
+      tnd::moe::group_view(in.offsets, e, N, K, G::WeightBits, group, x_row, w_rows, w_k);
   // Swapped problem: (N, rows, K).
   a.shapes[e] = typename G::UnderlyingShape{N, static_cast<int>(v.rows), K};
-  a.ptr_w[e] = reinterpret_cast<const typename G::CollectiveMainloop::ElementA*>(w + v.w_byte);
-  a.ptr_x[e] = x + v.x_elem;
-  a.ptr_s[e] = s + v.scale_elem;
-  a.ptr_d[e] = out + v.out_elem;
-  a.stride_w[e] = sw;
-  a.stride_x[e] = sx;
-  a.stride_s[e] = ss;
-  a.stride_d[e] = sd;
+  a.ptr_w[e] = reinterpret_cast<const typename G::CollectiveMainloop::ElementA*>(in.w + v.w_byte);
+  a.ptr_x[e] = in.x + v.x_elem;
+  a.ptr_s[e] = in.s + v.scale_elem;
+  a.ptr_d[e] = in.out + v.out_elem;
+  a.stride_w[e] = in.sw;
+  a.stride_x[e] = in.sx;
+  a.stride_s[e] = in.ss;
+  a.stride_d[e] = in.sd;
+  return v;
 }
 
-// One warp per expert. Each block copies the collective's template descriptor
+// One warp per expert, one launch per GEMM. Thread 0 of block e first writes
+// expert e's argument arrays (fill_group_args); no block reads another block's
+// entries, so the arrays need no launch of their own. Each block then copies the collective's template descriptor
 // for x into shared memory, points it at this expert's rows and gives it this
 // expert's row count, then publishes it with a release fence; block 0 does the
 // same for the one weight descriptor, with all E experts as its third mode.
@@ -262,12 +283,17 @@ __global__ void fill_group_args(GroupArrays<G> a, const int64_t* offsets, int E,
 // tensormaps_replace_global_tensor_properties for grouped GEMM.
 //
 // x is [R, x_row] with x_row <= K: the descriptor keeps x's real width, and
-// TMA fills the K columns past it with zeros, which meet the zero-padded
-// weights. No per-step copy pads x.
+// TMA fills the K columns past it with zeros. No per-step copy pads x.
+//
+// The weights are [E, w_rows, w_k] with w_rows <= N and w_k <= K: the descriptor
+// keeps their stored extents too. The kernel walks whole tiles over the padded N
+// and K, and TMA fills the rows past w_rows and the K values past w_k with zeros
+// without reading memory. Those tile edges used to be zero bytes stored in the
+// weights (gpt-oss-120b: 1.69 GiB of them, read on every step).
 template <class G, class TmaA, class TmaB>
 __global__ void __launch_bounds__(32)
-build_tma_descriptors(GroupArrays<G> a, TmaA tma_w, TmaB tma_x, int E, int N, int K, int x_row,
-                      const uint8_t* w) {
+prepare_groups(GroupArrays<G> a, GroupInputs<G> in, TmaA tma_w, TmaB tma_x, int E, int N, int K,
+               int w_rows, int w_k, int x_row, int group) {
   using Mainloop = typename G::CollectiveMainloop;
   using ElemW = typename Mainloop::SwappedElementA;
   using ElemX = typename Mainloop::SwappedElementB;
@@ -277,16 +303,18 @@ build_tma_descriptors(GroupArrays<G> a, TmaA tma_w, TmaB tma_x, int E, int N, in
   if (e >= E) return;
 
   if (threadIdx.x == 0) {
+    const tnd::moe::GroupView v =
+        fill_group_args<G>(a, in, e, N, K, w_rows, w_k, x_row, group);
     cute::array<uint32_t, kRank> shape = {1, 1, 1, 1, 1};
     cute::array<uint64_t, kRank> stride = {0, 0, 0, 0, 0};
-    const int rows = cute::max(1, cute::get<1>(a.shapes[e]));  // a TMA extent is >= 1
+    const int rows = cute::max(1, static_cast<int>(v.rows));  // a TMA extent is >= 1
     auto tensor_x = cute::make_tensor(
         static_cast<ElemX const*>(nullptr),
-        cute::make_layout(cute::make_shape(rows, x_row, cute::Int<1>{}), a.stride_x[e]));
+        cute::make_layout(cute::make_shape(rows, x_row, cute::Int<1>{}), in.sx));
     cute::detail::fill_tma_gmem_shape_stride(tma_x, tensor_x, shape, stride);
     for (uint64_t& st : stride) st = (st * cute::sizeof_bits_v<ElemX>) / 8;
     smem_desc = *tma_x.get_tma_descriptor();
-    cute::tma_descriptor_replace_addr_in_shared_mem(smem_desc, a.ptr_x[e]);
+    cute::tma_descriptor_replace_addr_in_shared_mem(smem_desc, in.x + v.x_elem);
     cute::tma_descriptor_replace_dims_strides_in_shared_mem(smem_desc, shape, stride);
   }
   __syncwarp();
@@ -297,25 +325,27 @@ build_tma_descriptors(GroupArrays<G> a, TmaA tma_w, TmaB tma_x, int E, int N, in
     if (threadIdx.x == 0) {
       cute::array<uint32_t, kRank> shape = {1, 1, 1, 1, 1};
       cute::array<uint64_t, kRank> stride = {0, 0, 0, 0, 0};
-      // [E, N, K] weights, K contiguous; the third mode walks the experts. The
-      // host encodes a 4-bit operand after recasting it to its TMA element
+      // [E, w_rows, w_k] weights, K contiguous; the third mode walks the experts.
+      // The host encodes a 4-bit operand after recasting it to its TMA element
       // (uint8_t, two values per byte: make_tma_copy_desc's recast), so the
       // extents and strides here are in that element too, and the descriptor
-      // matches what the host would have built for the real tensor.
+      // matches what the host would have built for the stored tensor. The
+      // extents are the stored ones, not the padded N and K: a tile that crosses
+      // them gets zeros from TMA for the part outside.
       using TmaW = typename Mainloop::TmaElementA;
       constexpr int kPerTma = cute::sizeof_bits_v<TmaW> / cute::sizeof_bits_v<ElemW>;
       static_assert(kPerTma >= 1 && cute::sizeof_bits_v<TmaW> % cute::sizeof_bits_v<ElemW> == 0,
                     "the TMA element must hold whole weight values");
-      const int k_tma = K / kPerTma;
+      const int k_tma = w_k / kPerTma;
       auto tensor_w = cute::make_tensor(
           static_cast<TmaW const*>(nullptr),
-          cute::make_layout(cute::make_shape(N, k_tma, E),
+          cute::make_layout(cute::make_shape(w_rows, k_tma, E),
                             cute::make_stride(static_cast<int64_t>(k_tma), cute::Int<1>{},
-                                              static_cast<int64_t>(N) * k_tma)));
+                                              static_cast<int64_t>(w_rows) * k_tma)));
       cute::detail::fill_tma_gmem_shape_stride(tma_w, tensor_w, shape, stride);
       for (uint64_t& st : stride) st = (st * cute::sizeof_bits_v<TmaW>) / 8;
       smem_desc = *tma_w.get_tma_descriptor();
-      cute::tma_descriptor_replace_addr_in_shared_mem(smem_desc, w);
+      cute::tma_descriptor_replace_addr_in_shared_mem(smem_desc, in.w);
       cute::tma_descriptor_replace_dims_strides_in_shared_mem(smem_desc, shape, stride);
     }
     __syncwarp();
@@ -327,7 +357,7 @@ template <class G>
 typename G::Op::Arguments make_arguments(const GroupArrays<G>& a, int E, int group) {
   typename G::Op::Arguments args;
   decltype(args.epilogue.thread) fusion;
-  fusion.alpha = 1.0f;
+  fusion.alpha = G::OutputScale;
   fusion.beta = 0.0f;
   fusion.alpha_ptr = nullptr;
   fusion.beta_ptr = nullptr;
@@ -357,7 +387,7 @@ typename G::Op::Arguments make_arguments(const GroupArrays<G>& a, int E, int gro
 // `scratch` (the per-group arrays, the prebuilt descriptors, the workspace).
 // Every per-call value -- the row counts, N, K, x's width, the operand
 // addresses -- reaches the kernel through those device arrays, which
-// fill_group_args and build_tma_descriptors rewrite on the stream every call;
+// prepare_groups rewrites on the stream every call;
 // the TMA templates in Params are built from placeholder 1x1x1 shapes. So:
 //   * can_implement depends only on the expert count and non-null pointers
 //     (the host shapes are absent): checked once per plan.
@@ -430,11 +460,12 @@ size_t scratch_bytes(int E) {
 // ----------------------------------------------------------------------------
 template <class G>
 //
-// N and K are the weight's padded extents (multiples of TileM and 128); x_row
-// is x's real width (<= K). out is [rows, N].
+// N and K are the problem's padded extents (multiples of TileM and 128): the
+// scales are stored at them. w_rows and w_k are the weight's stored extents per
+// expert (w_rows <= N, w_k <= K); x_row is x's real width (<= K). out is [rows, N].
 void run(const ElementX* x, const uint8_t* w, const ElementScale* s, const int64_t* offsets,
-         ElementD* out, int E, int N, int K, int x_row, int group, void* scratch,
-         size_t scratch_size, cudaStream_t stream, const char* tag) {
+         ElementD* out, int E, int N, int K, int w_rows, int w_k, int x_row, int group,
+         void* scratch, size_t scratch_size, cudaStream_t stream, const char* tag) {
   // The collective's scale group is fixed per weight element (32 for MXFP4), so
   // a caller asking for another value would scale by the wrong exponents.
   if (group != G::ScaleGroup) {
@@ -453,6 +484,16 @@ void run(const ElementX* x, const uint8_t* w, const ElementScale* s, const int64
                              std::to_string(G::TileM) + " == 0 (pad the weights at load), 0 < " +
                              "x_row <= K, x_row % " + std::to_string(G::AlignmentX) + " == 0");
   }
+  // The weight descriptor's row stride is w_k values: TMA needs it to be a whole
+  // number of 16-byte units, and the expert stride (w_rows rows) then is one too.
+  const int w_row_bits = w_k * G::WeightBits;
+  if (w_rows <= 0 || w_rows > N || w_k <= 0 || w_k > K || w_row_bits % 128 != 0) {
+    throw std::runtime_error(std::string(tag) + ": bad weight extents (w_rows=" +
+                             std::to_string(w_rows) + " w_k=" + std::to_string(w_k) + " N=" +
+                             std::to_string(N) + " K=" + std::to_string(K) +
+                             "): need 0 < w_rows <= N, 0 < w_k <= K and a weight row of whole "
+                             "16-byte units");
+  }
   if (scratch == nullptr) throw std::runtime_error(std::string(tag) + ": scratch is null");
   Plan<G>& plan = plan_for<G>(E, tag);
   const size_t arrays = group_arrays_bytes<G>(E);
@@ -470,15 +511,6 @@ void run(const ElementX* x, const uint8_t* w, const ElementScale* s, const int64
   // The output stride is per row of out and independent of the row count; the
   // row extent passed here only fills the batch stride, which a group never uses.
   const typename G::StrideD sd = cutlass::make_cute_packed_stride(typename G::StrideD{}, {N, 1, 1});
-
-  constexpr int kThreads = 128;
-  fill_group_args<G><<<(E + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-      a, offsets, E, N, K, x_row, group, w, x, s, out, sw, sx, ss, sd);
-  cudaError_t err = cudaGetLastError();
-  if (err != cudaSuccess) {
-    throw std::runtime_error(std::string(tag) + ": fill_group_args launch failed: " +
-                             cudaGetErrorString(err));
-  }
 
   void* wsp = plan.workspace ? static_cast<void*>(static_cast<char*>(scratch) + arrays) : nullptr;
   if (!plan.checked || plan.params_scratch != scratch) {
@@ -506,15 +538,15 @@ void run(const ElementX* x, const uint8_t* w, const ElementScale* s, const int64
     plan.params_scratch = scratch;
   }
 
-  // The descriptors are written on the stream after fill_group_args (which
-  // they read) and before the GEMM (which reads them): no host sync, so a
-  // CUDA graph captures all three launches.
-  build_tma_descriptors<G><<<E, 32, 0, stream>>>(a, plan.op.params().mainloop.tma_load_a,
-                                                   plan.op.params().mainloop.tma_load_b, E, N, K,
-                                                   x_row, w);
-  err = cudaGetLastError();
+  // The argument arrays and the descriptors are written on the stream before the
+  // GEMM that reads them: no host sync, so a CUDA graph captures both launches.
+  const GroupInputs<G> in{offsets, w, x, s, out, sw, sx, ss, sd};
+  prepare_groups<G><<<E, 32, 0, stream>>>(a, in, plan.op.params().mainloop.tma_load_a,
+                                          plan.op.params().mainloop.tma_load_b, E, N, K, w_rows,
+                                          w_k, x_row, group);
+  const cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) {
-    throw std::runtime_error(std::string(tag) + ": build_tma_descriptors launch failed: " +
+    throw std::runtime_error(std::string(tag) + ": prepare_groups launch failed: " +
                              cudaGetErrorString(err));
   }
   const cutlass::Status st = plan.op.run(stream);

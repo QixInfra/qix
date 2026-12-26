@@ -653,6 +653,8 @@ class FlashInferDecodeRunner:
                 q_data_type=self.dtype, kv_data_type=self._kv_dtype,
                 sm_scale=scale, **self._plan_extra,
             )
+            # No event covers this plan's copies, so the next host plan drains the stream.
+            self._host_plan_done = None
         elif seq_lens_cpu is not None:
             # Eager mode from host lengths: indptr and last_page_len are built on the host and
             # handed to plan() as host tensors, and the indices are gathered with a host-known
@@ -741,9 +743,18 @@ class FlashInferDecodeRunner:
         if self._indptr_host is None:
             self._indptr_host = torch.zeros(n_max + 1, dtype=torch.int32, pin_memory=True)
             self._last_page_len_host = torch.zeros(n_max, dtype=torch.int32, pin_memory=True)
-            self._host_plan_done = torch.cuda.Event()
+        if self._host_plan_done is None:
+            # The plan before this one, if any, read device lengths and recorded no event, but
+            # its copy out of FlashInfer's pinned int workspace may still be queued. Drain the
+            # stream once; every later host plan waits on the event instead.
+            torch.cuda.current_stream().synchronize()
+            done = torch.cuda.Event()
         else:
-            self._host_plan_done.synchronize()
+            done = self._host_plan_done
+            done.synchronize()
+        # Set again only after plan() returned: a plan that raises partway may have queued a
+        # copy no event covers, so the next host plan must drain the stream.
+        self._host_plan_done = None
 
         sl = np.asarray(seq_lens_cpu, dtype=np.int32).reshape(-1)
         if sl.shape[0] != actual_n:
@@ -774,7 +785,8 @@ class FlashInferDecodeRunner:
             q_data_type=self.dtype, kv_data_type=self._kv_dtype,
             sm_scale=scale, **self._plan_extra,
         )
-        self._host_plan_done.record()
+        done.record()
+        self._host_plan_done = done
 
     def run_only(
         self,
@@ -952,7 +964,7 @@ def build_verify_qo_indptr(
     return qo_indptr
 
 
-_LOG2E = 1.4426950408889634  # log2(e)
+from tnd.kernels.attention_sink import _LOG2E, sink_correct  # noqa: E402 -- beside its one caller
 
 
 def apply_sink_correction(out: torch.Tensor, lse: torch.Tensor,
@@ -967,10 +979,11 @@ def apply_sink_correction(out: torch.Tensor, lse: torch.Tensor,
     factor of exactly 1.0.
 
     ``out`` ``[rows, heads, dim]`` (fp16/bf16), ``lse`` ``[rows, heads]`` float32 (base 2),
-    ``sink`` ``[heads]`` float32 (natural units). Elementwise torch, so it captures into a CUDA graph.
+    ``sink`` ``[heads]`` float32 (natural units). It runs as one Triton launch that writes a new
+    tensor (`tnd.kernels.attention_sink.sink_correct`), and as 8 elementwise torch kernels where that
+    kernel cannot run (`sink_reference`). Both capture into a CUDA graph.
     """
-    factor = torch.reciprocal(1.0 + torch.exp2(sink.float() * _LOG2E - lse.float()))
-    return (out.float() * factor.unsqueeze(-1)).to(out.dtype)
+    return sink_correct(out, lse, sink)
 
 
 class FlashInferSinkDecodeRunner(FlashInferDecodeRunner):

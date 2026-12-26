@@ -43,7 +43,7 @@ HF_HUB_OFFLINE=1 qix-serve --dry-run --assume-node b300x4 -- --model tests/fixtu
 ./build/tnd_serve_auto_tests --gtest_filter='ServeAutoV1Models.*'
 ```
 
-`--assume-node <family>x<count>` describes the node: family `b300`, `b200`, `h200` or `h100`, count 1 to 16.
+`--assume-node <family>x<count>` describes the node: family `b300`, `b200`, `h200`, `h100`, or a small card (`rtx5090`, `rtx5080`, `rtx5070ti`, `rtx5070`, `rtx5060ti8`, `rtx4090`, `l4`, `a100-40`, `a100-80`), count 1 to 16.
 No GPU is probed. `--model` is a directory holding `config.json`, so nothing is read from the network.
 
 The test is `ServeAutoV1Models.EveryV1ModelGetsAProfileAndALayoutOnEveryTargetNode` in

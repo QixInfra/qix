@@ -604,7 +604,7 @@ def test_model_runner_forward_impl_routes_non_greedy_verify_and_bypasses_verify_
             ),
         )
         for name in (
-            "_forward_impl", "_h2d_long", "_in_flight_inputs",
+            "_forward_impl", "_h2d_long", "_in_flight_inputs", "_penalty_inputs",
             "_spec_slot_kwarg", "_window_plane_kwarg",
         ):
             setattr(stub, name, getattr(GenerationModelRunner, name).__get__(stub))
@@ -736,7 +736,7 @@ def test_spec_verify_packed_unseeded_greedy_and_non_greedy():
             ),
         )
         for name in (
-            "_forward_impl", "_h2d_long", "_in_flight_inputs",
+            "_forward_impl", "_h2d_long", "_in_flight_inputs", "_penalty_inputs",
             "_spec_slot_kwarg", "_window_plane_kwarg",
         ):
             setattr(stub, name, getattr(GenerationModelRunner, name).__get__(stub))
@@ -1185,7 +1185,7 @@ def test_spec_verify_packed_outputs_pads_to_configured_num_spec_tokens():
         ),
     )
     for name in (
-        "_forward_impl", "_h2d_long", "_in_flight_inputs",
+        "_forward_impl", "_h2d_long", "_in_flight_inputs", "_penalty_inputs",
         "_spec_slot_kwarg", "_window_plane_kwarg",
     ):
         setattr(stub, name, getattr(GenerationModelRunner, name).__get__(stub))

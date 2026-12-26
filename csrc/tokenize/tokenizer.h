@@ -55,7 +55,7 @@ public:
   // model's leading special tokens (prompt_prefix_ids(), the BOS of Llama,
   // Mistral and TinyLlama) come first, then encode(text). A text that already
   // starts with those ids keeps one copy. /v1/completions calls this; chat
-  // does not, because a chat template writes its own BOS into the text.
+  // does not: a chat template that wants a BOS writes bos_token() itself.
   std::vector<int32_t> encode_prompt(const std::string &text);
 
   // The ids encode_prompt() puts in front of a prompt. Empty for a model whose
@@ -98,6 +98,13 @@ public:
   std::optional<int32_t> pad_token_id() const { return pad_token_id_; }
   std::optional<int32_t> bos_token_id() const { return bos_token_id_; }
 
+  // The text of the BOS and EOS tokens that tokenizer_config.json names
+  // ("<bos>"). A chat template reads them as `bos_token` and `eos_token`.
+  // Empty when the file names none, or when the text is not one token of this
+  // tokenizer: written into a prompt it would become several wrong tokens.
+  const std::string &bos_token() const { return bos_token_; }
+  const std::string &eos_token() const { return eos_token_; }
+
   // Every id that ends a sequence: the union of `eos_token_id()` (resolved
   // from tokenizer_config.json's "eos_token" string, as above) and
   // generation_config.json's "eos_token_id" (scalar or list; non-negative
@@ -110,6 +117,15 @@ public:
   }
 
   const std::string &chat_template() const { return chat_template_; }
+
+  // The template named "tool_use", for a checkpoint with several: a list in
+  // tokenizer_config.json (Hermes-2-Pro), or the file
+  // additional_chat_templates/tool_use.jinja. chat_template() is then the one
+  // named "default". Hugging Face uses "tool_use" for a request with tools.
+  // Empty for every other checkpoint.
+  const std::string &tool_use_chat_template() const {
+    return tool_use_chat_template_;
+  }
 
   // True for a Harmony checkpoint (gpt-oss): `<|channel|>` is one token.
   // Harmony's channel markers are special tokens, and the server's chat
@@ -171,8 +187,11 @@ private:
   std::optional<int32_t> eos_token_id_;
   std::optional<int32_t> pad_token_id_;
   std::optional<int32_t> bos_token_id_;
+  std::string bos_token_;
+  std::string eos_token_;
   std::unordered_set<int32_t> stop_token_ids_;
   std::string chat_template_;
+  std::string tool_use_chat_template_;
   bool add_bos_token_ = true;
   std::vector<int32_t> prompt_prefix_ids_;
   bool harmony_ = false;

@@ -178,9 +178,9 @@ prerelease: ${{QIX_PRERELEASE}}
 release: "1"
 section: misc
 priority: optional
-maintainer: qix maintainers <https://github.com/Iturintel/qix/issues>
+maintainer: qix maintainers <https://github.com/Iturainfra/qix/issues>
 vendor: Iturintel
-homepage: https://github.com/Iturintel/qix
+homepage: https://github.com/Iturainfra/qix
 license: Various (see the licence files under /opt/qix/venv)
 description: |-
   Part of the qix bundle under /opt/qix: libraries the qix package depends on.

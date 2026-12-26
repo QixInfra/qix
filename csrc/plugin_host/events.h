@@ -44,6 +44,7 @@
 #include <thread>
 #include <vector>
 
+#include "csrc/plugin_host/event_stats.h"
 #include "tnd/plugin/admission.h"
 #include "tnd/plugin/events.h"
 
@@ -147,6 +148,15 @@ public:
   uint64_t writes() const { return writes_.load(std::memory_order_relaxed); }
   uint64_t dropped(uint32_t cls) const { return dropped_[cls].load(std::memory_order_relaxed); }
 
+  // One reading of every subscribed class's queue, for GET /metrics
+  // (event_stats.h). Any thread but the driver thread: the HTTP worker that
+  // serves the scrape calls it. With no subscriber it returns at its first
+  // branch and takes no lock. Otherwise it takes mu_ for the five classes and
+  // loads counters the write and pump paths already keep. It adds no work to
+  // `op`, `post`, `usage_reserve` or `usage_write`; the driver thread never
+  // takes mu_, so a scrape cannot make a step wait.
+  EventStats stats();
+
 private:
   tnd_event make(uint32_t kind, uint64_t req_id, uint64_t tenant_id, uint64_t ts_ns,
                  const void *payload, size_t n);
@@ -166,6 +176,9 @@ private:
   struct Share {
     std::vector<tnd_event> slots;
     size_t cap = 0, head = 0, queued = 0, held = 0;
+    // Records a running `drain` holds: `pump` took them out of `slots` and has
+    // not returned yet. They are part of `held`. Read by `stats` only.
+    size_t in_drain = 0;
     void resize(size_t n);
     void push(const tnd_event &e);
     tnd_event pop();
@@ -185,6 +198,10 @@ private:
   Share shares_[TND_EV_N_CLASSES];
   std::mutex pump_mu_;            // one pump at a time
   std::vector<tnd_event> batch_;  // pump only, under pump_mu_
+  // The end of the provider's last collection, per class (event_stats.h,
+  // `collected_ns`). `attach` and `pump` write it; `stats` reads it. It is the
+  // last member so that no field `op` reads moves.
+  std::atomic<uint64_t> collected_ns_[TND_EV_N_CLASSES] = {};
 };
 
 // The driver-side fault hand-off and the watchdog thread that empties it (ABI

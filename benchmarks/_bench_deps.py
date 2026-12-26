@@ -16,7 +16,7 @@ to that arm so the vLLM/SGLang arms do not shadow their pinned torch/numpy --
 but the shared client runs afterwards in the same subshell and therefore
 inherits it too. On the vLLM arms it is absent, so ``import httpx`` raised
 ``ModuleNotFoundError`` and every request was counted as an error
-(``completed: 0, errors: 600`` for both vllm and vllm_accel
+(``completed: 0, errors: 600`` for both vllm and vllm_accel,
 while the vLLM server itself had booted fine and answered ``/v1/models``).
 
 Rather than widen that PYTHONPATH (which is what the scoping exists to

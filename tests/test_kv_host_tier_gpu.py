@@ -347,7 +347,7 @@ def test_graph_captures_survive_background_registration():
     another thread fails (error 900) and breaks the capture. The pin thread
     opts out (relaxed mode), so captures on this thread keep working while it
     registers. Without that opt-out 1 of 40 captures failed on an RTX 5080
-    ; the overlap is timing-dependent, so
+    the overlap is timing-dependent, so
     this test catches a regression often, not always."""
     import threading
     import time

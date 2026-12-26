@@ -14,7 +14,7 @@ num_computed is observed indirectly via the next schedule's seq_lens, which the
 batch assembler sets to num_computed + num_scheduled_tokens
 (batch_assembler.cpp:78). No direct RequestState reader is exposed to Python.
 
-Run on sapir-dev:
+Run on a machine with torch and CUDA:
   PYTHONPATH=~/Inference/build_t28 python -m pytest tests/test_spec_ragged.py -v
 """
 

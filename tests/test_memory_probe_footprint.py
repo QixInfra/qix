@@ -5,8 +5,8 @@
 Before 2026-11-23 only the live peak was kept free. On one B200 (V4-Flash, 8,192-row
 budget, the HCA entry lists gone) the pool then grew to within 3.03 GiB of the device's
 end, and every deep prompt step flushed the allocator's cache and retried about 42 times
-(each flush synchronises the device): `j4` 279.3 -> 257.3 tok/s, `q_mt` 436 -> 353
-. No GPU here: the arithmetic only.
+(each flush synchronises the device): `j4` 279.3 -> 257.3 tok/s, `q_mt` 436 -> 353.
+No GPU here: the arithmetic only.
 """
 from __future__ import annotations
 
@@ -148,16 +148,45 @@ class TheMixedStepShape(unittest.TestCase):
                          ((7158 - 127 - 128) * 128, 127, 8064))
         self.assertEqual(mixed_step_shape(262144, 16384, 128, 16512, 7158, 128, 11_400_000),
                          (262144, 127, 89728))
-        # the token cap binds first when it leaves fewer than max_rows - 1
-        self.assertEqual(mixed_step_shape(262144, 16384, 128, 16400, 7158, 128, 1_040_000)[1], 16)
+        # a cap only 16 tokens over the budget still carries max_rows - 1 decode rows: the
+        # prompt part shrinks to make room (`mixed_prompt_rows`), not the decode rows
+        self.assertEqual(mixed_step_shape(262144, 16384, 128, 16400, 7158, 128, 1_040_000)[1], 127)
+        # the token cap binds first when, less one block of prompt, it holds fewer rows
+        self.assertEqual(mixed_step_shape(262144, 128, 128, 200, 7158, 128, 1_040_000)[1], 72)
 
     def test_a_short_pool_runs_nothing(self):
-        """Boundary: no room for a prefix as long as the chunk, or a step cap with no room for
-        a decode row, runs no mixed step; a tiny pool still gives each row one block."""
+        """Boundary: no room for a prefix as long as the chunk, or a step cap of one block
+        (no room for a decode row beside a block of prompt), runs no mixed step; a tiny pool
+        still gives each row one block."""
         from tnd.memory_probe import mixed_step_shape
         self.assertIsNone(mixed_step_shape(32768, 16384, 128, 16512, 300, 128, 10 ** 6))
-        self.assertIsNone(mixed_step_shape(262144, 16384, 128, 16384, 7158, 128, 10 ** 6))
+        self.assertIsNone(mixed_step_shape(262144, 128, 128, 128, 7158, 128, 10 ** 6))
         self.assertEqual(mixed_step_shape(262144, 16384, 128, 16512, 7158, 128, 1000)[2], 128)
+
+    def test_a_budget_equal_to_the_cap_still_measures_decode_rows(self):
+        """1x H100, Qwen2.5-7B: ``TND_MAX_PREFILL_TOKENS=8192`` with an 8,192-token
+        cap, 931 rows a step, 16-token blocks, a 32,768-token walk in a 2,048-block pool:
+        930 decode rows, and the chunk
+        beside them shrinks to 7,248 rows so the step stays within the cap."""
+        from tnd.memory_probe import mixed_prompt_rows, mixed_step_shape
+        shape = mixed_step_shape(32768, 8192, 931, 8192, 2048, 16, 1_017_488)
+        self.assertIsNotNone(shape)
+        c, d, _ = shape
+        self.assertEqual((c, d), (9696, 930))
+        p = mixed_prompt_rows(8192, d, 8192, 16)
+        self.assertEqual(p, 7248)
+        self.assertLessEqual(p + d, 8192)
+        self.assertEqual(p % 16, 0)
+
+    def test_the_prompt_part_shrinks_only_when_the_cap_needs_it(self):
+        """`mixed_prompt_rows`: the budget's rows when they fit beside the decode rows (the
+        default 1,024-row budget under the 8,192 cap), whole blocks under the cap otherwise;
+        MTP pairs take two tokens a decode row."""
+        from tnd.memory_probe import mixed_prompt_rows
+        self.assertEqual(mixed_prompt_rows(1024, 930, 8192, 16), 1024)
+        self.assertEqual(mixed_prompt_rows(4096, 930, 8192, 16), 4096)
+        self.assertEqual(mixed_prompt_rows(16384, 127, 16400, 128), 16256)
+        self.assertEqual(mixed_prompt_rows(16384, 127, 16400, 128, 2), 16128)
 
     def test_the_batch_reads_the_prefix_and_writes_only_its_own_blocks(self):
         """`mixed_batch`: decode rows first, each at ``decode_ctx`` over the prefix's first
@@ -202,8 +231,8 @@ class TheMixedStepShape(unittest.TestCase):
         self.assertEqual(b["seq_lens"].tolist(), [514, 514, 514, 4096])
         self.assertEqual(b["sample_indices"].tolist(), [1, 3, 5, 1029])
         self.assertEqual(b["spec_k"].tolist(), [1, 1, 1, 0])
-        self.assertEqual(mixed_step_shape(262144, 16384, 128, 16400, 7158, 128, 1_040_000, 2)[1],
-                         8)
+        self.assertEqual(mixed_step_shape(262144, 128, 128, 200, 7158, 128, 1_040_000, 2)[1],
+                         36)
 
     def test_a_measured_mixed_step_drops_the_headroom(self):
         """The reserve is the largest measured footprint, the mixed step's included, and the

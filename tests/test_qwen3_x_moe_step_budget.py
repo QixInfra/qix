@@ -40,10 +40,10 @@ def step_bytes(d, lens, cont):
 
 
 def test_the_count_holds_the_linear_state_and_the_expert_workspace():
-    # one slot: 30 x (conv window 8,192 x 4 x 2 B + recurrent 32 x 128 x 128 x 4 B + 4 B)
+    # one slot: 30 x (conv window 8,192 x 4 x 2 B + bf16 recurrent 32 x 128 x 128 x 2 B + 4 B)
     per_slot = linear_state_bytes_per_request(Q36)
-    assert per_slot == 30 * (8192 * 4 * 2 + 32 * 128 * 128 * 4 + 4) == 64_880_760
-    # 113 decode rows gather their recurrent state: 3 live copies of 2 MiB a row, per layer
+    assert per_slot == 30 * (8192 * 4 * 2 + 32 * 128 * 128 * 2 + 4) == 33_423_480
+    # 113 decode rows gather their recurrent state in fp32: 3 live copies of 2 MiB a row, per layer
     dec = step_transient_bytes(Q36, decode_rows=113, moe_block_m=BM)
     assert dec["linear_decode"] >= 3 * 113 * 2 * MIB
     assert dec["total"] >= dec["linear"] > 3 * 113 * 2 * MIB

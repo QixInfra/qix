@@ -220,12 +220,15 @@ struct BatchDictCache {
     CachedArray logit_bitmasks;
     CachedArray seeds;
     CachedArray temperature, top_p, top_k, min_p, ignore_eos;
+    CachedArray penalty_slot, repetition_penalty, frequency_penalty, presence_penalty;
+    CachedArray seed_slot, seed_prompt_len, seed_offsets, seed_tokens;
     CachedArray row_token_in_flight;
     CachedArray spec_k, spec_slots, row_shift_from_carry;
     CachedArray req_slot;
     CachedArray slot_owner;
     CachedArray ckpt_restore_plane;
     CachedArray ckpt_save_plane;
+    CachedArray ckpt_edge_plane, ckpt_edge_tokens;
     CachedArray graph_plan, row_plans;
     bool host_keys = false;  // the dict holds the host tier's copy lists
     bool initialized = false;
@@ -241,6 +244,45 @@ void put_spec_rows(BatchDictCache& c, const tnd::BatchAssembler::AssembledBatch&
     c.spec_slots.put_or_drop(c.d, "spec_slots", b.spec_slots, b.num_reqs);
     c.row_shift_from_carry.put_or_drop(c.d, "row_shift_from_carry",
                                        b.row_shift_from_carry, b.num_reqs);
+}
+
+// The per-row penalty arrays and the slot seeds (RowSampling). Only a
+// step with a penalised row carries them; every other step deletes the keys, so
+// the Python side finds `penalty_slots` absent and pays one dict lookup. The
+// seed keys come only on a step that fills a slot, and are deleted otherwise:
+// the dict is reused, and a stale seed would wipe a slot's counts again.
+void put_penalty_rows(BatchDictCache& c, const tnd::BatchAssembler::AssembledBatch& b,
+                      const RowSampling* rows) {
+    py::dict& d = c.d;
+    const bool pen = rows != nullptr && rows->penalty_rows > 0;
+    const py::ssize_t n = b.num_reqs;
+    c.penalty_slot.put_or_drop(d, "penalty_slots",
+                               pen ? const_cast<int32_t*>(rows->penalty_slot) : nullptr, n);
+    c.repetition_penalty.put_or_drop(
+        d, "repetition_penalty", pen ? const_cast<float*>(rows->repetition_penalty) : nullptr, n);
+    c.frequency_penalty.put_or_drop(
+        d, "frequency_penalty", pen ? const_cast<float*>(rows->frequency_penalty) : nullptr, n);
+    c.presence_penalty.put_or_drop(
+        d, "presence_penalty", pen ? const_cast<float*>(rows->presence_penalty) : nullptr, n);
+    if (pen) {
+        d["penalty_rows"] = rows->penalty_rows;
+        d["penalty_num_slots"] = rows->penalty_num_slots;
+    } else if (d.contains("penalty_rows")) {
+        PyDict_DelItemString(d.ptr(), "penalty_rows");
+        PyDict_DelItemString(d.ptr(), "penalty_num_slots");
+    }
+    const bool seeds = pen && rows->n_seeds > 0;
+    const py::ssize_t ns = seeds ? rows->n_seeds : 0;
+    c.seed_slot.put_or_drop(d, "penalty_seed_slots",
+                            seeds ? const_cast<int32_t*>(rows->seed_slot) : nullptr, ns);
+    c.seed_prompt_len.put_or_drop(d, "penalty_seed_prompt_len",
+                                  seeds ? const_cast<int32_t*>(rows->seed_prompt_len) : nullptr,
+                                  ns);
+    c.seed_offsets.put_or_drop(d, "penalty_seed_offsets",
+                               seeds ? const_cast<int32_t*>(rows->seed_offsets) : nullptr, ns + 1);
+    c.seed_tokens.put_or_drop(d, "penalty_seed_tokens",
+                              seeds ? const_cast<int32_t*>(rows->seed_tokens) : nullptr,
+                              seeds ? rows->seed_offsets[ns] : 0);
 }
 
 void fill_batch_dict(BatchDictCache& c,
@@ -347,6 +389,20 @@ void fill_batch_dict(BatchDictCache& c,
     } else if (d.contains("ckpt_save_plane")) {
         PyDict_DelItemString(d.ptr(), "ckpt_save_plane");
     }
+    // Edge saves (BlockManager::enable_state_edge_saves): the plane each row's
+    // forward writes and the row tokens to the saved edge; -1 / 0 for none.
+    if (b.ckpt_edge_plane != nullptr) {
+        d["ckpt_edge_plane"] =
+            c.ckpt_edge_plane.view_1d<int32_t>(b.ckpt_edge_plane, b.num_reqs);
+    } else if (d.contains("ckpt_edge_plane")) {
+        PyDict_DelItemString(d.ptr(), "ckpt_edge_plane");
+    }
+    if (b.ckpt_edge_tokens != nullptr) {
+        d["ckpt_edge_tokens"] =
+            c.ckpt_edge_tokens.view_1d<int32_t>(b.ckpt_edge_tokens, b.num_reqs);
+    } else if (d.contains("ckpt_edge_tokens")) {
+        PyDict_DelItemString(d.ptr(), "ckpt_edge_tokens");
+    }
 
     // The step's CUDA-graph plan (csrc/core/graph_planner.h), raw bytes for
     // tnd/graph_family.py. Mirrors engine_core.cpp batch_to_dict_().
@@ -384,6 +440,9 @@ void fill_batch_dict(BatchDictCache& c,
             b.logit_bitmasks, b.num_reqs, bitmask_size);
         // Rows whose mask a grammar wrote; 0 = every row all ones.
         d["grammar_rows"] = b.num_grammar_rows;
+        // Rows whose mask comes after the launch (AsyncForwardFns::apply_mask);
+        // set on every step, since the dict is reused.
+        d["mask_deferred_rows"] = b.num_mask_deferred_rows;
     }
 
     // Per-row sampling settings. PER-ROW data belongs in the batch dict, not
@@ -418,6 +477,7 @@ void fill_batch_dict(BatchDictCache& c,
             if (d.contains(key)) PyDict_DelItemString(d.ptr(), key);
         }
     }
+    put_penalty_rows(c, b, rows);
 }
 
 // Fields that compose the sp_dict: the step's shared settings (the first real
@@ -733,7 +793,8 @@ ForwardSampleFn make_python_forward_bridge(py::object forward_cb,
             }
             py::dict& sp_dict = state->sp_dict;
 
-            // M1: output_token_ids = None (penalties history threaded in M2).
+            // output_token_ids is always None: penalties ride in the batch dict
+            // (RowSampling's penalty arrays, put_penalty_rows).
             py::dict result =
                 forward_cb(batch_dict, sp_dict, py::none()).cast<py::dict>();
 
@@ -789,7 +850,8 @@ AsyncForwardFns make_python_async_bridge(py::object launch_cb,
                                          py::object collect_cb,
                                          int32_t max_blocks_per_seq,
                                          int32_t vocab_size,
-                                         py::object mark_cb) {
+                                         py::object mark_cb,
+                                         py::object mask_cb) {
     struct State {
         BatchDictCache batch;
         py::dict sp_dict;
@@ -866,6 +928,28 @@ AsyncForwardFns make_python_async_bridge(py::object launch_cb,
                 std::string msg = e.what();
                 e.discard_as_unraisable("tnd async spec rollback mark");
                 throw std::runtime_error("python spec rollback mark failed: " + msg);
+            }
+        };
+    }
+    // The late token mask of a step's deferred rows (AsyncForwardFns::apply_mask).
+    // Called only on a step that has such rows, so the arrays it builds cost
+    // nothing on a step without a grammar row.
+    if (!mask_cb.is_none()) {
+        fns.apply_mask = [mask_cb](int32_t slot, const int32_t* rows, const uint32_t* masks,
+                                   int32_t n, int32_t words) {
+            py::gil_scoped_acquire gil;
+            try {
+                py::array_t<int32_t> r(n);
+                std::memcpy(r.mutable_data(), rows, static_cast<size_t>(n) * sizeof(int32_t));
+                py::array_t<uint32_t> m({static_cast<py::ssize_t>(n),
+                                         static_cast<py::ssize_t>(words)});
+                std::memcpy(m.mutable_data(), masks,
+                            static_cast<size_t>(n) * static_cast<size_t>(words) * sizeof(uint32_t));
+                mask_cb(slot, r, m);
+            } catch (py::error_already_set& e) {
+                std::string msg = e.what();
+                e.discard_as_unraisable("tnd async late token mask");
+                throw std::runtime_error("python late token mask failed: " + msg);
             }
         };
     }

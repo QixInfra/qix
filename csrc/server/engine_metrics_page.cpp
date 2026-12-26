@@ -305,7 +305,7 @@ EngineMetricsPage::EngineMetricsPage(const std::string& model_id,
   // for one of two reasons (why_private()):
   //   shared_file_exists  the O_EXCL create failed with EEXIST: another copy
   //                       without a slot owns the file, or an earlier instance
-  // left it (_server
+  // left it (_server,
   //                       section 8);
   //   no_shared_file      no tnd-metrics group, unreadable start ticks, or the
   //                       file could not be created (no /run/tnd): a pip

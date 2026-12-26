@@ -253,6 +253,26 @@ refusals use it:
 
 How these refusals are counted is in [metrics.md](metrics.md#refused-requests).
 
+### Finding one request in the logs
+
+Every response carries an `X-Request-Id` header: the client's own value, or one the server made
+([openai-server.md](openai-server.md#header)). Ask the user for it, then search the logs for
+`request_id=<id>`.
+
+- **The node router** prints it in the `done` line of each request (`[TND-NODE] done ... request_id=<id>`), and sends
+  the same id to the copy.
+- **The engine** prints it in the lines it writes about one request: `REJECT req <n> request_id=<id>` and
+  `QUEUE TIMEOUT req <n> request_id=<id>`. `<n>` is the engine's own request number.
+- **One line per finished request** is off by default. Start the engine with `TND_SERVER_REQUEST_LOG=1` to get
+
+  ```
+  [TND-SERVE-REQUEST] [tnd] done request_id=<id> req=<n> POST /v1/chat/completions status=200 total_ms=1234
+  ```
+
+  `req` is `-` for a request the engine never accepted (a `400`, a `404`, `/health`). The line holds the id, numbers,
+  the method and the path. It never holds the query string, a header, the prompt or the reply. It is written to
+  stderr after the response, so leave it off when nothing reads the engine's stderr.
+
 ### Request priority
 
 A request may carry `priority`, an integer; lower runs first, and the default is 0

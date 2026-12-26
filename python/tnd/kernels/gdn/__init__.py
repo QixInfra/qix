@@ -20,6 +20,9 @@ Public names:
 - `rmsnorm_gated`: gated RMSNorm, ``rmsnorm(x) * w * silu(z)`` by default.
 - `conv_decode_update` (TND, not vendored): one decode step of the layer's causal conv, in place
   in the window pool, writing q, k and v contiguously for the recurrent kernel.
+- `conv_prompt_qkv` and `conv_prompt_window` (TND, not vendored): the causal conv of packed prompt
+  rows. The first writes contiguous q, k and v with q and k L2-normalised, the second stores each
+  row's window.
 - `fused_gdn_decode` (TND, not vendored): one decode step's gates, delta rule, state update, bf16
   cast, gated RMSNorm and ``applied`` store in one kernel, one program per (row, value head).
 - `fused_recurrent_verify_tuples` and `replay_verify_tuples` (TND, not vendored): a speculative
@@ -40,6 +43,8 @@ _EXPORTS = {
     'rmsnorm_gated': 'tnd.kernels.gdn.layernorm_gated',
     'layer_norm_fwd': 'tnd.kernels.gdn.layernorm_gated',
     'conv_decode_update': 'tnd.kernels.gdn.conv_decode',
+    'conv_prompt_qkv': 'tnd.kernels.gdn.conv_prompt',
+    'conv_prompt_window': 'tnd.kernels.gdn.conv_prompt',
     'fused_gdn_decode': 'tnd.kernels.gdn.fused_decode',
     'fused_recurrent_verify_tuples': 'tnd.kernels.gdn.verify_tuples',
     'replay_verify_tuples': 'tnd.kernels.gdn.verify_tuples',

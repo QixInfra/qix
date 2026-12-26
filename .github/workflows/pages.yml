@@ -1,4 +1,4 @@
-# Docs: build the MkDocs site from docs/user/ and publish it to GitHub Pages (https://iturintel.github.io/qix/).
+# Docs: build the MkDocs site from docs/user/ and publish it to GitHub Pages (https://iturainfra.github.io/qix/).
 # Runs on a push to main that touches the docs, or by hand. Settings -> Pages -> Source must be "GitHub Actions".
 #
 # Written by oss/prepare_public.py from the private repository (oss/public-pages.yml).

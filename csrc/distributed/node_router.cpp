@@ -22,6 +22,7 @@
 
 #include "csrc/server/tnd_httplib.h"
 #include "csrc/server/deadline_header.h"
+#include "csrc/server/request_id_http.h"
 #include "csrc/server/client_socket.h"
 
 #include "csrc/distributed/node_router_fds.h"
@@ -2018,14 +2019,17 @@ httplib::Headers end_to_end_headers(const httplib::Request &req) {
 }
 
 // `all` false (no identity provider): the three headers the router has always
-// passed on. `all` true: every end-to-end header (end_to_end_headers).
+// passed on, and the request's id (X-Request-Id, request_id_http.h), so the copy
+// answers and logs under the id the router's own response carries.
+// `all` true: every end-to-end header (end_to_end_headers), the id among them.
 httplib::Headers forward_headers(const httplib::Request &req, double request_deadline,
                                  bool all = false) {
   httplib::Headers h;
   if (all) {
     h = end_to_end_headers(req);
   } else {
-    for (const char *name : {"Authorization", "Accept", "x-session-id"}) {
+    for (const char *name :
+         {"Authorization", "Accept", "x-session-id", tnd::server::kRequestIdHeader}) {
       if (req.has_header(name))
         h.emplace(name, req.get_header_value(name));
     }
@@ -2053,7 +2057,7 @@ httplib::Headers forward_headers(const httplib::Request &req, double request_dea
 // cause was the router's own sockets: first the 1,024 descriptor limit
 // (csrc/distributed/fd_limit.h), then, with the limit raised, httplib's select()
 // refusing every socket numbered 1,024 or above. Both are fixed (poll():
-// csrc/server/tnd_httplib.h)
+// csrc/server/tnd_httplib.h),
 // so this retry no longer covers a known failure; a refused connect now means
 // the copy is not listening.
 //
@@ -2194,6 +2198,7 @@ bool body_model(const std::string &body, std::string *model) {
 struct DoneRecord {
   NodeRouterPolicy *policy;
   std::string key; // first 12 chars of the routing key
+  std::string request_id; // the request's X-Request-Id, the same one the copy logs
   std::string pin_key; // the full key when the mode pins conversations, else ""
   int copy = -1;
   int status = 0;
@@ -2229,7 +2234,8 @@ struct DoneRecord {
              " total_ms=" + std::to_string(elapsed_us() / 1000) + " end=" + end +
              (connect_retries.load() > 0
                   ? " connect_retries=" + std::to_string(connect_retries.load())
-                  : std::string()));
+                  : std::string()) +
+             tnd::server::request_id_field(request_id));
     policy->note_done(copy, end == "ok");
     if (identity)
       identity->end = end;
@@ -2403,7 +2409,9 @@ NodeRouter::NodeRouter(NodeRouterConfig cfg)
   impl_->srv.set_read_timeout(io);
   impl_->srv.set_write_timeout(io);
   // A bare POST (no Content-Length, not chunked) has an empty body; httplib would read until EOF.
-  tnd::server::default_missing_length_to_empty_body(impl_->srv);
+  // The same call gives every request an id and every response its X-Request-Id header
+  // (request_id_http.h). The router's `done` line carries the id, so no second line is asked for.
+  tnd::server::install_request_id(impl_->srv);
 
   auto proxy = [this](RouterRouteIndex route, const httplib::Request &req,
                       httplib::Response &res) {
@@ -2445,6 +2453,7 @@ NodeRouter::NodeRouter(NodeRouterConfig cfg)
     // request is not routed, counted or pinned.
     if (!policy_.ready() && !policy_.check_ready()) {
       auto refused = std::make_shared<DoneRecord>(&policy_, sig.first.substr(0, 12));
+      refused->request_id = tnd::server::request_id_of(req);
       refused->identity = identity;
       refused->status = 503;
       refused->end = "not-ready";
@@ -2470,6 +2479,7 @@ NodeRouter::NodeRouter(NodeRouterConfig cfg)
     // group the probe finds down is still rerouted, in decide_load.
     const int attempts = (cfg_.on_dead == OnDead::kReroute && !by_load) ? 2 : 1;
     auto rec = std::make_shared<DoneRecord>(&policy_, sig.first.substr(0, 12));
+    rec->request_id = tnd::server::request_id_of(req);
     rec->identity = std::move(identity);
     if (by_session)
       rec->pin_key = sig.first;

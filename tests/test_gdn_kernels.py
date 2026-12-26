@@ -533,6 +533,46 @@ def test_layer_prompt_graph_rows_match_the_eager_rows(kernels):
         assert torch.equal(store_g.ssm[0, s], ssm) and torch.equal(store_g.conv[0, s], conv)
 
 
+def test_conv_prompt_kernels_match_a_torch_conv_run_row_by_row():
+    """`conv_prompt_qkv` and `conv_prompt_window` over packed rows, against `F.conv1d`, SiLU and
+    the L2 norm run on each row alone: a row that continues a window, a fresh row whose slot holds
+    NaN, a row of 2 tokens (shorter than the 4-column conv) that continues, a zero-length row and a
+    row of 130 tokens (several token blocks). ``mixed`` is a strided view, as the model passes it."""
+    from tnd.kernels.gdn.conv_prompt import conv_prompt_qkv, conv_prompt_window
+
+    C, KC, key_dim = 2 * H * K + HV * V, 4, H * K
+    gen = torch.Generator().manual_seed(61)
+    lens, slots, fresh = [70, 5, 2, 0, 130], [3, 0, 4, 5, 1], [1.0, 0.0, 1.0, 1.0, 1.0]
+    cu = torch.tensor([0] + lens).cumsum(0)
+    L = int(cu[-1])
+    mixed = torch.randn(L, C + 7, generator=gen)[:, :C]
+    weight = torch.randn(C, KC, generator=gen)
+    state = torch.randn(6, C, KC, generator=gen)
+    state[0] = float("nan")
+    want_out, want_state = [], state.clone()
+    for r, n in enumerate(lens):
+        kept = state[slots[r]] if fresh[r] else torch.zeros(C, KC)
+        full = torch.cat([kept, mixed[int(cu[r]):int(cu[r + 1])].t()], dim=1)
+        want_state[slots[r]] = full[:, -KC:]
+        if n:
+            x = torch.nn.functional.conv1d(full[None, :, 1:], weight[:, None], groups=C)[0]
+            want_out.append(torch.nn.functional.silu(x).t())
+    x = torch.cat(want_out)
+    row_of = torch.repeat_interleave(torch.arange(len(lens)), torch.tensor(lens))
+    idx, keep = torch.tensor(slots), torch.tensor(fresh)
+
+    q, k, v = conv_prompt_qkv(mixed, state, weight, row_of, cu, idx, keep, key_dim, K,
+                              torch.float32)
+    conv_prompt_window(mixed, state, cu, idx, idx, keep)
+
+    tol = dict(rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(q, _l2norm(x[:, :key_dim].reshape(L, H, K)).reshape(L, -1), **tol)
+    torch.testing.assert_close(k, _l2norm(x[:, key_dim:2 * key_dim].reshape(L, H, K)).reshape(L, -1),
+                               **tol)
+    torch.testing.assert_close(v, x[:, 2 * key_dim:], **tol)
+    assert torch.equal(state, want_state)
+
+
 # ----------------------------------------------------------------- fused decode (plan W3.6a/b)
 
 

@@ -50,7 +50,7 @@ NodeProbe probe_node(std::optional<std::vector<GpuInfo>> *machine = nullptr);
 // run the real planner for a GPU node that has not been bought yet (the benchmark harness checks a contract's TND
 // arm this way, before `buy`). Families are the ones the serving profiles know, with the GPU name, memory and
 // compute capability the planner's own tests use: b300, b200, h200, h100, and the small-GPU cards rtx5090,
-// rtx5080, rtx5060ti8, rtx4090, l4, a100-40, a100-80. Count is 1 to 16. The host memory
+// rtx5080, rtx5070ti, rtx5070, rtx5060ti8, rtx4090, l4, a100-40, a100-80. Count is 1 to 16. The host memory
 // is left unset: no plan decision reads it. nullopt, with `*error` set, for anything else.
 std::optional<NodeProbe> assumed_node(const std::string &spec, std::string *error);
 

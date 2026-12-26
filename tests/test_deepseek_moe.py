@@ -312,6 +312,19 @@ class TestDeepseekMoE(unittest.TestCase):
             w, _ = moe._route(torch.randn(2, 64))
         self.assertTrue(torch.isfinite(w).all())
 
+    def test_gated_shared_refuses_where_the_reduce_cannot_fold_it(self):
+        """``gated_shared`` folds Qwen3.6's gated shared expert into the FP8 routed reduce.
+        Off that arm (CPU, bf16 experts, shared experts of its own) it must raise, not drop
+        the shared expert."""
+        import torch
+        from tnd.models.deepseek import DeepseekMoE
+        moe = DeepseekMoE(_cfg()).eval()
+        x = torch.randn(3, 64)
+        self.assertFalse(moe.folds_gated_shared(x))
+        with self.assertRaisesRegex(RuntimeError, "folds_gated_shared"):
+            with torch.no_grad():
+                moe(x, gated_shared=(torch.zeros(3, 64), torch.zeros(3, 1), None))
+
     def test_full_model_with_moe_finite(self):
         """Tiny DeepSeek with MoE layers (first_k_dense_replace=1) → finite logits."""
         import torch

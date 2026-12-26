@@ -7,6 +7,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -73,10 +77,24 @@ pid_t spawn(const std::vector<std::string> &argv, const std::vector<std::string>
     return -1;
   }
   CArgs a(argv), e(env);
+  const pid_t parent = ::getpid();
   const pid_t pid = ::fork();
   if (pid < 0) return -1;
   if (pid == 0) {
     ::setpgid(0, 0);
+#ifdef __linux__
+    // The child leads its own process group, so a hangup or Ctrl-C at the
+    // terminal does not reach it. When tnd-serve died (ssh closed, SIGKILL,
+    // OOM kill), the router kept port 8000 and each rank kept its GPU memory,
+    // and the next start failed on both. SIGTERM on the parent's death ends
+    // the child the way stop_all would. The getppid test covers a parent that
+    // died between fork and prctl. spawn runs on run_group's own thread, which
+    // lives as long as the group, so a thread exit cannot fire it early.
+    ::prctl(PR_SET_PDEATHSIG, SIGTERM);
+    if (::getppid() != parent) ::_exit(127);
+#else
+    (void)parent;
+#endif
     if (out_fd >= 0) {
       ::dup2(out_fd, STDOUT_FILENO);
       ::dup2(out_fd, STDERR_FILENO);

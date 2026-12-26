@@ -1,6 +1,6 @@
 """The model runner reads a decode region that holds verify rows.
 
-, phase R build step 4. From
+phase R build step 4. From
 step 5 on, a verify row (one confirmed token plus `spec_k` drafts) is a decode
 row, placed after the 1-token rows of the decode region. These tests hand the
 runner such a batch now, while the scheduler still labels verify rows prefill:

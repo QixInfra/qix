@@ -1125,7 +1125,7 @@ def _probe_wide_topk() -> None:
 _WIDE_TOPK: bool | None = None
 
 # ---- the decode cluster top-k (csrc/models/v4_decode_topk.cu) ---------------------------------
-# row G3: one launch per layer in place of FlashInfer's radix top_k
+# row G3: one launch per layer in place of FlashInfer's radix top_k,
 # the ``.long()`` copy and `_order_flat_kernel`.
 
 DECODE_TOPK_ENV = "TND_V4_DECODE_TOPK"
@@ -1481,7 +1481,7 @@ def index_score_gathered(q: torch.Tensor, entries_flat: torch.Tensor, ids: torch
         raise ValueError(f"D must be a power of two >= 16, got {D}")
     HP = max(16, 1 << (H - 1).bit_length())
     q = q if q.stride(-1) == 1 else q.contiguous()
-    # An MXFP4 key lane read in place (`mx4_pages`)
+    # An MXFP4 key lane read in place (`mx4_pages`):
     # the tile decodes the pages; no bf16 copy of the keys exists.
     pages = getattr(entries_flat, "mx4_pages", None)
     epb = 1

@@ -46,6 +46,7 @@ path and the test reference.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 from typing import Any, NamedTuple
@@ -103,14 +104,14 @@ def is_hybrid_config(config) -> bool:
 def linear_state_bytes_per_request(config, conv_dtype_bytes: int = 2) -> int:
     """Bytes one request slot holds across every linear layer: the conv window
     (``conv_dim x kernel`` in the model dtype: the last ``kernel`` inputs, one more than the
-    conv needs, so a retried step can recompute its output, `LinearStateStore`), the fp32
-    recurrent state (``value_heads x key_dim x value_dim``) and the int32 position the layer
-    last applied. Qwen3.6-35B-A3B: 30 x (8,192 x 4 x 2 + 32 x 128 x 128 x 4 + 4) =
-    64,880,760 B (61.9 MiB)."""
+    conv needs, so a retried step can recompute its output, `LinearStateStore`), the recurrent
+    state (``value_heads x key_dim x value_dim``, also in the model dtype) and the int32
+    position the layer last applied. Qwen3.6-35B-A3B: 30 x (8,192 x 4 x 2 + 32 x 128 x 128 x 2
+    + 4) = 33,423,480 B (31.9 MiB); the fp32 state it replaced made 64,880,760 B (61.9 MiB)."""
     kinds = layer_kinds(config)
     n_lin = kinds.count(LINEAR)
     conv = _conv_dim(config) * int(config.linear_conv_kernel_dim) * int(conv_dtype_bytes)
-    return n_lin * (conv + _ssm_bytes_per_layer(config) + 4)
+    return n_lin * (conv + _ssm_bytes_per_layer(config, conv_dtype_bytes) + 4)
 
 
 def linear_state_store_rows(slots: int) -> int:
@@ -119,20 +120,17 @@ def linear_state_store_rows(slots: int) -> int:
     Three parts: the slots asked for, at least two of them (the start-up memory probe runs a
     two-prompt step whose rows take slots 0 and 1, so a one-row server still needs two), and
     one trash row that padded graph rows write to. Qwen3.6-35B-A3B at ``--max-num-seqs 1``:
-    3 rows = 185.7 MiB, where pricing one slot would count 61.9 MiB."""
+    3 rows = 95.6 MiB, where pricing one slot would count 31.9 MiB."""
     return max(int(slots), 2) + 1
 
 
-#: Why a saved plane holds the recurrent state in bf16 while the live `LinearStateStore.ssm`
-#: stays fp32 (`state_plane_dtype`). vLLM stores the Gated DeltaNet state in bf16 with
-#: ``--mamba-ssm-cache-dtype bfloat16``; SGLang stores its recurrent checkpoints in int8. The
-#: bf16 plane halves the state part of a plane: Qwen3.6-35B-A3B 64,389,120 B -> 32,931,840 B
-#: (61.4 -> 31.4 MiB), so twice as many planes fit the same bytes. The effect on the tokens a
-#: restored prefix produces is UNMEASURED: the logprobs probe of PLAN.md step 6 (`logits
-#: identical with and without a prefix-cache hit`) has not run on bf16 planes.
+#: Why a saved plane holds the recurrent state in bf16 (`state_plane_dtype`). The live
+#: `LinearStateStore.ssm` is in the model dtype, bf16 in a served model, so a save and a restore
+#: are exact copies there. SGLang stores its recurrent checkpoints in int8. The bf16 plane is
+#: 32,931,840 B on Qwen3.6-35B-A3B (31.4 MiB), half the fp32 plane it replaced.
 STATE_PLANE_SSM_REASON = (
-    "bf16 recurrent state in a saved plane (vLLM --mamba-ssm-cache-dtype bfloat16; SGLang keeps "
-    "int8 recurrent checkpoints); the accuracy effect is UNMEASURED")
+    "bf16 recurrent state in a saved plane, the dtype of a served model's live state (vLLM's "
+    "default too; SGLang keeps int8 recurrent checkpoints)")
 
 
 def state_plane_dtype(config) -> torch.dtype:
@@ -184,10 +182,10 @@ def _conv_dim(config) -> int:
     return 2 * kd + vd
 
 
-def _ssm_bytes_per_layer(config) -> int:
-    """One request's fp32 recurrent state in one linear layer (2 MiB on Qwen3.6)."""
+def _ssm_bytes_per_layer(config, dtype_bytes: int = 2) -> int:
+    """One request's stored recurrent state in one linear layer (1 MiB on Qwen3.6 in bf16)."""
     return (int(config.linear_num_value_heads) * int(config.linear_key_head_dim)
-            * int(config.linear_value_head_dim) * 4)
+            * int(config.linear_value_head_dim) * int(dtype_bytes))
 
 
 def full_attention_layers(config) -> int:
@@ -424,6 +422,212 @@ class _CpuPagedVerifyRunner:
         return out
 
 
+#: `FlatVerify.pending` value of a slot whose verify ran and whose accepted count the caller has
+#: not reported yet (`TndQwen3XMoeForCausalLM.note_spec_accepted`).
+PENDING_UNKNOWN = -2
+
+
+class FlatRows(NamedTuple):
+    """One forward's flat-verify inputs, views of `FlatVerify`'s static device tensors cut to the
+    forward's ``nd`` decode rows (a CUDA graph reads the same views at every replay).
+
+    Per flat row: ``dst`` = ``slot * T + offset`` (the row's place in the slot-major tuple layout),
+    ``slot`` and ``off``. Per request ``r < nd`` (requests first, pad requests name the trash
+    slot): ``req`` its slot, ``steps`` the positions to fold in at this step's head (-1: none),
+    ``base`` the ``applied`` value the slot must hold for that fold to run. ``vslots``
+    ``[slots + 1]``: ``s`` for a slot this forward verifies, else -1 (the kernel's pad rule).
+
+    The fused path (`Qwen3XGatedDeltaNet._forward_flat_fused`) reads the per-request entries
+    ``req, steps, base`` with ``first`` (the entry's first flat row) and ``lens`` (its rows): pad
+    entries ``r >= R`` name the trash slot with ``first = M + (r - R)`` and ``lens = 1``, so every
+    pad row of a graph bucket is an entry of its own. ``fold`` ``[rows]`` int32 is that path's
+    scratch: the conv launch's fold decision, read by the recurrent launch."""
+
+    dst: torch.Tensor
+    slot: torch.Tensor
+    off: torch.Tensor
+    req: torch.Tensor
+    steps: torch.Tensor
+    base: torch.Tensor
+    vslots: torch.Tensor
+    commit: bool
+    first: torch.Tensor
+    lens: torch.Tensor
+    fold: torch.Tensor
+
+
+class FlatVerify:
+    """The flattened speculative verify of the linear layers (plan 2026-12-15 section 4.1).
+
+    A verify request with ``d`` drafts runs as ``d + 1`` one-token decode rows. Attention, MoE,
+    norms and lm_head see only those rows. A linear layer groups them back by request: it runs
+    `fused_recurrent_verify_tuples` from the slot's state, writes nothing to the state, and keeps
+    each position's ``(u, k, g)`` tuple and conv input here, slot-major
+    (``[layers, slots + 1, T, ...]``, ``T = K + 1``). The next forward that runs the request folds
+    the accepted positions in at each layer's head (`flat_commit_rows`: one `replay_verify_tuples`
+    launch, the conv window rebuilt from ``conv_in``, ``applied`` advanced).
+
+    Host bookkeeping (``pending``, ``base``, one entry per slot): ``pending[s]`` is the last
+    position index to fold in (-1: nothing, `PENDING_UNKNOWN`: the verify ran and its accepted
+    count has not been reported), ``base[s]`` the ``applied`` value the slot holds before the
+    fold. A fold runs only where ``applied == base``, so a forward run twice (an out-of-memory
+    retry, a timing repeat) never folds twice.
+
+    Static step tensors (``static``, one int64 buffer, one non-blocking upload a step): see
+    `FlatRows`. Defaults name the trash slot with nothing to fold, so a warm-up, probe or capture
+    forward reads and writes only the trash row."""
+
+    def __init__(self, store: "LinearStateStore", spec_tokens: int, max_rows: int):
+        k = int(spec_tokens)
+        if k < 1:
+            raise ValueError(f"FlatVerify: spec_tokens must be >= 1, got {spec_tokens!r}")
+        layers, n, conv_dim, _kw = store.conv.shape
+        hv, kd, vd = store.ssm.shape[2:]
+        dev = store.ssm.device
+        self.T = k + 1
+        self.max_rows = max(int(max_rows), 1)
+        self.n = int(n)
+        self.trash = store.trash
+        self.u = torch.zeros(layers, n, self.T, hv, vd, dtype=torch.float32, device=dev)
+        self.k = torch.zeros(layers, n, self.T, hv, kd, dtype=torch.float32, device=dev)
+        self.g = torch.zeros(layers, n, self.T, hv, dtype=torch.float32, device=dev)
+        self.conv_in = torch.zeros(layers, n, self.T, conv_dim, dtype=store.conv.dtype,
+                                   device=dev)
+        m = self.max_rows
+        self._parts = (m, m, m, m, m, m, m, m, self.n)
+        self.static = torch.empty(sum(self._parts), dtype=torch.int64, device=dev)
+        (self.dst, self.slot, self.off, self.req, self.steps, self.base, self.first, self.lens,
+         self.vslots) = self.static.split(self._parts)
+        self.fold = torch.full((m,), -1, dtype=torch.int32, device=dev)
+        self.pending = np.full(self.n, -1, dtype=np.int64)
+        self.base_host = np.full(self.n, -1, dtype=np.int64)
+        self.any_commit = False
+        self._undo = None
+        self._upload(self._default_host())
+
+    def memory_bytes(self) -> int:
+        return sum(t.numel() * t.element_size()
+                   for t in (self.u, self.k, self.g, self.conv_in, self.static, self.fold))
+
+    def _default_host(self) -> np.ndarray:
+        m, tr, T = self.max_rows, self.trash, self.T
+        vs = np.full(self.n, -1, dtype=np.int64)
+        vs[tr] = tr
+        return np.concatenate([np.full(m, tr * T), np.full(m, tr), np.zeros(m),
+                               np.full(m, tr), np.full(m, -1), np.full(m, -2),
+                               np.arange(m), np.ones(m), vs]).astype(np.int64)
+
+    def _upload(self, host: np.ndarray) -> None:
+        t = torch.from_numpy(host)
+        if self.static.is_cuda:
+            t = t.pin_memory()
+        self.static.copy_(t, non_blocking=True)
+
+    def rows(self, nd: int, capturing: bool) -> FlatRows:
+        if nd > self.max_rows:
+            raise ValueError(f"Qwen3.5/3.6 flat verify: {nd} decode rows, the static step "
+                             f"tensors hold {self.max_rows}")
+        return FlatRows(self.dst[:nd], self.slot[:nd], self.off[:nd], self.req[:nd],
+                        self.steps[:nd], self.base[:nd], self.vslots,
+                        bool(capturing or self.any_commit), self.first[:nd], self.lens[:nd],
+                        self.fold[:nd])
+
+    def set_step(self, slots, starts, lens, prompt_slots=()) -> None:
+        """This step's rows, host arrays: ``slots``, ``starts`` (first position) and ``lens``
+        (``1 + drafts``) of each decode row, in batch order, and the slots of the prompt rows.
+        Uploads the static tensors, takes this step's folds out of ``pending`` and records the
+        verify each row runs. Raises when a row's slot still waits for its accepted count."""
+        slots = np.asarray(slots, dtype=np.int64).reshape(-1)
+        starts = np.asarray(starts, dtype=np.int64).reshape(-1)
+        lens = np.asarray(lens, dtype=np.int64).reshape(-1)
+        self._undo = (self.pending.copy(), self.base_host.copy())
+        R, T, tr = int(slots.size), self.T, self.trash
+        M = int(lens.sum()) if R else 0
+        if R and (lens.min() < 1 or lens.max() > T):
+            raise ValueError(f"Qwen3.5/3.6 flat verify: a row carries {int(lens.max())} tokens, "
+                             f"at most 1 + K = {T} fit")
+        if M > self.max_rows:
+            raise ValueError(f"Qwen3.5/3.6 flat verify: {M} flat rows, at most {self.max_rows}")
+        live = slots[(slots >= 0) & (slots != tr)]
+        if np.unique(live).size != live.size:
+            raise ValueError("Qwen3.5/3.6 flat verify: two decode rows name one slot")
+        unknown = live[self.pending[live] == PENDING_UNKNOWN]
+        if unknown.size:
+            raise RuntimeError(
+                f"Qwen3.5/3.6 flat verify: slot(s) {unknown.tolist()} ran a verify whose accepted "
+                "count was never reported (note_spec_accepted must run between two steps)")
+        host = self._default_host()
+        m = self.max_rows
+        dst, slot_r, off_r, req, steps, base, first, ents = (host[i * m:(i + 1) * m]
+                                                             for i in range(8))
+        vs = host[8 * m:]
+        s_eff = np.where((slots >= 0) & (slots < tr), slots, tr)
+        row_s = np.repeat(s_eff, lens)
+        row_t = (np.arange(M) - np.repeat(np.cumsum(lens) - lens, lens)) if M else np.zeros(0)
+        dst[:M], slot_r[:M], off_r[:M] = row_s * T + row_t, row_s, row_t
+        req[:R] = s_eff
+        first[:R] = np.cumsum(lens) - lens
+        ents[:R] = lens
+        first[R:] = M + np.arange(m - R)           # pad entries, one a pad row (ents = 1)
+        real = s_eff != tr
+        steps[:R] = np.where(real, self.pending[s_eff], -1)
+        base[:R] = np.where(real, self.base_host[s_eff], -2)
+        vs[s_eff] = s_eff
+        self.any_commit = bool((steps[:R] >= 0).any())
+        self._upload(host)
+        rs, st, ln = s_eff[real], starts[real], lens[real]
+        self.pending[rs] = np.where(ln == 1, 0, PENDING_UNKNOWN)
+        self.base_host[rs] = st - 1
+        for s in np.asarray(prompt_slots, dtype=np.int64).reshape(-1):
+            if 0 <= s < tr:
+                self.pending[s] = -1
+
+    def note_accepted(self, slots, accepted) -> int:
+        """Record each verified slot's accepted count (``1 + accepted drafts``, as the serve
+        loop's ``accepted_counts``). Rows that did not verify this way are ignored."""
+        n = 0
+        for s, a in zip(np.asarray(slots, dtype=np.int64).reshape(-1),
+                        np.asarray(accepted, dtype=np.int64).reshape(-1)):
+            if not 0 <= s < self.trash or self.pending[s] != PENDING_UNKNOWN:
+                continue
+            if not 1 <= a <= self.T:
+                raise ValueError(f"Qwen3.5/3.6 flat verify: slot {int(s)} accepted {int(a)} "
+                                 f"tokens, outside [1, {self.T}]")
+            self.pending[s] = a - 1
+            n += 1
+        return n
+
+    def undo_step(self) -> None:
+        """An out-of-memory step: give back the folds and verifies `set_step` took."""
+        if self._undo is not None:
+            self.pending, self.base_host = self._undo
+            self._undo = None
+
+
+def flat_commit_rows(store: "LinearStateStore", li: int, req, steps, base) -> None:
+    """Fold the pending verify positions of the slots ``req`` into layer ``li``'s state: the
+    recurrent state by `replay_verify_tuples`, the conv window as the last ``kernel`` columns of
+    the old window followed by the accepted conv inputs, and ``applied``. A slot is folded only
+    where ``steps >= 0`` and ``applied == base``. Device ops only, no host read, so a CUDA graph
+    captures it. Pad entries name the trash slot with ``steps = -1``."""
+    from tnd.kernels.gdn.verify_tuples import replay_verify_tuples
+    fv = store.flat
+    conv, applied = store.conv[li], store.applied[li]
+    old_app = applied.index_select(0, req)
+    live = (steps >= 0) & (old_app.to(torch.int64) == base)
+    st = torch.where(live, steps, torch.full_like(steps, -1))
+    replay_verify_tuples(store.ssm[li], fv.u[li], fv.k[li], fv.g[li], req, req, st)
+    kw = conv.shape[-1]
+    old = conv.index_select(0, req)                                       # [R, C, Kw]
+    ins = fv.conv_in[li].index_select(0, req).transpose(1, 2)            # [R, C, T]
+    ext = torch.cat([old, ins], dim=-1)
+    off = torch.where(live, steps + 1, torch.zeros_like(steps))
+    idx = (off[:, None] + torch.arange(kw, device=off.device)[None, :])[:, None, :]
+    conv.index_copy_(0, req, ext.gather(2, idx.expand(-1, ext.shape[1], -1)))
+    applied.index_copy_(0, req, torch.where(live, base + steps + 1,
+                                            old_app.to(torch.int64)).to(applied.dtype))
+
+
 class LinearStateStore:
     """Per-request state of every linear-attention layer, plus the slot each request owns.
 
@@ -438,7 +642,7 @@ class LinearStateStore:
     (`SchedulerCore::undo_failed_rows`): a row with output tokens stays running and recomputes
     the same positions; a row still in its prompt goes back to the queue. The linear layers
     that ran before the failure have already written their state, so the retry must not fold
-    the same tokens in twice. Two mechanisms, chosen by row kind
+    the same tokens in twice. Two mechanisms, chosen by row kind:
 
     * **Decode rows** (one token at position ``p``): each layer writes its conv window, its
       recurrent state and ``applied = p`` after its last allocation, so a failure leaves a
@@ -487,8 +691,14 @@ class LinearStateStore:
         self.trash = int(slots)
         n = self.slots + 1
         self.conv = torch.zeros(layers, n, conv_dim, conv_k, dtype=conv_dtype, device=device)
+        # The recurrent state is in the model dtype too, as in vLLM 0.33.0
+        # (`MambaStateDtypeCalculator`, `--mamba-ssm-cache-dtype auto`): bf16 when served. The
+        # kernels compute in fp32 and round once, when they store. Against fp32 this halves the
+        # bytes `fused_gdn_decode` moves for every row of every step: 155.2 -> 78.0 us a layer at
+        # 64 rows, 431.7 -> 199.8 us at 186 (1x H100, `benchmarks/bench_gdn_state_dtype.py`,
+        # 2026-12-23).
         self.ssm = torch.zeros(layers, n, value_heads, key_dim, value_dim,
-                               dtype=torch.float32, device=device)
+                               dtype=conv_dtype, device=device)
         self.applied = torch.full((layers, n), -1, dtype=torch.int32, device=device)
         self.owner_host = np.full(self.slots, -1, dtype=np.int64)
         self.owner = torch.full((self.slots,), -1, dtype=torch.int64, device=device)
@@ -507,9 +717,35 @@ class LinearStateStore:
         self._verify_snapshots: dict[int, _VerifySlotSnapshot] = {}
         # Host row slots from the latest bind() call, so verify snapshots avoid a D2H read.
         self._bound_row_slots: list[int] | None = None
+        # `FlatVerify` while flattened speculative verify is on (`enable_flat_spec_verify`).
+        self.flat: FlatVerify | None = None
 
     def memory_bytes(self) -> int:
-        return sum(t.numel() * t.element_size() for t in (self.conv, self.ssm, self.applied))
+        own = sum(t.numel() * t.element_size() for t in (self.conv, self.ssm, self.applied))
+        return own + (self.flat.memory_bytes() if self.flat is not None else 0)
+
+    def flat_settle(self, slot: int) -> None:
+        """Before ``slot``'s state is read outside a forward (a checkpoint save): fold its
+        pending verify positions into every layer now. Eager, a few launches per layer."""
+        fv = self.flat
+        s = int(slot)
+        if fv is None or not 0 <= s < self.trash or fv.pending[s] == -1:
+            return
+        if fv.pending[s] == PENDING_UNKNOWN:
+            raise RuntimeError(f"Qwen3.5/3.6 flat verify: slot {s} is read while its accepted "
+                               "count is unknown")
+        dev = self.ssm.device
+        req = torch.tensor([s], dtype=torch.int64, device=dev)
+        steps = torch.tensor([int(fv.pending[s])], dtype=torch.int64, device=dev)
+        base = torch.tensor([int(fv.base_host[s])], dtype=torch.int64, device=dev)
+        for li in range(self.conv.shape[0]):
+            flat_commit_rows(self, li, req, steps, base)
+        fv.pending[s] = -1
+
+    def flat_drop(self, slot: int) -> None:
+        """``slot``'s state is replaced (a checkpoint restore): its pending fold is void."""
+        if self.flat is not None and 0 <= int(slot) < self.trash:
+            self.flat.pending[int(slot)] = -1
 
     def save(self, slots) -> None:
         """Copy the state of ``slots`` as it is before this step.
@@ -777,6 +1013,44 @@ CHECKPOINT_SESSION_TOKENS = 21_654
 CHECKPOINT_STEP_PROMPT_PLANES = 1
 
 
+#: Draft tokens a row carries when the model being loaded serves flattened speculative verify
+#: (`flat_verify_load`); 0 off. Read once by `allocate_request_state`.
+_FLAT_VERIFY_LOAD = [0]
+
+
+class flat_verify_load:
+    """``with flat_verify_load(K): <load the model>``: `allocate_request_state` of a model loaded
+    inside allocates the flat-verify buffers for K drafts a row (`enable_flat_spec_verify`). The
+    runner wraps its model load in it; the state store is allocated inside that load."""
+
+    def __init__(self, spec_tokens: int):
+        self.k = max(0, int(spec_tokens or 0))
+
+    def __enter__(self):
+        self._prev = _FLAT_VERIFY_LOAD[0]
+        _FLAT_VERIFY_LOAD[0] = self.k
+        return self
+
+    def __exit__(self, *exc):
+        _FLAT_VERIFY_LOAD[0] = self._prev
+        return False
+
+
+def flat_verify_bytes_per_request(config, spec_tokens: int, conv_dtype_bytes: int = 2) -> int:
+    """Bytes one request slot holds in the flat-verify tuple buffers (`FlatVerify`) for
+    ``spec_tokens`` drafts a row: per linear layer and position ``u`` (fp32 ``[Hv, Dv]``), ``k``
+    (fp32 ``[Hv, Dk]``), ``g`` (fp32 ``[Hv]``) and the conv input (``conv_dim`` in the model
+    dtype). Qwen3.6-35B-A3B at K=3 (32 value heads, 128-dim heads, conv_dim 8,192, bf16):
+    30 x 4 x (16,384 + 16,384 + 128 + 16,384) = 5,913,600 B."""
+    if int(spec_tokens or 0) <= 0:
+        return 0
+    T = int(spec_tokens) + 1
+    hv = int(config.linear_num_value_heads)
+    per = (hv * int(config.linear_value_head_dim) * 4 + hv * int(config.linear_key_head_dim) * 4
+           + hv * 4 + _conv_dim(config) * int(conv_dtype_bytes))
+    return layer_kinds(config).count(LINEAR) * T * per
+
+
 def state_checkpoints_requested(env=None) -> bool:
     """Whether this run keeps state checkpoints: `STATE_CHECKPOINTS_ENV`, else
     `STATE_CHECKPOINTS_DEFAULT_ON`. Off: nothing is allocated, `kv_cache_spec` is the
@@ -839,8 +1113,8 @@ class StateCheckpointPlanes:
       (the lane `tnd.kv_spec.linear_state_checkpoint_lanes` prices). `LinearStateStore.conv`
       keeps one more column, the oldest; the conv never reads it, so a restore zeroes it.
     * ``ssm``: ``[layers, planes, value_heads, key_dim, value_dim]`` in ``ssm_dtype``
-      (`state_plane_dtype`, bf16), where `LinearStateStore.ssm` is fp32. `copy_out` rounds to
-      it and `copy_in` widens back.
+      (`state_plane_dtype`, bf16). `LinearStateStore.ssm` is in the model dtype: bf16 when
+      served, so both copies are exact; `copy_out` rounds the state of an fp32 model.
 
     ``tokens[p]`` is the token count plane ``p`` was saved at (-1: none, or a copy that did
     not finish). `restore` accepts a plane only at the count it was saved for, so a plane that
@@ -857,10 +1131,17 @@ class StateCheckpointPlanes:
             raise ValueError(f"StateCheckpointPlanes: num_planes must be > 0, got {num_planes!r}")
         layers, _slots, conv_dim, conv_k = store.conv.shape
         self.num_planes = int(num_planes)
-        self.conv = torch.zeros(layers, self.num_planes, conv_dim, conv_k - 1,
-                                dtype=store.conv.dtype, device=store.conv.device)
-        self.ssm = torch.zeros(layers, self.num_planes, *store.ssm.shape[2:],
-                               dtype=ssm_dtype, device=store.ssm.device)
+        # One row past the planes C++ knows: a prompt graph writes every row's edge state
+        # (`_save_edges_graph`), and a row that saves nothing writes this one. `conv` and `ssm`
+        # leave it out, so the host tier, the plane count and `memory_bytes` never see it. The
+        # KV pool is sized from the memory still free after this allocation, which includes it.
+        self.trash = self.num_planes
+        self.conv_rows = torch.zeros(layers, self.num_planes + 1, conv_dim, conv_k - 1,
+                                     dtype=store.conv.dtype, device=store.conv.device)
+        self.ssm_rows = torch.zeros(layers, self.num_planes + 1, *store.ssm.shape[2:],
+                                    dtype=ssm_dtype, device=store.ssm.device)
+        self.conv = self.conv_rows[:, :self.num_planes]
+        self.ssm = self.ssm_rows[:, :self.num_planes]
         self.tokens = np.full(self.num_planes, -1, dtype=np.int64)
         self.saved = self.restored = self.misses = 0
 
@@ -926,7 +1207,7 @@ class StateCheckpointPlanes:
                 "must get the same count")
         self.tokens[plane] = -1                # a copy that fails leaves the plane unreadable
         self.conv[:, plane].copy_(store.conv[:, slot, :, 1:])
-        self.ssm[:, plane].copy_(store.ssm[:, slot])   # fp32 -> plane dtype: rounds to nearest
+        self.ssm[:, plane].copy_(store.ssm[:, slot])   # exact for a bf16 model
         self.tokens[plane] = int(num_tokens)
         self.saved += 1
 
@@ -962,10 +1243,24 @@ class StateCheckpointPlanes:
             return False
         store.conv[:, slot, :, 1:].copy_(self.conv[:, plane])
         store.conv[:, slot, :, 0].zero_()
-        store.ssm[:, slot].copy_(self.ssm[:, plane])   # plane dtype -> fp32: exact
+        store.ssm[:, slot].copy_(self.ssm[:, plane])   # exact
         store.applied[:, slot].fill_(num_tokens - 1)
         self.restored += 1
         return True
+
+
+class EdgeSave(NamedTuple):
+    """One state save inside a prompt row (``ckpt_edge_plane``, ``ckpt_edge_tokens``): the
+    state after the row's first ``tokens`` tokens goes into plane ``plane`` while the row runs.
+    ``from_end`` is the row's place counted from the step's last row (1: the last), which is
+    the same in the whole step and in its prompt half. ``start`` and ``length`` are the row's
+    first position and token count; a forward takes the save only for a row that matches."""
+
+    from_end: int
+    plane: int
+    tokens: int
+    start: int
+    length: int
 
 
 class StepRows:
@@ -1022,6 +1317,19 @@ class StepRows:
         self.qsl = None
         self.verify_prefill_mask = verify_prefill_mask
         self.verify_prefill_slots = verify_prefill_slots
+        # State saves inside prompt rows (`TndQwen3XMoeForCausalLM._hand_edge_saves`): the
+        # planes, then the eager step's [(prompt row, plane, tokens)] or the prompt graph's
+        # device tensors (plane of each row, tokens of each row).
+        self.edge_planes = None
+        self.edge_rows: list = []
+        self.edge_graph = None
+        # Flattened verify (`FlatVerify`): the decode rows find their slot through these
+        # explicit inputs, never through the owner lookup (a flat row past a block edge has
+        # no owner entry).
+        self.flat = None
+        if store.flat is not None and nd > 0:
+            self.flat = store.flat.rows(
+                nd, positions.is_cuda and torch.cuda.is_current_stream_capturing())
         if graph_rows:
             if nd != 0 or npf < 1:
                 raise ValueError(
@@ -1064,7 +1372,10 @@ class StepRows:
                 # Eager step that already synced (or a CPU step): a live row with no slot
                 # means the runner never bound this request; its state would go to the
                 # trash row.
-                if bool((live & ~found).any()):
+                unbound = live & ~found
+                if self.flat is not None:
+                    unbound = unbound[nd:]
+                if bool(unbound.any()):
                     raise RuntimeError(
                         "Qwen3.5-MoE: a live row has no request slot bound to its key KV block. "
                         "The runner must call bind_request_slots before every step "
@@ -1226,7 +1537,8 @@ def _gdn_kernels():
     """The Triton Gated DeltaNet kernels (`tnd.kernels.gdn`), or ``None`` where Triton is not
     importable (macOS, a CPU-only host). Looked up once per process; the choice is automatic and
     has no switch. `Qwen3XGatedDeltaNet.forward` uses them on CUDA tensors only. The tuple is
-    ``(chunk, recurrent, rmsnorm_gated, conv_decode_update, fused_gdn_decode)``."""
+    ``(chunk, recurrent, rmsnorm_gated, conv_decode_update, fused_gdn_decode, conv_prompt_qkv,
+    conv_prompt_window)``."""
     global _GDN_KERNELS
     if _GDN_KERNELS is False:
         try:
@@ -1235,7 +1547,9 @@ def _gdn_kernels():
             from tnd.kernels.gdn import rmsnorm_gated
             from tnd.kernels.gdn import conv_decode_update
             from tnd.kernels.gdn.fused_decode import fused_gdn_decode
-            _GDN_KERNELS = (chunk, recurrent, rmsnorm_gated, conv_decode_update, fused_gdn_decode)
+            from tnd.kernels.gdn.conv_prompt import conv_prompt_qkv, conv_prompt_window
+            _GDN_KERNELS = (chunk, recurrent, rmsnorm_gated, conv_decode_update, fused_gdn_decode,
+                            conv_prompt_qkv, conv_prompt_window)
         except ImportError as exc:  # no Triton, or a build without the kernels
             # On a GPU host the torch path is a large slowdown, so say so loudly; a CPU-only
             # host (macOS, CI) never wanted the kernels.
@@ -1251,12 +1565,9 @@ class _PromptVarlen(NamedTuple):
     """The index tensors of one step's prompt rows on the kernel branch, shared by every
     linear layer (`_prompt_varlen_plan`). ``start``..``end`` are the prompt tokens (the decode
     rows' tokens come before ``start``), ``rows`` the prompt row count, ``kc`` the conv columns
-    a row carries between steps. Each row's segment of the conv buffer is its ``kc`` carried
-    columns, then its tokens, so the buffer is ``kc * rows + tokens`` wide.
+    a row carries between steps.
 
-    - ``order``: for each buffer column, its column in ``[carried columns of every row, tokens]``.
-    - ``out_cols``: for each token, the conv output column that ends at that token.
-    - ``last_cols``: for each row, the ``kc + 1`` buffer columns that end at its last token.
+    - ``row_of``: ``[tokens]`` each prompt token's row.
     - ``cu_seqlens``: ``[rows + 1]`` row bounds in the prompt tokens, from 0.
     - ``chunk_indices``: ``[chunks, 2]`` (row, chunk of the row), the chunk kernel's work list;
       ``None`` for a prompt graph (`_prompt_graph_plan`): the kernel then builds a fixed-size
@@ -1266,9 +1577,7 @@ class _PromptVarlen(NamedTuple):
     start: int
     end: int
     rows: int
-    order: torch.Tensor
-    out_cols: torch.Tensor
-    last_cols: torch.Tensor
+    row_of: torch.Tensor
     cu_seqlens: torch.Tensor
     chunk_indices: torch.Tensor | None
 
@@ -1292,23 +1601,13 @@ def _prompt_varlen_plan(rows: StepRows, kc: int, device: torch.device) -> _Promp
     start, total = bounds[0][0], int(lens.sum())
     cu = np.concatenate([[0], np.cumsum(lens)])                      # [n + 1]
     row_of = np.repeat(np.arange(n), lens)                          # [total]
-    tok = np.arange(total)
-    # Buffer column of a token: its row's carried columns and every earlier segment come first.
-    order = np.empty(kc * n + total, dtype=np.int64)
-    order[(row_of + 1) * kc + tok] = kc * n + tok
-    carried = (np.arange(n) * kc + cu[:-1])[:, None] + np.arange(kc)[None, :]        # [n, kc]
-    order[carried.ravel()] = np.arange(kc * n)
-    # A window of `kc + 1` columns that starts at a row's first carried column ends at its first
-    # token, so token `tok` of row `r` has its output at column `r * kc + tok`.
-    out_cols = row_of * kc + tok
-    last_cols = ((np.arange(n) * kc + cu[1:] - 1)[:, None] + np.arange(kc + 1)[None, :]).ravel()
     chunks = prepare_chunk_indices(torch.from_numpy(cu), DELTA_CHUNK).numpy()        # host only
-    parts = [order, out_cols, last_cols, cu, chunks.reshape(-1)]
+    parts = [row_of, cu, chunks.reshape(-1)]
     up = torch.from_numpy(np.concatenate(parts).astype(np.int64))
     up = up.pin_memory().to(device, non_blocking=True) if device.type == "cuda" else up.to(device)
-    order_d, out_d, last_d, cu_d, chunk_d = up.split([p.size for p in parts])
-    plan = _PromptVarlen(kc=kc, start=start, end=start + total, rows=n, order=order_d,
-                         out_cols=out_d, last_cols=last_d, cu_seqlens=cu_d,
+    row_d, cu_d, chunk_d = up.split([p.size for p in parts])
+    plan = _PromptVarlen(kc=kc, start=start, end=start + total, rows=n, row_of=row_d,
+                         cu_seqlens=cu_d,
                          chunk_indices=chunk_d.view(-1, 2))
     rows._prompt_varlen = plan
     return plan
@@ -1318,9 +1617,7 @@ def _prompt_graph_plan(rows: StepRows, kc: int, total: int) -> _PromptVarlen:
     """`_PromptVarlen` of a prompt graph's rows (`StepRows._graph_rows`), built on the device
     from ``rows.qsl``: the same arrays `_prompt_varlen_plan` builds on the host, at shapes fixed
     by the row count and the bucket, so a capture records the build and a replay redoes it for
-    the replay's bounds. Every token belongs to a row (the pad row ends at the bucket), so the
-    conv buffer is ``kc * rows + total`` wide for any bounds. A zero-length row's window would
-    start one column before its carried columns; it is clamped, and the row is dead anyway."""
+    the replay's bounds. Every token belongs to a row (the pad row ends at the bucket)."""
     plan = getattr(rows, "_prompt_varlen", None)
     if plan is not None and plan.kc == kc:
         return plan
@@ -1329,20 +1626,432 @@ def _prompt_graph_plan(rows: StepRows, kc: int, total: int) -> _PromptVarlen:
     n = int(qsl.shape[0]) - 1
     tok = torch.arange(total, device=dev, dtype=torch.int64)
     row_of = torch.searchsorted(qsl[1:].contiguous(), tok, right=True).clamp(max=n - 1)
-    lanes = torch.arange(n, device=dev, dtype=torch.int64)
-    order = torch.empty(kc * n + total, device=dev, dtype=torch.int64)
-    order[(row_of + 1) * kc + tok] = kc * n + tok
-    carried = ((lanes * kc + qsl[:-1])[:, None]
-               + torch.arange(kc, device=dev, dtype=torch.int64)[None, :])
-    order[carried.reshape(-1)] = torch.arange(kc * n, device=dev, dtype=torch.int64)
-    out_cols = row_of * kc + tok
-    last_cols = ((lanes * kc + qsl[1:] - 1)[:, None]
-                 + torch.arange(kc + 1, device=dev, dtype=torch.int64)[None, :])
-    plan = _PromptVarlen(kc=kc, start=0, end=total, rows=n, order=order, out_cols=out_cols,
-                         last_cols=last_cols.clamp(min=0).reshape(-1), cu_seqlens=qsl,
+    plan = _PromptVarlen(kc=kc, start=0, end=total, rows=n, row_of=row_of, cu_seqlens=qsl,
                          chunk_indices=None)
     rows._prompt_varlen = plan
     return plan
+
+
+def _save_edge(planes: StateCheckpointPlanes, li: int, plane: int, tokens: int,
+               h: torch.Tensor, inputs: torch.Tensor) -> None:
+    """Write linear layer ``li``'s state after a prompt row's first ``tokens`` tokens into
+    ``plane``. ``h``: the row's states entering each `DELTA_CHUNK` chunk, from its first chunk
+    on (`chunk_gated_delta_rule`, ``return_intermediate_states``), so entry ``tokens /
+    DELTA_CHUNK`` is the state after ``tokens`` tokens. The kernel holds the state in fp32 and
+    stores ``h`` in the model dtype, bf16 in a served model, which is the plane's dtype: the
+    same rounding `StateCheckpointPlanes.copy_out` does. ``inputs``: ``[row tokens, C]``, the
+    row's conv inputs; its first ``tokens`` cover a whole window. Two copies, no allocation."""
+    kc = planes.conv.shape[-1]
+    planes.ssm[li, plane].copy_(h[tokens // DELTA_CHUNK])
+    planes.conv[li, plane].copy_(inputs[tokens - kc:tokens].t())
+
+
+def _save_edges_graph(rows: StepRows, plan: _PromptVarlen, li: int, h: torch.Tensor,
+                      inputs: torch.Tensor) -> None:
+    """`_save_edge` for every row of a prompt graph, from device tensors only, so a replay
+    follows that replay's rows. A row that saves nothing names the spare plane
+    (`StateCheckpointPlanes.trash`) and 0 tokens. The indices are clamped so they stay valid
+    for a filler row, whose write goes to the spare plane too."""
+    planes, (plane_ids, tokens) = rows.edge_planes, rows.edge_graph
+    index = getattr(rows, "_edge_index", None)
+    if index is None:                          # the same for every layer of the step
+        qsl, kc = plan.cu_seqlens, plan.kc
+        chunks = (qsl[1:] - qsl[:-1] + DELTA_CHUNK - 1) // DELTA_CHUNK
+        chunk = (chunks.cumsum(0) - chunks + tokens // DELTA_CHUNK).clamp(max=h.shape[0] - 1)
+        first = qsl[:-1] + tokens - kc
+        token = (first[:, None] + torch.arange(kc, device=qsl.device, dtype=torch.int64)
+                 ).clamp(min=0, max=inputs.shape[0] - 1).reshape(-1)
+        index = rows._edge_index = (chunk, token)
+    chunk, token = index
+    planes.ssm_rows[li].index_copy_(0, plane_ids, h.index_select(0, chunk).to(planes.ssm.dtype))
+    planes.conv_rows[li].index_copy_(0, plane_ids, inputs.index_select(0, token).reshape(
+        plan.rows, plan.kc, inputs.shape[1]).transpose(1, 2).contiguous())
+
+
+# ----------------------------------------------------------------------------- dense FP8
+
+# A dense FP8 layer runs W8A8 at every row count: the input is quantised to e4m3 (one
+# power-of-two scale per 128 values) and DeepGEMM runs one FP8 GEMM. One weight copy stays on
+# the GPU, the FP8 one. Measured on one H100 80 GB HBM3 (2026-12-24, `benchmarks/
+# bench_dense_fp8.py`), us a call with the quantiser, bf16 / FP8:
+#   in_proj_qkvz 12288x2048: 19.1/15.7 at 1 row, 21.6/17.9 at 128, 529.7/329.4 at 8,192
+#   out_proj, o_proj 2048x4096: 10.5/13.2 at 1 row, 10.0/12.8 at 128, 175.0/136.8 at 8,192
+#   qkv_proj 9216x2048: 15.0/13.9 at 1 row, 16.6/15.5 at 128, 400.3/252.5 at 8,192
+# Up to 128 rows a GDN layer's out_proj loses about 2.5 us and its in_proj_qkvz wins about 3.7,
+# so an answer step is about even, and a prompt step wins. The W8A16 route (FP8 weight, bf16
+# input, `fp8_linear_triton.blockfp8_linear`) was 2x to 5x slower than both at every size, so
+# no row count takes it.
+#
+# UP TO 256 ROWS FLASHINFER'S KERNEL RUNS THE LAYER. `flashinfer.gemm.fp8_blockscale_gemm_sm90`
+# (the kernel vLLM 0.33.0 runs below 32 rows) quantises the input inside its call and reads
+# the checkpoint's fp32 block scales as they are. Our pair launches 4 kernels a call on sm_90:
+# `act_quant_fp8`, two torch ops that turn the scale bytes into fp32, and DeepGEMM. Measured on
+# the same H100 (2026-12-24, FlashInfer 0.6.13, each call replayed from a CUDA graph as an
+# answer step runs it, us our pair / FlashInfer):
+#   in_proj_qkvz 12288x2048: 12.7/8.5 at 1 row, 13.2/9.1 at 30, 12.7/11.0 at 32, 13.0/8.6 at 64,
+#                            18.7/17.4 at 256
+#   out_proj, o_proj 2048x4096: 13.0/9.1 at 1 row, 12.5/9.8 at 30, 12.3/11.7 at 32, 12.3/7.8 at
+#                            64, 14.4/10.7 at 256
+#   qkv_proj 5120x2048: 11.1/7.4 at 1 row, 11.3/7.7 at 30, 11.1/8.6 at 32, 10.8/6.6 at 64,
+#                            14.0/10.0 at 256
+# An answer step has 80 such calls (2 a layer), so 30 rows save about 0.3 ms of a 12 ms step.
+# Both routes are 2.6 to 2.8 % from the fp32 product (e4m3's rounding of the input). Above 256
+# rows FlashInfer's kernel is UNMEASURED, so a prompt step keeps the DeepGEMM pair.
+_FP8_BLOCK = 128
+_FI_DENSE_ROWS = 256      # the largest row count the FlashInfer kernel was timed at (above)
+_FI_DENSE_REL = 0.1       # FlashInfer against our pair: two 2.7 % errors differ by about 4 %;
+                          # a wrong scale layout differs by more than 100 %
+
+# (tail after ``layers.<i>.``, loader fuse role) -> (module the FP8 layer replaces, part, parts
+# in row order). The GDN's qkv and z share one input, so they become ONE layer
+# (``in_proj_qkvz``): the input is quantised once and one GEMM runs, as vLLM's
+# ``in_proj_qkvz``. ``in_proj_b`` / ``in_proj_a`` (32 rows each), ``shared_expert_gate`` and the
+# router stay bf16: 32 rows are a quarter of a 128-row scale block.
+# The shared expert's ``gate_up_proj`` and ``down_proj`` stay bf16 (the loader dequantises
+# them): FP8 was slower at every size on one H100 (2026-12-24, us bf16 / FP8: gate_up 1024x2048
+# 5.5/9.3 at 1 row, 46.6/53.0 at 8,192; down 2048x512 3.5/7.8 at 1 row, 30.8/31.1 at 8,192).
+_DENSE_FP8_TAILS = {
+    ("linear_attn.in_proj_qkv.weight", None): ("linear_attn.in_proj_qkvz", "qkv", ("qkv", "z")),
+    ("linear_attn.in_proj_z.weight", None): ("linear_attn.in_proj_qkvz", "z", ("qkv", "z")),
+    ("linear_attn.out_proj.weight", None): ("linear_attn.out_proj", "w", ("w",)),
+    ("self_attn.qkv_proj.weight", "q"): ("self_attn.qkv_proj", "q", ("q", "k", "v")),
+    ("self_attn.qkv_proj.weight", "k"): ("self_attn.qkv_proj", "k", ("q", "k", "v")),
+    ("self_attn.qkv_proj.weight", "v"): ("self_attn.qkv_proj", "v", ("q", "k", "v")),
+    ("self_attn.o_proj.weight", None): ("self_attn.o_proj", "w", ("w",)),
+}
+
+
+@functools.cache
+def _fi_dense_kernel() -> tuple[Any, str]:
+    """``(flashinfer.gemm.fp8_blockscale_gemm_sm90, "")``, or ``(None, why)``. FlashInfer
+    compiles a kernel config with ``nvcc`` from PATH the first time it meets one; a host with
+    the toolkit outside PATH gets its ``bin`` folder added (DeepGEMM finds it by ``CUDA_HOME``)."""
+    try:
+        from flashinfer.gemm import fp8_blockscale_gemm_sm90
+    except Exception as e:  # noqa: BLE001 -- any import failure is a reason, not a crash
+        return None, ("flashinfer.gemm.fp8_blockscale_gemm_sm90 does not import "
+                      f"({type(e).__name__}: {e})")
+    import shutil
+    if shutil.which("nvcc") is None:
+        homes = [os.environ.get("CUDA_HOME"), os.environ.get("CUDA_PATH"), "/usr/local/cuda"]
+        found = next((os.path.join(h, "bin") for h in homes
+                      if h and os.path.isfile(os.path.join(h, "bin", "nvcc"))), None)
+        if found is None:
+            return None, ("no nvcc on PATH, in $CUDA_HOME, in $CUDA_PATH or in /usr/local/cuda; "
+                          "FlashInfer compiles its FP8 GEMM at first use")
+        os.environ["PATH"] = found + os.pathsep + os.environ.get("PATH", "")
+    return fp8_blockscale_gemm_sm90, ""
+
+
+def _fi_dense_verify(layer: "Fp8DenseLinear", rows: int) -> str:
+    """``""`` when FlashInfer's kernel ran ``layer``'s ``[N, K]`` at every row count 1 ..
+    ``rows``, matched our DeepGEMM pair and mapped an all-zero row to zeros, else why not. Runs
+    eagerly at load, so each kernel config FlashInfer picks for a row count compiles here and
+    not inside a capture or a step."""
+    fn, why = _fi_dense_kernel()
+    if fn is None:
+        return why
+    from tnd.kernels.deepgemm_ops import fp8_block_linear_dg
+    N, K = layer.out_features, layer.in_features
+    dev = layer.weight.device
+    try:
+        g = torch.Generator(device=dev).manual_seed(0)
+        x = torch.randn(rows, K, device=dev, generator=g).to(torch.bfloat16)
+        w, s, dg = layer.weight_fp8, layer.scale_fp32, layer.dg_scale()
+        worst, at = 0.0, 0
+        for t in range(1, rows + 1):
+            got = fn(x[:t], w, None, s, out_dtype=torch.bfloat16)
+            if t in (1, 31, 32, rows) or t % 64 == 0:     # 31 | 32: where its kernel changes
+                want = fp8_block_linear_dg(x[:t], w, dg, out_dtype=torch.bfloat16).float()
+                if tuple(got.shape) != (t, N) or not bool(torch.isfinite(got).all()):
+                    return f"FlashInfer's FP8 GEMM gave a bad [{N}, {K}] output at {t} rows"
+                rel = float((got.float() - want).norm() / want.norm().clamp_min(1e-30))
+                if rel > worst:
+                    worst, at = rel, t
+        # A padded graph bucket's filler rows can be all zero: their scale is 0, and a
+        # quantiser that divides by it would write NaN into the step.
+        x[0].zero_()
+        zero = fn(x[:2], w, None, s, out_dtype=torch.bfloat16)
+        zero_ok = bool(torch.isfinite(zero).all()) and not bool(zero[0].any())
+        torch.cuda.synchronize(dev)
+    except Exception as e:  # noqa: BLE001 -- a kernel that cannot compile or run is a reason
+        return f"FlashInfer's FP8 GEMM raised at [{N}, {K}] ({type(e).__name__}: {e})"
+    if not zero_ok:
+        return f"FlashInfer's FP8 GEMM does not map an all-zero row to zeros at [{N}, {K}]"
+    if worst > _FI_DENSE_REL:
+        return (f"FlashInfer's FP8 GEMM differs from the DeepGEMM pair at [{N}, {K}], {at} "
+                f"rows: rel {worst:.3f} > {_FI_DENSE_REL:g}")
+    return ""
+
+
+def dense_fp8_decision(config, device) -> tuple[bool, str]:
+    """Whether this load keeps the dense layers in the checkpoint's FP8 and runs them on
+    DeepGEMM, and why. On only for a block-FP8 128 x 128 e4m3 checkpoint on a cc 9.0 GPU where
+    DeepGEMM imports and its probe GEMM matches the torch reference
+    (`deepgemm_ops.unavailable_reason`). Every other GPU and the bf16 checkpoint keep today's
+    path: the loader dequantises the dense weights to bf16."""
+    if not is_block_fp8_config(config):
+        return False, "the checkpoint is not block-FP8"
+    qc = _cfg_get(config, "quantization_config")
+    block = [int(b) for b in _cfg_get(qc, "weight_block_size")]
+    fmt = str(_cfg_get(qc, "fmt", None) or "e4m3")
+    if block != [_FP8_BLOCK, _FP8_BLOCK] or fmt != "e4m3":
+        return False, f"block {block} {fmt}; the DeepGEMM route reads 128x128 e4m3 blocks"
+    dev = torch.device(device)
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return False, f"device {dev} is not a CUDA GPU"
+    index = dev.index if dev.index is not None else torch.cuda.current_device()
+    major, minor = torch.cuda.get_device_capability(index)
+    if (major, minor) != (9, 0):
+        return False, f"sm_{major}{minor}: the dense FP8 route is on for sm_90 only"
+    from tnd.kernels import deepgemm_ops as dgo
+    reason = dgo.unavailable_reason(torch.device("cuda", index))
+    if reason:
+        return False, f"DeepGEMM is not usable ({reason})"
+    return True, "sm_90 and DeepGEMM's FP8 probe passed"
+
+
+class Fp8DenseLinear(nn.Module):
+    """A dense projection in the checkpoint's block-FP8 form, run on DeepGEMM's FP8 GEMM.
+
+    ``weight`` holds the e4m3 bytes ``[N, K]`` as uint8 and ``weight_scale_inv`` the fp32 scale
+    of each 128 x 128 block, stored as its int32 bits. Neither is a floating-point tensor, so
+    the loader's ``model._apply`` dtype cast moves them and never rounds them.
+
+    `forward` has two GPU routes, both W8A8. Up to `_FI_DENSE_ROWS` rows it calls FlashInfer's
+    sm_90 kernel (``fi``, set by `DenseFp8Residency.finalize` once `_fi_dense_verify` passed for
+    this shape), which quantises ``x`` inside its call. Above that, and on a host where the
+    FlashInfer kernel did not pass, it quantises ``x`` once (`act_quant_fp8`, one launch) and
+    runs one DeepGEMM GEMM (`deepgemm_ops.fp8_block_linear_dg`). The measurements are above
+    `_FP8_BLOCK`. On the CPU it computes the W8A8 arithmetic in torch (tests). DeepGEMM
+    compiles a kernel the first time it meets a config, so the runner warms every row count a
+    step can bring before serving (`TndQwen3XMoeForCausalLM.warm_dense_fp8`)."""
+
+    def __init__(self, weight: torch.Tensor, scale: torch.Tensor):
+        super().__init__()
+        if weight.dim() != 2 or weight.dtype != torch.float8_e4m3fn:
+            raise ValueError(f"Fp8DenseLinear wants an e4m3 [N, K] weight, got {weight.dtype} "
+                             f"{tuple(weight.shape)}")
+        N, K = weight.shape
+        grid = (-(-N // _FP8_BLOCK), -(-K // _FP8_BLOCK))
+        if tuple(scale.shape) != grid:
+            raise ValueError(f"scale grid {tuple(scale.shape)} does not cover a [{N}, {K}] "
+                             f"weight in {_FP8_BLOCK}x{_FP8_BLOCK} blocks")
+        self.out_features, self.in_features = N, K
+        self.register_buffer("weight", weight.contiguous().view(torch.uint8))
+        self.register_buffer("weight_scale_inv",
+                             scale.to(torch.float32).contiguous().view(torch.int32))
+        self._dg_scale = None
+        self._dg_key = None
+        self.fi = None            # FlashInfer's FP8 GEMM, once verified for this [N, K]
+
+    def extra_repr(self) -> str:
+        return (f"in_features={self.in_features}, out_features={self.out_features}, "
+                f"fp8 e4m3, fp32 block {_FP8_BLOCK}x{_FP8_BLOCK}, W8A8")
+
+    @property
+    def weight_fp8(self) -> torch.Tensor:
+        return self.weight.view(torch.float8_e4m3fn)
+
+    @property
+    def scale_fp32(self) -> torch.Tensor:
+        return self.weight_scale_inv.view(torch.float32)
+
+    def dequantised(self) -> torch.Tensor:
+        """The weight in fp32, ``weight * scale`` per block."""
+        N, K = self.weight.shape
+        s = self.scale_fp32.repeat_interleave(_FP8_BLOCK, 0).repeat_interleave(_FP8_BLOCK, 1)
+        return self.weight_fp8.float() * s[:N, :K]
+
+    def dg_scale(self) -> torch.Tensor:
+        """The weight scales in DeepGEMM's layout (`deepgemm_ops.fp8_weight_scales`: the fp32
+        grid on sm_90). Built once, eagerly (the loader's `DenseFp8Residency.finalize`), and
+        again only when ``weight_scale_inv`` becomes another tensor."""
+        s = self.weight_scale_inv
+        key = (s.data_ptr(), s.device)
+        if self._dg_key != key:
+            if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("Fp8DenseLinear: the DeepGEMM scale layout must be built "
+                                   "before a CUDA-graph capture (the load builds it)")
+            from tnd.kernels.deepgemm_ops import fp8_weight_scales
+            self._dg_scale = fp8_weight_scales(self.scale_fp32, self.out_features,
+                                               self.in_features)
+            self._dg_key = key
+        return self._dg_scale
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        K = self.in_features
+        if not x.is_cuda:
+            from tnd.kernels.deepgemm_ops import e8m0_to_fp32
+            from tnd.kernels.v4_fp8_linear import act_quant_fp8_torch
+            q, s = act_quant_fp8_torch(x.reshape(-1, K), _FP8_BLOCK)
+            xf = (q.float().reshape(-1, K // _FP8_BLOCK, _FP8_BLOCK)
+                  * e8m0_to_fp32(s).reshape(-1, K // _FP8_BLOCK, 1)).reshape(-1, K)
+            y = xf @ self.dequantised().t()
+            return y.to(x.dtype).reshape(*x.shape[:-1], self.out_features)
+        fi = self.fi
+        if fi is not None and x.dtype == torch.bfloat16:
+            x2 = x.reshape(-1, K)
+            if 0 < x2.shape[0] <= _FI_DENSE_ROWS:
+                y = fi(x2, self.weight_fp8, None, self.scale_fp32, out_dtype=torch.bfloat16)
+                return y.reshape(*x.shape[:-1], self.out_features)
+        from tnd.kernels.deepgemm_ops import fp8_block_linear_dg
+        return fp8_block_linear_dg(x, self.weight_fp8, self.dg_scale(), out_dtype=x.dtype)
+
+
+def _dense_fp8_slot(tnd_key: str, fuse_role: str | None):
+    """``(group, part, parts)`` for a checkpoint tensor the dense FP8 route keeps, else None.
+    ``group`` is the module path the FP8 layer replaces (``layers.3.self_attn.qkv_proj``)."""
+    head, _, rest = tnd_key.partition(".")
+    idx, _, tail = rest.partition(".")
+    if head != "layers" or not idx.isdigit():
+        return None
+    hit = _DENSE_FP8_TAILS.get((tail, fuse_role))
+    if hit is None:
+        return None
+    group, part, parts = hit
+    return f"layers.{idx}.{group}", part, parts
+
+
+def _project(mod: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+    """``mod``'s FP8 layer (``mod.fp8``, set by `DenseFp8Residency`) on ``x``, else its bf16
+    weight. For a projection whose module also does other work (`_GatedOProj`)."""
+    fp8 = mod._modules.get("fp8")
+    return fp8(x) if fp8 is not None else F.linear(x, mod.weight)
+
+
+def _dense_fp8_warm_layers(model, cuda_only: bool = True) -> list:
+    """One `Fp8DenseLinear` per distinct ``[N, K]`` of ``model``: DeepGEMM's kernel depends on
+    the shape and the row count, not on which layer holds the weight."""
+    layers, seen = [], set()
+    for m in model.modules():
+        if isinstance(m, Fp8DenseLinear) and (m.weight.is_cuda or not cuda_only):
+            key = (m.out_features, m.in_features)
+            if key not in seen:
+                seen.add(key)
+                layers.append(m)
+    return layers
+
+
+def _dense_fp8_shape_refusal(model) -> str:
+    """``""`` when every part the dense FP8 route keeps (`_DENSE_FP8_TAILS`) is whole 128 x 128
+    blocks in rows and columns, else the first layer where one is not (a toy config)."""
+    for i, layer in enumerate(model.layers):
+        dims = [model.hidden_size]
+        gdn = getattr(layer, "linear_attn", None)
+        att = getattr(layer, "self_attn", None)
+        if gdn is not None:
+            dims += [gdn.conv_dim, gdn.value_dim]
+        if att is not None:
+            dims += [2 * att.q_size, att.kv_size]
+        bad = [d for d in dims if d % _FP8_BLOCK]
+        if bad:
+            return f"layer {i}: dims {bad} are not whole {_FP8_BLOCK}-blocks"
+    return ""
+
+
+class DenseFp8Residency:
+    """The loader's sink for the dense block-FP8 tensors of a Qwen3.5/3.6 model
+    (`TndQwen3XMoeForCausalLM.dense_fp8_residency`, `model_loader._dense_fp8_residency`).
+
+    `fill` takes a checkpoint tensor that `_DENSE_FP8_TAILS` names. A group of parts (q, k, v;
+    qkv, z) waits until every part has arrived, then its e4m3 rows and scale rows are
+    concatenated (each part's row count is a whole number of 128-row blocks, so each scale row
+    stays with its rows) and one `Fp8DenseLinear` replaces the bf16 module. The first part of a
+    group decides: an e4m3 tensor joins the FP8 group; a tensor the checkpoint stores in bf16
+    leaves the whole group to the loader's bf16 path (`fill` returns False). A group whose parts
+    disagree raises. `finalize` raises on a group left incomplete and builds each layer's
+    DeepGEMM scale layout, outside any capture."""
+
+    def __init__(self, model: nn.Module, device):
+        self.model = model
+        self.device = device
+        self._fp8: dict[str, bool] = {}
+        self._frags: dict[str, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}
+        self.installed = 0
+
+    def fill(self, tnd_key: str, fuse_role: str | None, store, hf_key: str, where: str) -> bool:
+        slot = _dense_fp8_slot(tnd_key, fuse_role)
+        if slot is None:
+            return False
+        group, part, parts = slot
+        payload = store[hf_key]
+        fp8 = payload.dtype == torch.float8_e4m3fn
+        if self._fp8.setdefault(group, fp8) != fp8:
+            raise RuntimeError(f"dense FP8: the parts of {group} are stored in different dtypes "
+                               f"({hf_key} is {payload.dtype}) in {where}")
+        if not fp8:
+            return False
+        scale = store.get(hf_key + "_scale_inv")
+        if scale is None:
+            raise RuntimeError(f"dense FP8: {hf_key!r} is e4m3 but {hf_key}_scale_inv is "
+                               f"missing from {where}")
+        if len(parts) > 1 and payload.shape[0] % _FP8_BLOCK:
+            raise RuntimeError(f"dense FP8: {hf_key} has {payload.shape[0]} rows, not whole "
+                               f"{_FP8_BLOCK}-row blocks, so it cannot join {group}")
+        frags = self._frags.setdefault(group, {})
+        frags[part] = (payload, scale.to(torch.float32))
+        if len(frags) == len(parts):
+            self._install(group, [frags[p] for p in parts])
+            del self._frags[group]
+        return True
+
+    def _install(self, group: str, frags) -> None:
+        w = torch.cat([p.view(torch.uint8) for p, _ in frags]).view(torch.float8_e4m3fn)
+        s = torch.cat([s for _, s in frags])
+        lin = Fp8DenseLinear(w.to(self.device), s.to(self.device))
+        parent_path, _, attr = group.rpartition(".")
+        parent = self.model.get_submodule(parent_path)
+        if attr == "in_proj_qkvz":
+            parent.in_proj_qkv = None
+            parent.in_proj_z = None
+            parent.in_proj_qkvz = lin
+        elif attr == "o_proj":
+            parent.o_proj.weight = None
+            parent.o_proj.fp8 = lin
+        else:
+            setattr(parent, attr, lin)
+        self.installed += 1
+
+    def finalize(self) -> None:
+        if self._frags:
+            raise RuntimeError("dense FP8: groups left incomplete: "
+                               + ", ".join(f"{g} ({sorted(f)})" for g, f in sorted(self._frags.items())))
+        for m in self.model.modules():
+            if isinstance(m, Fp8DenseLinear) and m.weight.is_cuda:
+                m.dg_scale()
+        self.model._dense_fp8 = self.installed > 0
+        bf16 = sorted(g for g, on in self._fp8.items() if not on)
+        logger.info("Qwen3.5/3.6 dense FP8: %d layers keep the checkpoint's e4m3 bytes (W8A8 "
+                    "at every row count); %d groups are bf16 in the checkpoint%s; the shared "
+                    "expert runs bf16", self.installed, len(bf16),
+                    f" (first {bf16[0]})" if bf16 else "")
+        self._route_small_steps()
+
+    def _route_small_steps(self) -> None:
+        """Give every dense FP8 layer FlashInfer's kernel for steps of up to `_FI_DENSE_ROWS`
+        rows, when that kernel passes `_fi_dense_verify` for every layer shape of the model.
+        One shape that fails leaves every layer on the DeepGEMM pair: a model on two routes
+        would have no measurement behind it. The log line says which route serves."""
+        shapes = _dense_fp8_warm_layers(self.model)
+        if not shapes:
+            return
+        import time
+        t0 = time.perf_counter()
+        with torch.inference_mode():
+            why = next((w for w in (_fi_dense_verify(m, _FI_DENSE_ROWS) for m in shapes) if w), "")
+        if why:
+            logger.warning("Qwen3.5/3.6 dense FP8: steps of 1..%d rows stay on the DeepGEMM "
+                           "pair (%s)", _FI_DENSE_ROWS, why)
+            return
+        fn = _fi_dense_kernel()[0]
+        for m in self.model.modules():
+            if isinstance(m, Fp8DenseLinear) and m.weight.is_cuda:
+                m.fi = fn
+        logger.info("Qwen3.5/3.6 dense FP8: steps of 1..%d rows run FlashInfer's sm_90 FP8 "
+                    "GEMM (%d shapes %s verified against the DeepGEMM pair at every row count, "
+                    "%.1f s); longer steps run the DeepGEMM pair", _FI_DENSE_ROWS, len(shapes),
+                    [(m.out_features, m.in_features) for m in shapes], time.perf_counter() - t0)
 
 
 # ----------------------------------------------------------------------------- layers
@@ -1382,6 +2091,9 @@ class Qwen3XGatedDeltaNet(nn.Module):
         # runs the kernels (`_merged_in_proj`). Not a parameter: the state dict is unchanged.
         self._in_proj_all: torch.Tensor | None = None
         self._in_proj_refused = False
+        # On the dense FP8 route (`DenseFp8Residency`): qkv and z as one `Fp8DenseLinear`, and
+        # ``in_proj_qkv`` / ``in_proj_z`` are None.
+        self.in_proj_qkvz = None
 
     def _merged_in_proj(self) -> torch.Tensor | None:
         """The weights of ``in_proj_qkv``, ``in_proj_z``, ``in_proj_b`` and ``in_proj_a`` as one
@@ -1402,19 +2114,25 @@ class Qwen3XGatedDeltaNet(nn.Module):
         `nn.Linear` of one dtype (a quantised linear): the layer then runs the four-GEMM path.
         Raises inside a CUDA-graph capture: the joint tensor would live in the graph's private
         pool and be overwritten by a later capture. The graph warm-up runs every shape eagerly
-        first, so the call happens there."""
+        first, so the call happens there.
+
+        On the dense FP8 route (``in_proj_qkvz`` set) only b and a are merged (``[2 Hv,
+        hidden]`` bf16): qkv and z are already one FP8 GEMM, and 32-row b and a do not fill a
+        128-row FP8 scale block. `_forward_decode_fused` then joins the two outputs."""
         if self._in_proj_all is not None:
             return self._in_proj_all
         if self._in_proj_refused:
             return None
-        if self.in_proj_qkv.weight.is_cuda and torch.cuda.is_current_stream_capturing():
+        if self.in_proj_b.weight.is_cuda and torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
                 "Qwen3.5/3.6 Gated DeltaNet: the merged input projection must be built before "
                 "graph capture (run one eager decode-only step first)")
         from tnd.kernels.v4_decode_fused import concat_linears
 
-        merged = concat_linears([self.in_proj_qkv, self.in_proj_z, self.in_proj_b,
-                                 self.in_proj_a])
+        mods = [self.in_proj_b, self.in_proj_a]
+        if self.in_proj_qkvz is None:
+            mods = [self.in_proj_qkv, self.in_proj_z] + mods
+        merged = concat_linears(mods)
         if merged is None:
             self._in_proj_refused = True
             logging.getLogger(__name__).warning(
@@ -1454,23 +2172,40 @@ class Qwen3XGatedDeltaNet(nn.Module):
         li = self.state_index
         nd = rows.num_decodes
         kernels = _gdn_kernels() if (hidden_states.is_cuda or _GDN_KERNELS_ON_CPU) else None
+        flat = getattr(rows, "flat", None)      # a hand-built rows namespace has none
         if fused_decode and kernels is not None and nd > 0 and T == nd:
             merged = self._merged_in_proj()
+            if merged is not None and flat is not None:
+                return self._forward_flat_fused(hidden_states, merged, store, flat)
             if merged is not None:
                 return self._forward_decode_fused(hidden_states, merged, store, rows, kernels)
-        mixed_qkv = self.in_proj_qkv(hidden_states)                 # [T, C]
-        z = self.in_proj_z(hidden_states)
+        if self.in_proj_qkvz is not None:                            # one FP8 GEMM, one quantiser
+            mixed_qkv, z = self.in_proj_qkvz(hidden_states).split(
+                [self.conv_dim, self.value_dim], dim=-1)             # row-strided views
+        else:
+            mixed_qkv = self.in_proj_qkv(hidden_states)             # [T, C]
+            z = self.in_proj_z(hidden_states)
         b_raw = self.in_proj_b(hidden_states)                       # [T, Hv]
         a_raw = self.in_proj_a(hidden_states)
         w = self.conv1d.weight[:, 0, :]                             # [C, K]
         conv_state, ssm_state = store.conv[li], store.ssm[li]
         applied = store.applied[li]
-        core = torch.empty(T, self.num_v_heads, self.head_v_dim, dtype=torch.float32,
-                           device=hidden_states.device)
-        # The fused decode (`_decode_fused`) takes the raw gate inputs; the gates are computed
-        # here only when another path reads them: prompt rows, or no conv kernel.
-        fused = nd > 0 and kernels is not None
-        if fused and T == nd:
+        kc = self.conv_kernel_size - 1
+        has_verify = bool(rows.verify_prefill_mask and any(rows.verify_prefill_mask))
+        # On the kernel branch all prompt rows of the step run in one conv and one chunk launch
+        # (`_prompt_varlen`): from host bounds on an eager step, from device bounds in a prompt
+        # graph (`_prompt_graph_plan`). Speculative verify rows take `_verify_linear_row` so
+        # every verify position's intermediate (conv, ssm, applied) state is recorded for
+        # bit-exact rollback upon partial or full draft rejection.
+        varlen = (not has_verify) and kernels is not None and (rows.graph or bool(rows.prefill_bounds))
+        # The kernels round their fp32 result to the model dtype themselves, once, so `core`
+        # holds that dtype on their branch and fp32 on the torch branch.
+        core = torch.empty(T, self.num_v_heads, self.head_v_dim, device=hidden_states.device,
+                           dtype=dtype if kernels is not None else torch.float32)
+        # The fused decode (`_decode_fused`) and `_prompt_varlen` take the raw gate inputs; the
+        # gates are computed here only when another path reads them.
+        fused = nd > 0 and kernels is not None and flat is None
+        if (fused or nd == 0 or flat is not None) and (varlen or T == nd):
             g = beta = None
         else:
             beta = b_raw.float().sigmoid()
@@ -1478,7 +2213,11 @@ class Qwen3XGatedDeltaNet(nn.Module):
         # Every write to the store comes after the layer's last allocation (see
         # `LinearStateStore`): a forward that runs out of memory leaves this layer either
         # untouched or fully advanced, never half.
-        if fused:
+        if flat is not None:
+            if flat.commit:
+                flat_commit_rows(store, li, flat.req, flat.steps, flat.base)
+            self._flat_verify(nd, mixed_qkv, a_raw, b_raw, w, store, li, flat, core, dtype)
+        elif fused:
             self._decode_fused(nd, mixed_qkv, a_raw, b_raw, w, store, li, rows, core, kernels)
         elif nd > 0:
             # The torch path (CPU, and the reference the kernel tests compare against).
@@ -1495,28 +2234,21 @@ class Qwen3XGatedDeltaNet(nn.Module):
             x = F.silu((win.to(w.dtype).float() * w.float()).sum(-1)).to(dtype)
             g_d = torch.where(done[:, None], torch.zeros_like(g[:nd]), g[:nd])
             beta_d = torch.where(done[:, None], torch.zeros_like(beta[:nd]), beta[:nd])
-            S = ssm_state.index_select(0, rows.read[:nd]) * fresh[:, None, None, None]
+            S = ssm_state.index_select(0, rows.read[:nd]).float() * fresh[:, None, None, None]
             q, k, v = self._qkv_heads(x)
             S = S * g_d.exp()[..., None, None]
             kv_mem = (S * k[..., None]).sum(dim=-2)
             delta = (v - kv_mem) * beta_d[:, :, None]
             S = S + k[..., None] * delta[..., None, :]
             core[:nd] = (S * q[..., None]).sum(dim=-2)
-            ssm_state.index_copy_(0, rows.write[:nd], S)
+            ssm_state.index_copy_(0, rows.write[:nd], S.to(ssm_state.dtype))
             conv_state.index_copy_(0, rows.write[:nd], win)
             applied.index_copy_(0, rows.write[:nd], pos)
-        kc = self.conv_kernel_size - 1
-        has_verify = bool(rows.verify_prefill_mask and any(rows.verify_prefill_mask))
-        # On the kernel branch all prompt rows of the step run in one conv and one chunk launch
-        # (`_prompt_varlen`): from host bounds on an eager step, from device bounds in a prompt
-        # graph (`_prompt_graph_plan`). Speculative verify rows take `_verify_linear_row` so
-        # every verify position's intermediate (conv, ssm, applied) state is recorded for
-        # bit-exact rollback upon partial or full draft rejection.
-        varlen = (not has_verify) and kernels is not None and (rows.graph or bool(rows.prefill_bounds))
         if varlen:
             plan = (_prompt_graph_plan(rows, kc, T) if rows.graph
                     else _prompt_varlen_plan(rows, kc, mixed_qkv.device))
-            self._prompt_varlen(plan, rows, nd, mixed_qkv, g, beta, w, store, li, core, kernels)
+            self._prompt_varlen(plan, rows, nd, mixed_qkv, a_raw, b_raw, w, store, li, core,
+                                kernels)
         for j, (t0, t1) in enumerate(() if varlen else rows.host_bounds()):
             if t1 == t0:
                 continue                       # a prompt graph's filler row
@@ -1534,29 +2266,34 @@ class Qwen3XGatedDeltaNet(nn.Module):
             g_row, beta_row = g[t0:t1], beta[t0:t1]
             x = F.conv1d(full[None].to(w.dtype), w[:, None, :], groups=self.conv_dim)[0]
             x = F.silu(x).to(dtype).t()                              # [L, C]
-            S0 = ssm_state.index_select(0, slot_r)[0] * keep
+            S0 = ssm_state.index_select(0, slot_r)[0].float() * keep
             if kernels is not None:
                 # The chunked kernel starts from S0 and returns the state at the row's last
                 # token, so a prompt continued in a later chunk keeps its state.
                 L = t1 - t0
+                save = next((e for e in rows.edge_rows if e[0] == j), None)
                 with torch.no_grad():
-                    out, S = kernels[0](
+                    out, S, *h = kernels[0](
                         q=x[:, :self.key_dim].reshape(1, L, self.num_k_heads, self.head_k_dim),
                         k=x[:, self.key_dim:2 * self.key_dim].reshape(
                             1, L, self.num_k_heads, self.head_k_dim),
                         v=x[:, 2 * self.key_dim:].reshape(1, L, self.num_v_heads, self.head_v_dim),
                         g=g_row[None], beta=beta_row[None], scale=self.head_k_dim ** -0.5,
                         initial_state=S0[None], output_final_state=True,
-                        use_qk_l2norm_in_kernel=True)
+                        use_qk_l2norm_in_kernel=True,
+                        **({"return_intermediate_states": True} if save else {}))
                 core[t0:t1] = out[0]
                 S = S[0]
+                if save:
+                    _save_edge(rows.edge_planes, li, save[1], save[2], h[0][0],
+                               mixed_qkv[t0:t1])
             else:
                 q, k, v = self._qkv_heads(x)
                 out, S = chunk_gated_delta_rule(q, k, v, g_row, beta_row, S0)
                 core[t0:t1] = out
             end = rows.end_pos[j:j + 1]
             conv_state.index_copy_(0, slot_w, last)
-            ssm_state.index_copy_(0, slot_w, S[None])
+            ssm_state.index_copy_(0, slot_w, S[None].to(ssm_state.dtype))
             applied.index_copy_(0, slot_w, end)
         core = core.to(dtype).reshape(-1, self.head_v_dim)
         core = self.norm(core, z.reshape(-1, self.head_v_dim),
@@ -1591,7 +2328,7 @@ class Qwen3XGatedDeltaNet(nn.Module):
         dtype = hidden_states.dtype
         li = self.state_index
         conv_k, fused_k = kernels[3], kernels[4]
-        proj = F.linear(hidden_states, merged)                      # [T, C + value_dim + 2 Hv]
+        proj = self._decode_proj(hidden_states, merged)
         fresh, pos = rows.fresh[:T], rows.start_pos[:T]
         read, write = rows.read[:T], rows.write[:T]
         applied = store.applied[li]
@@ -1605,6 +2342,111 @@ class Qwen3XGatedDeltaNet(nn.Module):
                 a_offset=self.conv_dim + self.value_dim + self.num_v_heads,
                 scale=self.head_k_dim ** -0.5, eps=self.norm.eps)
         return self.out_proj(out)
+
+    def _decode_proj(self, hidden_states: torch.Tensor, merged: torch.Tensor) -> torch.Tensor:
+        """The merged input projection of a decode-only step, ``[T, conv_dim + value_dim + 2 *
+        num_v_heads]`` (qkv, z, b, a), as `_forward_decode_fused` and `_forward_flat_fused` run
+        it: one GEMM, or the FP8 qkv|z GEMM beside the bf16 b|a GEMM, joined."""
+        if self.in_proj_qkvz is not None:
+            # FP8 qkv|z beside bf16 b|a, joined so the kernels read one row (`_merged_in_proj`).
+            # With a side stream (`_side_stream`) the bf16 b|a GEMM runs there while the FP8
+            # GEMM runs on ``main``; ``main`` waits for it before the join. Only the bf16 GEMM
+            # moves: two FP8 GEMMs that overlap can share one library workspace (vLLM PR
+            # #64425 saw wrong output from two overlapping `bmm_fp8` calls). Without a side
+            # stream the launches and their order are the ones before this change.
+            main = torch.cuda.current_stream(hidden_states.device) if hidden_states.is_cuda \
+                else None
+            side = _side_stream(hidden_states, main)
+            if side is not None:
+                side.wait_stream(main)
+                with torch.cuda.stream(side):
+                    ba = F.linear(hidden_states, merged)
+            qkvz = self.in_proj_qkvz(hidden_states)
+            if side is None:
+                ba = F.linear(hidden_states, merged)
+            else:
+                main.wait_stream(side)
+            proj = torch.cat((qkvz, ba), dim=1)
+        else:
+            proj = F.linear(hidden_states, merged)                  # [T, C + value_dim + 2 Hv]
+        return proj
+
+    def _forward_flat_fused(self, hidden_states: torch.Tensor, merged: torch.Tensor,
+                            store: LinearStateStore, flat: FlatRows) -> torch.Tensor:
+        """A decode-only flat verify step (every row one position of a request, `FlatVerify`) in
+        the launches of `_forward_decode_fused`: the projection (`_decode_proj`), two kernels,
+        ``out_proj``.
+
+        - `flat_verify_conv` folds each entry's accepted conv inputs into its window (when
+          ``steps >= 0`` and ``applied == base``), runs the conv of each of its rows from that
+          window, stores the rows' inputs at ``conv_in[slot, t]`` and writes the fold decision
+          to ``flat.fold``.
+        - `flat_verify_recurrent` folds the accepted tuples into the state (one state read, one
+          state write a request), sets ``applied``, then runs each row's gates, delta rule and
+          gated RMSNorm from the folded state, storing its tuples at ``[slot, t]``.
+
+        It does the work of `flat_commit_rows` plus `_flat_verify` with the same buffers, so a
+        step on either path can follow a step on the other. Every input is a view of the static
+        step buffer; every allocation (``proj``, ``qkv``, ``out``) comes before the first store
+        write. No device read, so the decode CUDA graph captures it."""
+        from tnd.kernels.gdn.verify_tuples import flat_verify_conv, flat_verify_recurrent
+        T = hidden_states.shape[0]
+        dtype = hidden_states.dtype
+        li = self.state_index
+        fv = store.flat
+        proj = self._decode_proj(hidden_states, merged)
+        out = torch.empty(T, self.value_dim, dtype=dtype, device=hidden_states.device)
+        applied = store.applied[li]
+        qkv = flat_verify_conv(proj[:, :self.conv_dim], T, store.conv[li], fv.conv_in[li],
+                               self.conv1d.weight[:, 0, :], flat.req, flat.first, flat.lens,
+                               flat.steps, flat.base, applied, flat.fold, self.key_dim, dtype)
+        flat_verify_recurrent(qkv, proj, store.ssm[li], fv.u[li], fv.k[li], fv.g[li], flat.req,
+                              flat.first, flat.lens, flat.base, flat.fold, applied, self.A_log,
+                              self.dt_bias, self.norm.weight, out, n=T,
+                              num_k_heads=self.num_k_heads, z_offset=self.conv_dim,
+                              b_offset=self.conv_dim + self.value_dim,
+                              a_offset=self.conv_dim + self.value_dim + self.num_v_heads,
+                              scale=self.head_k_dim ** -0.5, eps=self.norm.eps)
+        return self.out_proj(out)
+
+    def _flat_verify(self, nd: int, mixed_qkv: torch.Tensor, a_raw: torch.Tensor,
+                     b_raw: torch.Tensor, w: torch.Tensor, store: LinearStateStore, li: int,
+                     flat: FlatRows, core: torch.Tensor, dtype) -> None:
+        """The decode rows of a flat-verify step (`FlatVerify`): each row is one position of a
+        request. Writes ``core[:nd]`` and this layer's tuples and conv inputs; never the state.
+
+        The conv window of flat row ``(s, t)`` is the last ``kernel - 1`` columns of slot ``s``'s
+        stored window followed by the request's inputs ``0..t``: the window ``t + 1`` decode steps
+        would see. The recurrence is `fused_recurrent_verify_tuples` over the slot-major layout
+        ``[slots + 1, T]`` (pad positions are computed and ignored), from ``ssm[s]``."""
+        from tnd.kernels.gdn.verify_tuples import fused_recurrent_verify_tuples
+        fv = store.flat
+        T, n = fv.T, fv.n
+        conv_state = store.conv[li]
+        C, kw = conv_state.shape[1], conv_state.shape[2]
+        conv_in = fv.conv_in[li]
+        conv_in.view(-1, C).index_copy_(0, flat.dst, mixed_qkv[:nd].to(conv_in.dtype))
+        old = conv_state.index_select(0, flat.slot)                        # [nd, C, Kw]
+        ins = conv_in.index_select(0, flat.slot).transpose(1, 2)           # [nd, C, T]
+        ext = torch.cat([old[:, :, 1:], ins], dim=-1)                      # [nd, C, Kw-1+T]
+        idx = (flat.off[:, None] + torch.arange(kw, device=flat.off.device)[None, :])[:, None, :]
+        win = ext.gather(2, idx.expand(-1, C, -1))
+        x = F.silu((win.to(w.dtype).float() * w.float()).sum(-1)).to(dtype)   # [nd, C]
+        q, k, v = x.split([self.key_dim, self.key_dim, self.value_dim], dim=-1)
+        hk, dk, hv, dv = self.num_k_heads, self.head_k_dim, self.num_v_heads, self.head_v_dim
+
+        def slot_major(t, *shape):
+            out = t.new_empty(n * T, *shape)
+            out.index_copy_(0, flat.dst, t.reshape(nd, *shape))
+            return out.view(n, T, *shape)
+
+        o = fused_recurrent_verify_tuples(
+            slot_major(q, hk, dk), slot_major(k, hk, dk), slot_major(v, hv, dv),
+            slot_major(a_raw[:nd], hv), slot_major(b_raw[:nd], hv), dk ** -0.5,
+            store.ssm[li], flat.vslots, fv.u[li], fv.k[li], fv.g[li],
+            use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True, A_log=self.A_log,
+            dt_bias=self.dt_bias, use_beta_sigmoid_in_kernel=True)
+        core[:nd] = o.view(n * T, hv, dv).index_select(0, flat.dst)
 
     def _decode_fused(self, nd: int, mixed_qkv: torch.Tensor, a_raw: torch.Tensor,
                       b_raw: torch.Tensor, w: torch.Tensor, store: LinearStateStore, li: int,
@@ -1647,55 +2489,60 @@ class Qwen3XGatedDeltaNet(nn.Module):
         store.applied[li].index_copy_(0, write, pos)
 
     def _prompt_varlen(self, plan: _PromptVarlen, rows: StepRows, nd: int,
-                       mixed_qkv: torch.Tensor, g: torch.Tensor, beta: torch.Tensor,
+                       mixed_qkv: torch.Tensor, a_raw: torch.Tensor, b_raw: torch.Tensor,
                        w: torch.Tensor, store: LinearStateStore, li: int,
                        core: torch.Tensor, kernels) -> None:
         """All prompt rows of the step in one depthwise conv and one chunk-kernel launch, equal
         to running each row alone (the loop in `forward`). Writes ``core`` for the prompt
         tokens and each row's conv window, recurrent state and ``applied`` in the store.
 
-        The conv runs once over a buffer that holds, per row, its ``kc`` carried columns (zero
-        where the row starts a prompt) and then its tokens. A window that crosses from one row
-        into the next is never read: each token's output comes from the window that ends at it
-        (`_PromptVarlen.out_cols`). The chunk kernel gets the rows as ``cu_seqlens`` and each
-        row's stored state as ``initial_state``, and returns each row's state at its last token.
+        `conv_prompt_qkv` reads the projected tokens in place and each row's stored window (zero
+        where the row starts a prompt), and writes q, k and v contiguously with q and k already
+        L2-normalised, so the chunk kernel's input guard copies nothing. The chunk kernel gets
+        the rows as ``cu_seqlens``, the raw gate inputs ``a_raw`` and ``b_raw`` and each row's
+        stored state as ``initial_state``, and returns each row's state at its last token.
+        `conv_prompt_window` then stores each row's window.
 
         A prompt graph's plan has no host chunk list: the kernel builds one of fixed size on the
         device (``use_graph``, ``max_num_seqs`` = the graph's row count), where a zero-length row
         owns no chunk.
 
         Every allocation comes before the first store write, as in `forward`'s other branches."""
-        kc = plan.kc
         conv_state, ssm_state, applied = store.conv[li], store.ssm[li], store.applied[li]
-        dtype = mixed_qkv.dtype
         n, t0, t1 = plan.rows, plan.start, plan.end
         L = t1 - t0
         slot_r, slot_w = rows.read[nd:], rows.write[nd:]
         keep = rows.fresh[nd:]
-        prev = conv_state.index_select(0, slot_r)[:, :, 1:]            # [n, C, kc]
-        prev = prev * keep.to(conv_state.dtype)[:, None, None]
-        carried = prev.permute(1, 0, 2).reshape(self.conv_dim, n * kc)
-        full = torch.cat([carried, mixed_qkv[t0:t1].t().to(conv_state.dtype)], dim=-1)
-        full = full.index_select(-1, plan.order)                      # [C, n * kc + L]
-        x = F.conv1d(full[None].to(w.dtype), w[:, None, :], groups=self.conv_dim)[0]
-        x = F.silu(x.index_select(-1, plan.out_cols)).to(dtype).t()   # [L, C]
-        S0 = ssm_state.index_select(0, slot_r) * keep[:, None, None, None]
+        inputs = mixed_qkv[t0:t1]                                     # [L, C]
+        q, k, v = kernels[5](inputs, conv_state, w.contiguous(), plan.row_of, plan.cu_seqlens,
+                             slot_r, keep, self.key_dim, self.head_k_dim, mixed_qkv.dtype)
+        S0 = ssm_state.index_select(0, slot_r).float() * keep[:, None, None, None]
+        edges = bool(rows.edge_rows) or rows.edge_graph is not None
         with torch.no_grad():
-            out, S = kernels[0](
-                q=x[:, :self.key_dim].reshape(1, L, self.num_k_heads, self.head_k_dim),
-                k=x[:, self.key_dim:2 * self.key_dim].reshape(
-                    1, L, self.num_k_heads, self.head_k_dim),
-                v=x[:, 2 * self.key_dim:].reshape(1, L, self.num_v_heads, self.head_v_dim),
-                g=g[None, t0:t1], beta=beta[None, t0:t1], scale=self.head_k_dim ** -0.5,
-                initial_state=S0, output_final_state=True, use_qk_l2norm_in_kernel=True,
+            out, S, *h = kernels[0](
+                q=q.view(1, L, self.num_k_heads, self.head_k_dim),
+                k=k.view(1, L, self.num_k_heads, self.head_k_dim),
+                v=v.view(1, L, self.num_v_heads, self.head_v_dim),
+                g=a_raw[None, t0:t1], use_gate_in_kernel=True, A_log=self.A_log,
+                dt_bias=self.dt_bias, beta=b_raw[None, t0:t1], use_beta_sigmoid_in_kernel=True,
+                scale=self.head_k_dim ** -0.5, initial_state=S0, output_final_state=True,
                 cu_seqlens=plan.cu_seqlens,
+                **({"return_intermediate_states": True} if edges else {}),
                 **({"chunk_indices": plan.chunk_indices} if plan.chunk_indices is not None
                    else {"use_graph": True, "max_num_seqs": n}))
         core[t0:t1] = out[0]
-        last = full.index_select(-1, plan.last_cols).reshape(
-            self.conv_dim, n, kc + 1).permute(1, 0, 2).contiguous()   # [n, C, K]
-        ssm_state.index_copy_(0, slot_w, S)
-        conv_state.index_copy_(0, slot_w, last)
+        if rows.edge_graph is not None:
+            _save_edges_graph(rows, plan, li, h[0][0], inputs)
+        elif rows.edge_rows:
+            chunk0 = 0
+            saves = {j: (plane, tokens) for j, plane, tokens in rows.edge_rows}
+            for j, (a, b) in enumerate(rows.prefill_bounds):
+                if j in saves:
+                    _save_edge(rows.edge_planes, li, *saves[j], h[0][0][chunk0:],
+                               mixed_qkv[a:b])
+                chunk0 += -((a - b) // DELTA_CHUNK)
+        ssm_state.index_copy_(0, slot_w, S.to(ssm_state.dtype))
+        kernels[6](inputs, conv_state, plan.cu_seqlens, slot_r, slot_w, keep)
         applied.index_copy_(0, slot_w, rows.end_pos)
 
     def _verify_linear_row(self, r: int, j: int, t0: int, t1: int,
@@ -1709,7 +2556,7 @@ class Qwen3XGatedDeltaNet(nn.Module):
         slot_r, slot_w = rows.read[r:r + 1], rows.write[r:r + 1]
         keep = rows.fresh[r]
         win = conv_state.index_select(0, slot_r)[0] * keep.to(conv_state.dtype)   # [C, K]
-        S = ssm_state.index_select(0, slot_r)[0] * keep                           # [Hv, Dk, Dv]
+        S = ssm_state.index_select(0, slot_r)[0].float() * keep                   # [Hv, Dk, Dv]
         start_pos = rows.start_pos[r].to(torch.int32)
         slot_int = rows.verify_prefill_slots[j] if rows.verify_prefill_slots is not None else -1
         for step in range(t1 - t0):
@@ -1727,11 +2574,52 @@ class Qwen3XGatedDeltaNet(nn.Module):
             delta = (v_s[0] - kv_mem) * beta_s[:, None]
             S = S + k_s[0][..., None] * delta[..., None, :]
             core[tok] = (S * q_s[0][..., None]).sum(dim=-2)
+            # A decode step stores its state in the store's dtype and the next one reads that.
+            S = S.to(ssm_state.dtype).float()
             if slot_int >= 0 and slot_int != store.trash:
                 store.record_verify_state(li, slot_int, step + 1, win, S, start_pos + step)
         conv_state.index_copy_(0, slot_w, win.unsqueeze(0))
-        ssm_state.index_copy_(0, slot_w, S.unsqueeze(0))
+        ssm_state.index_copy_(0, slot_w, S.unsqueeze(0).to(ssm_state.dtype))
         applied.index_copy_(0, slot_w, rows.end_pos[j:j + 1])
+
+
+#: The two gated-attention Triton kernels (`_gated_attn_kernel`): None until the first CUDA
+#: call probes Triton, then True, or False for the rest of the process.
+_GATED_ATTN_FUSED: bool | None = None
+
+
+def _gated_attn_kernel(name: str, *args):
+    """``tnd.kernels.triton_kernels.<name>(*args)``, or None to run the torch ops.
+
+    Applies when the first argument is a CUDA fp16 or bf16 tensor and a Triton compile works
+    here (`tnd.models.llama._try_triton`); CPU and fp32 keep the torch ops. A ``ValueError``
+    (a shape the kernel does not cover) falls back for that call only. Any other failure
+    turns both kernels off for the process with one warning. ``TND_QKNORM_ROPE_FUSE=0``, the
+    A/B switch of the Qwen3 fused q/k norm + RoPE kernel, forces the torch ops here too.
+    The checks read host values only, so the call stays inside a CUDA graph capture."""
+    global _GATED_ATTN_FUSED
+    t = args[0]
+    if (_GATED_ATTN_FUSED is False or not t.is_cuda
+            or t.dtype not in (torch.float16, torch.bfloat16)):
+        return None
+    if _GATED_ATTN_FUSED is None:
+        from tnd.models.llama import _try_triton
+        _GATED_ATTN_FUSED = (os.environ.get("TND_QKNORM_ROPE_FUSE", "1") != "0"
+                             and _try_triton())
+        if not _GATED_ATTN_FUSED:
+            return None
+    try:
+        from tnd.kernels import triton_kernels
+        return getattr(triton_kernels, name)(*args)
+    except ValueError as exc:
+        logger.debug("gated attention kernel %s not applicable: %s", name, exc)
+        return None
+    except Exception as exc:
+        logger.warning("gated attention kernel %s failed (%s: %s); using the torch ops for the "
+                       "rest of the process. This is a slower path, not a wrong one.",
+                       name, type(exc).__name__, exc)
+        _GATED_ATTN_FUSED = False
+        return None
 
 
 class _GatedOProj(nn.Linear):
@@ -1745,7 +2633,13 @@ class _GatedOProj(nn.Linear):
         gate, self._gate = self._gate, None
         if gate is None:
             raise RuntimeError("Qwen3.5-MoE o_proj ran without its gate")
-        return F.linear(x * torch.sigmoid(gate), self.weight)
+        # ``gate`` is ``[T, heads, head_dim]``, a view of the joint projection row. On CUDA
+        # fp16/bf16 one Triton launch (`sigmoid_gate_mul`) reads it in place of a copy, a
+        # sigmoid and a multiply.
+        gated = _gated_attn_kernel("sigmoid_gate_mul", x, gate)
+        if gated is None:
+            gated = x * torch.sigmoid(gate.reshape(x.shape))
+        return _project(self, gated)
 
 
 class Qwen3XGatedAttention(LlamaAttention):
@@ -1786,11 +2680,23 @@ class Qwen3XGatedAttention(LlamaAttention):
         self.rotary_dim = rotary_dim_of(config)
 
     def _project_qkv(self, hidden_states, positions, rotary):
+        """Returns contiguous q ``[T, heads, D]``, k and v ``[T, kv_heads, D]``, and hands
+        ``o_proj`` the gate, a ``[T, heads, D]`` view of the projection row. On CUDA fp16/bf16
+        one Triton launch (`fused_gated_qkv_norm_rope_split`) does the split, both zero-centred
+        norms, the partial RoPE and the v copy; elsewhere the torch ops below run."""
         T = hidden_states.shape[0]
         qkv = self.qkv_proj(hidden_states)
+        if qkv.is_cuda and isinstance(rotary, RotaryEmbedding):
+            fused = _gated_attn_kernel(
+                "fused_gated_qkv_norm_rope_split", qkv, self.num_heads, self.num_kv_heads,
+                self.head_dim, self.rotary_dim, self.q_norm._unit_weight(),
+                self.k_norm._unit_weight(), self.q_norm.eps, self.k_norm.eps,
+                rotary.cos_cached, rotary.sin_cached, positions)
+            if fused is not None:
+                q, k, v, self.o_proj._gate = fused
+                return q, k, v
         qg, k, v = qkv.split([2 * self.q_size, self.kv_size, self.kv_size], dim=-1)
-        q, gate = qg.reshape(T, self.num_heads, 2 * self.head_dim).chunk(2, dim=-1)
-        self.o_proj._gate = gate.reshape(T, self.q_size)
+        q, self.o_proj._gate = qg.reshape(T, self.num_heads, 2 * self.head_dim).chunk(2, dim=-1)
         q = self.q_norm(q.reshape(-1, self.head_dim)).view(T, self.num_heads, self.head_dim)
         k = self.k_norm(k.reshape(-1, self.head_dim)).view(T, self.num_kv_heads, self.head_dim)
         rd = self.rotary_dim
@@ -1810,6 +2716,53 @@ class _StackedExperts(nn.Module):
         super().__init__()
         self.gate_up_proj = nn.Parameter(torch.empty(num_experts, 2 * inter, hidden))
         self.down_proj = nn.Parameter(torch.empty(num_experts, hidden, inter))
+
+
+# THE SHARED EXPERT RUNS BESIDE THE ROUTED EXPERTS. A layer's MoE is the routed experts (router,
+# align, two FP8 GEMMs) and the shared expert (two bf16 GEMMs, SiLU, a gate). Both read the same
+# input and neither reads the other. On one stream the shared expert's launches wait behind the
+# routed ones. On a second stream they run while the routed GEMMs read their weights, which is
+# what bounds those GEMMs at an answer step (the routed call reads 1.9 to 2.3 TB/s of expert
+# weights from 8 rows up, the same for every tile). vLLM 0.33.0 runs the shared expert on a
+# second stream too.
+# Measured on one H100 80 GB HBM3 (2026-12-24): 40 MoE blocks (256 FP8 experts of width 512,
+# top 8, bf16 shared expert of width 512) in one CUDA graph, ms a replay, one stream / two:
+#   1 row 2.79/2.31 (-17.2 %), 8 rows 5.96/5.43 (-8.8 %), 16 rows 7.85/7.43 (-5.4 %),
+#   30 rows 10.63/10.24 (-3.7 %), 64 rows 14.39/13.87 (-3.6 %), 128 rows 17.17/16.84 (-1.9 %),
+#   256 rows 15.99/15.82 (-1.1 %)
+# The outputs are bit-equal, in the graph and eagerly. The shared expert alone is 0.89 ms of the
+# 30-row replay, so the second stream hides 44 % of it. Above 256 rows it is UNMEASURED and a
+# prompt step keeps one stream. Every other GPU family is UNMEASURED and keeps one stream.
+# (capability major, minor) -> the largest row count the two-stream layer was timed faster at.
+_SHARED_SIDE_ROWS: dict[tuple[int, int], int] = {(9, 0): 256}
+
+
+@functools.cache
+def _shared_side_rows_at(index: int) -> int:
+    return _SHARED_SIDE_ROWS.get(tuple(torch.cuda.get_device_capability(index)), 0)
+
+
+def _shared_side_rows(device) -> int:
+    """The largest step, in rows, whose shared expert runs on a second stream on ``device``;
+    0 on a GPU family with no measurement (`_SHARED_SIDE_ROWS`)."""
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    return _shared_side_rows_at(index)
+
+
+def _side_stream(x: torch.Tensor, main):
+    """A layer's second CUDA stream, or None when this step runs on ``main`` alone.
+
+    Two parts of a layer use it, at different points: the GDN layer's bf16 ``b|a`` projection
+    (`Qwen3XGatedDeltaNet._forward_decode_fused`) and the shared expert
+    (`Qwen3XSparseMoeBlock.forward`). Both take the same stream, so they never overlap each
+    other, and ``main`` waits for the stream before it reads either result. The row limit and
+    the per-family table are the shared expert's (`_shared_side_rows`); the ``b|a`` overlap
+    under that limit is UNMEASURED alone."""
+    if not x.is_cuda or not 0 < x.shape[0] <= _shared_side_rows(x.device):
+        return None
+    from tnd.graph_pool import stable_stream
+    side = stable_stream("qwen3x_shared_expert", x.device)
+    return None if side.cuda_stream == main.cuda_stream else side
 
 
 class Qwen3XSparseMoeBlock(DeepseekMoE):
@@ -1894,11 +2847,57 @@ class Qwen3XSparseMoeBlock(DeepseekMoE):
             out.index_add_(0, rows, h * topk_w[rows, slot, None])
         return out
 
+    def _shared_side(self, x: torch.Tensor, main):
+        """The CUDA stream the shared expert runs on beside the routed experts, or None when
+        this step runs them one after the other (`_side_stream`)."""
+        return _side_stream(x, main)
+
+    def _gate_weight_to_fold(self, x: torch.Tensor):
+        """The shared expert gate's ``[1, hidden]`` weight when the routed reduce adds the
+        gated shared expert in its own launch (`DeepseekMoE.folds_gated_shared`,
+        `fused_moe_triton._reduce_topk_into`), else None. The gate must be a bias-free
+        `nn.Linear` in ``x``'s dtype: the kernel computes its dot product itself. Only a GPU
+        family in `_SHARED_SIDE_ROWS` folds, at any row count; every other family keeps the
+        separate launches until the kernel is measured there."""
+        g = self.shared_expert_gate
+        if (not x.is_cuda or type(g) is not nn.Linear or g.bias is not None
+                or g.weight.dtype != x.dtype or tuple(g.weight.shape) != (1, self.hidden_size)
+                or _shared_side_rows(x.device) <= 0 or not self.folds_gated_shared(x)):
+            return None
+        return g.weight
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = super().forward(x)
-        shared = self.shared_expert(x)
+        main = torch.cuda.current_stream(x.device) if x.is_cuda else None
+        side = self._shared_side(x, main)
+        gate_w = self._gate_weight_to_fold(x)
+        if gate_w is not None:
+            # FP8 experts on one GPU: the top-k sum, the gate's dot product, the sigmoid and
+            # the gated add run as one kernel inside the routed call, five launches made one
+            # (the gate Linear alone is two cuBLAS kernels). On ``side`` the shared expert
+            # runs beside the routed GEMMs, and ``main`` waits for ``side`` before that kernel.
+            if side is not None:
+                side.wait_stream(main)
+                with torch.cuda.stream(side):
+                    shared = self.shared_expert(x)
+            else:
+                shared = self.shared_expert(x)
+            return super().forward(x, gated_shared=(shared, gate_w, side))
+        if side is None:
+            out = super().forward(x)
+            shared = self.shared_expert(x)
+            gate = torch.sigmoid(self.shared_expert_gate(x))
+        else:
+            # The shared expert and its gate read only ``x``. They run on ``side`` while the
+            # routed experts run on ``main``; ``main`` waits for ``side`` before the add.
+            # Inside a CUDA-graph capture the wait puts ``side`` into the same capture.
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                shared = self.shared_expert(x)
+                gate = torch.sigmoid(self.shared_expert_gate(x))
+            out = super().forward(x)
+            main.wait_stream(side)
         # One `addcmul` launch for the gated add, in place of a `mul` and an `add`.
-        return torch.addcmul(out, torch.sigmoid(self.shared_expert_gate(x)), shared)
+        return torch.addcmul(out, gate, shared)
 
 
 class Qwen3XDecoderLayer(nn.Module):
@@ -2034,12 +3033,88 @@ class TndQwen3XMoeForCausalLM(TndLlamaForCausalLM):
                                       resolve_rope_theta(config))
         self._state: LinearStateStore | None = None
         self._checkpoints: StateCheckpointPlanes | None = None
+        self._edge_saves: list = []               # this step's `EdgeSave`s not yet handed out
+        self._edge_static = None                  # a prompt graph's (plane, tokens) per row
+        self._edge_static_set = False             # the last replay's tensors named a save
         #: Planes allocated; the count C++ gets from `set_state_checkpoints` (0: checkpoints off).
         self.state_checkpoint_planes = 0
         self._checkpoint_entry_ready = False      # `declare_state_checkpoint_entry`
         self._checkpoints_wired = False           # `attach_state_checkpoint_engine`
         self._checkpoint_engine = None            # the engine `undo_missed_restores` calls
         self._spec_verify_rollback_wired = False  # `enable_spec_verify_rollback`
+        self._dense_fp8 = False                   # `DenseFp8Residency.finalize` installed layers
+
+    def dense_fp8_residency(self, device, fp8q=None):
+        """``(DenseFp8Residency or None, reason)`` for this load (`model_loader` calls it once,
+        before the weight walk). The rule is `dense_fp8_decision`; a model whose dense shapes are
+        not whole 128 x 128 blocks also stays bf16."""
+        on, reason = dense_fp8_decision(self.config, device)
+        refusal = _dense_fp8_shape_refusal(self) if on else ""
+        if refusal:
+            on, reason = False, refusal
+        if not on:
+            return None, reason
+        return DenseFp8Residency(self, device), f"{reason}; W8A8 at every row count"
+
+    def warm_dense_fp8(self, max_rows: int) -> str | None:
+        """Run every dense FP8 layer shape at the row counts a step can bring, 1 .. ``max_rows``
+        (the runner's step token cap), before the server is ready. Returns the log line, or None
+        when there is nothing to warm.
+
+        DeepGEMM chooses a kernel config from the row count and compiles it the first time the
+        process meets it, so a served step at a new row count would stall on a compile. The rule
+        is `tnd.startup_cache.warmed_rows`: on a cache miss every row count runs once, with
+        DeepGEMM printing its configs, and the row counts that brought a config not met earlier
+        are kept; a hit runs only those. So the compile count is one per distinct (shape, config,
+        quantiser Triton class), read from DeepGEMM, not a list. The decode graph buckets lie in
+        1 .. ``max_rows`` and their graph warm-up already ran them eagerly. Rank-local: no
+        collective. A failure is logged and the first eager call compiles that config."""
+        if not getattr(self, "_dense_fp8", False) or not torch.cuda.is_available():
+            return None
+        layers = _dense_fp8_warm_layers(self)
+        rows = int(max_rows)
+        if not layers or rows < 1:
+            return None
+        import time
+
+        from tnd import startup_cache as sc
+        dev = layers[0].weight.device
+        if torch.cuda.is_current_stream_capturing():
+            logger.warning("Qwen3.5/3.6 dense FP8 warm-up: called inside a CUDA-graph capture; "
+                           "skipped, so a served step may compile a DeepGEMM config")
+            return None
+        t0 = time.perf_counter()
+        calls = kept = 0
+        try:
+            with torch.inference_mode():
+                kmax = max(m.in_features for m in layers)
+                x = torch.zeros(rows, kmax, dtype=torch.bfloat16, device=dev)
+                for lay in layers:
+                    xs = x[:, :lay.in_features]
+
+                    def call(t, xs=xs, lay=lay):
+                        lay(xs[:t])
+                    got = sc.warmed_rows(
+                        "qwen3x_dense_fp8_warm",
+                        {"N": lay.out_features, "K": lay.in_features, "rows": [1, rows]},
+                        range(1, rows + 1), call,
+                        code=[__file__, "tnd.startup_cache", "tnd.kernels.deepgemm_ops",
+                              "tnd.kernels.v4_fp8_linear"],
+                        device=dev, describe=f"[{lay.out_features}, {lay.in_features}]")
+                    calls += got["called"]
+                    kept += len(got["rows"])
+                del x
+            torch.cuda.synchronize(dev)
+        except Exception as e:  # noqa: BLE001 -- each config then compiles on its first call
+            logger.warning("Qwen3.5/3.6 dense FP8 warm-up: stopped (%s: %s); a served step may "
+                           "compile a DeepGEMM config", type(e).__name__, e)
+            return None
+        line = (f"Qwen3.5/3.6 dense FP8 warm-up (DeepGEMM): {len(layers)} shapes "
+                f"{[(m.out_features, m.in_features) for m in layers]}, rows 1..{rows}, "
+                f"{kept} row counts bring a distinct kernel config, {calls} calls, "
+                f"{time.perf_counter() - t0:.1f} s")
+        logger.info("%s", line)
+        return line
 
     def attach_tp_group(self, group) -> None:
         raise RuntimeError("Qwen3.5-MoE under tensor parallelism is not built")
@@ -2117,6 +3192,10 @@ class TndQwen3XMoeForCausalLM(TndLlamaForCausalLM):
             else:
                 logger.warning("Qwen3.5-MoE state checkpoints requested (%s=1) but no plane fits "
                                "(%s): prefix caching stays refused", STATE_CHECKPOINTS_ENV, why)
+        if _FLAT_VERIFY_LOAD[0] > 0:
+            # The runner asked for flattened speculative verify (`flat_verify_load`): the tuple
+            # buffers are allocated here, before the KV pool is sized, so the sizing sees them.
+            self.enable_flat_spec_verify(_FLAT_VERIFY_LOAD[0])
         self._merge_gdn_projections()
         return self._state
 
@@ -2132,11 +3211,19 @@ class TndQwen3XMoeForCausalLM(TndLlamaForCausalLM):
         merged = 0
         for layer in self.layers:
             attn = getattr(layer, "linear_attn", None)
-            if attn is None or not attn.in_proj_qkv.weight.is_cuda:
+            if attn is None or not attn.in_proj_b.weight.is_cuda:
                 continue
             if attn._merged_in_proj() is not None:
                 merged += 1
-        if merged:
+        if not merged:
+            return
+        fp8 = sum(1 for layer in self.layers
+                  if getattr(getattr(layer, "linear_attn", None), "in_proj_qkvz", None) is not None)
+        if fp8:
+            logger.info("Qwen3.5-MoE: %d Gated DeltaNet layers run two input GEMMs per decode "
+                        "step: qkv|z in FP8 (in_proj_qkvz) and b|a merged in bf16 "
+                        "(TND_GDN_FUSED_DECODE=0 keeps three)", merged)
+        else:
             logger.info("Qwen3.5-MoE: merged the input projections of %d Gated DeltaNet layers "
                         "(one GEMM per decode step; TND_GDN_FUSED_DECODE=0 keeps four)", merged)
 
@@ -2186,7 +3273,27 @@ class TndQwen3XMoeForCausalLM(TndLlamaForCausalLM):
         engine.set_state_checkpoints(self.state_checkpoint_planes)
         self._checkpoint_engine = engine
         self._checkpoints_wired = True
+        why = self._edge_saves_refusal(engine, int(block_size))
+        if why is None:
+            engine.set_state_edge_saves(DELTA_CHUNK)
+        logger.info("state checkpoints: a prompt's last tokens %s", (
+            "run in one step, and the step saves the state inside the row" if why is None
+            else f"run as a step of their own, so the state can be saved before it ({why})"))
         return True
+
+    def _edge_saves_refusal(self, engine, block_size: int) -> str | None:
+        """Why a prompt row cannot save its state part-way (`EdgeSave`), or None when it can.
+        C++ then keeps cutting the prompt's end into a step of its own."""
+        if not hasattr(engine, "set_state_edge_saves"):
+            return "this engine build has no set_state_edge_saves"
+        if DELTA_CHUNK % block_size:
+            return f"a {block_size}-token block does not divide the {DELTA_CHUNK}-token chunk"
+        on_kernels = self._state.ssm.is_cuda or _GDN_KERNELS_ON_CPU
+        if not on_kernels or _gdn_kernels() is None:
+            return "the linear layers do not run the GDN kernels"
+        if self._state.conv.dtype == torch.float16:
+            return "the kernels return part-way states in fp16, a plane holds bf16"
+        return None
 
     def _host_tier_planes(self) -> StateCheckpointPlanes | None:
         """The planes the KV host tier copies: the allocated ones, once an entry point has
@@ -2264,7 +3371,7 @@ class TndQwen3XMoeForCausalLM(TndLlamaForCausalLM):
         """Before a served step's forward, after `bind_request_slots`: copy the state
         checkpoints the scheduler named in the batch. Returns ``(saved, restored)``.
 
-        The scheduler decides both, and this calls no engine method (H6 lane G)
+        The scheduler decides both, and this calls no engine method (H6 lane G):
 
         * ``ckpt_save_plane[row] >= 0`` (H6c): the request's last prompt row ended on a block
           edge, this row starts there, and C++ attached the plane (`checkpoint_block`). Before
@@ -2293,6 +3400,7 @@ class TndQwen3XMoeForCausalLM(TndLlamaForCausalLM):
                 "checkpoints off, so its hits and saves would not match the model's planes")
         saves, restores = np.asarray(saves[:n]), np.asarray(restores[:n])
         save_rows, restore_rows = np.flatnonzero(saves >= 0), np.flatnonzero(restores >= 0)
+        self._edge_saves = self._edge_saves_of(batch, n)
         if len(save_rows) == 0 and len(restore_rows) == 0:
             return 0, 0
         qsl, pos = np.asarray(batch["query_start_loc"]), np.asarray(batch["positions"])
@@ -2300,12 +3408,16 @@ class TndQwen3XMoeForCausalLM(TndLlamaForCausalLM):
         planes = self._checkpoints
         with torch.inference_mode():
             for i in save_rows:
+                self._state.flat_settle(int(slots[i]))   # a pending verify fold first
                 planes.copy_out(self._state, int(saves[i]), int(slots[i]), int(pos[qsl[i]]))
             for i in restore_rows:
                 start = int(pos[qsl[i]])
+                self._state.flat_drop(int(slots[i]))
                 if not planes.copy_in(self._state, int(restores[i]), int(slots[i]), start):
                     if misses is not None:
                         misses.append((int(ids[i]), int(qsl[i + 1] - qsl[i])))
+                        # The row runs on a state nobody reads: it must not reach a plane.
+                        self._edge_saves = [e for e in self._edge_saves if e.from_end != n - i]
                         continue
                     raise RuntimeError(
                         f"Qwen3.5-MoE: request {int(ids[i])} hit the prefix cache at token "
@@ -2313,6 +3425,89 @@ class TndQwen3XMoeForCausalLM(TndLlamaForCausalLM):
                         f"plane does not hold the state at token {start}; the hit skipped "
                         "those tokens, so the request cannot run")
         return len(save_rows), len(restore_rows) - (len(misses) if misses else 0)
+
+    def _edge_saves_of(self, batch: dict, n: int) -> list:
+        """The saves the scheduler placed inside this step's prompt rows (`EdgeSave`), from
+        ``ckpt_edge_plane`` and ``ckpt_edge_tokens``. Each named plane reads as empty until
+        the forward has written it (``tokens[plane] = -1``)."""
+        named = batch.get("ckpt_edge_plane")
+        if named is None:
+            return []
+        named = np.asarray(named[:n])
+        found = np.flatnonzero(named >= 0)
+        if len(found) == 0:
+            return []
+        tokens = np.asarray(batch["ckpt_edge_tokens"][:n])
+        qsl, pos = np.asarray(batch["query_start_loc"]), np.asarray(batch["positions"])
+        out = []
+        for i in found:
+            plane, tok, length = int(named[i]), int(tokens[i]), int(qsl[i + 1] - qsl[i])
+            if (plane >= self._checkpoints.num_planes or tok <= 0 or tok >= length
+                    or tok % DELTA_CHUNK):
+                raise RuntimeError(
+                    f"Qwen3.5-MoE: the scheduler asked for the state after {tok} of a row's "
+                    f"{length} tokens in plane {plane}; a save needs a multiple of "
+                    f"{DELTA_CHUNK} below the row's length and one of "
+                    f"{self._checkpoints.num_planes} planes")
+            self._checkpoints.tokens[plane] = -1
+            out.append(EdgeSave(n - int(i), plane, tok, int(pos[qsl[i]]), length))
+        return out
+
+    def _take_edge_saves(self, host_rows) -> list:
+        """The step's saves whose row is in this forward, as ``(EdgeSave, row)``. They are
+        handed out once. ``host_rows``: the forward's ``(query_start_loc, positions)``."""
+        if not self._edge_saves:
+            return []
+        qsl, pos = np.asarray(host_rows[0]), np.asarray(host_rows[1])
+        r = int(qsl.shape[0]) - 1
+        taken, left = [], []
+        for e in self._edge_saves:
+            i = r - e.from_end
+            here = (i >= 0 and int(qsl[i + 1] - qsl[i]) == e.length
+                    and int(pos[qsl[i]]) == e.start)
+            (taken if here else left).append((e, i) if here else e)
+        self._edge_saves = left
+        return taken
+
+    def _hand_edge_saves(self, rows: StepRows, taken: list) -> None:
+        """Give ``rows`` the saves of this forward: the eager step's list, or a prompt graph's
+        static device tensors, which `before_prompt_graph` rewrites for each replay."""
+        if self._checkpoints is None:
+            return
+        rows.edge_planes = self._checkpoints
+        if not rows.graph:
+            rows.edge_rows = [(i - rows.num_decodes, e.plane, e.tokens) for e, i in taken]
+        elif rows.start_pos.is_cuda or _GDN_KERNELS_ON_CPU:
+            n = int(rows.start_pos.shape[0])
+            if self._edge_static is None or self._edge_static[0].shape[0] != n:
+                dev = rows.start_pos.device
+                self._edge_static = (
+                    torch.full((n,), self._checkpoints.trash, dtype=torch.int64, device=dev),
+                    torch.zeros(n, dtype=torch.int64, device=dev))
+                self._edge_static_set = False
+            rows.edge_graph = self._edge_static
+
+    def _set_graph_edge_saves(self, taken: list) -> None:
+        """Before a replay: write this step's saves into the graph's static tensors. A step
+        with no save writes only when the replay before it had one."""
+        if self._edge_static is None or not (taken or self._edge_static_set):
+            return
+        n = int(self._edge_static[0].shape[0])
+        host = torch.zeros(2, n, dtype=torch.int64)
+        host[0] = self._checkpoints.trash
+        for e, i in taken:
+            host[0, i], host[1, i] = e.plane, e.tokens
+        if self._edge_static[0].is_cuda:
+            host = host.pin_memory()
+        for static, row in zip(self._edge_static, host):
+            static.copy_(row, non_blocking=True)
+        self._edge_static_set = bool(taken)
+
+    def _mark_edge_saves(self, taken: list) -> None:
+        """The forward that writes these planes is queued: they now read as saved."""
+        for e, _ in taken:
+            self._checkpoints.tokens[e.plane] = e.start + e.tokens
+            self._checkpoints.saved += 1
 
     def undo_missed_restores(self, misses: list) -> None:
         """Rewind the rows whose restore missed (`copy_state_checkpoints_for_batch`) through
@@ -2383,7 +3578,8 @@ class TndQwen3XMoeForCausalLM(TndLlamaForCausalLM):
             cfg, decode_rows=decode_rows, prefill_lens=prefill_lens,
             continuing_prefills=continuing_prefills,
             dtype_bytes=torch.empty((), dtype=dtype).element_size(),
-            moe_block_m=block_m, attention_scores=scores, gdn_triton=gdn_triton)["total"]
+            moe_block_m=block_m, attention_scores=scores, gdn_triton=gdn_triton,
+            dense_fp8=self._dense_fp8)["total"]
 
     def bind_request_slots(self, block_table, req_slots, starts=None, lens=None,
                            moved=None, owner=None) -> None:
@@ -2406,6 +3602,10 @@ class TndQwen3XMoeForCausalLM(TndLlamaForCausalLM):
         store = self._state
         if store is None:
             return
+        # A replay allocates nothing and cannot fail part-way, so the planes read as saved here.
+        taken = self._take_edge_saves(host_rows)
+        self._set_graph_edge_saves(taken)
+        self._mark_edge_saves(taken)
         qsl_h, pos_h = np.asarray(host_rows[0]), np.asarray(host_rows[1])
         if not (pos_h[qsl_h[:-1]] > 0).any():
             return
@@ -2417,8 +3617,49 @@ class TndQwen3XMoeForCausalLM(TndLlamaForCausalLM):
     def begin_served_step(self) -> None:
         """`GenerationModelRunner.forward` / `forward_launch` call this before anything in the
         step can allocate: the previous step's saved slots are no longer needed."""
+        self._edge_saves = []
         if self._state is not None:
             self._state.begin_step()
+
+    #: The model verifies drafts as flat one-token decode rows (`FlatVerify`), once
+    #: `enable_flat_spec_verify` ran. Not `handles_spec_verify`: that also gates MTP drafting.
+    flat_spec_verify = True
+
+    def enable_flat_spec_verify(self, spec_tokens: int, max_rows: int | None = None) -> int:
+        """Allocate the flat-verify tuple buffers for ``spec_tokens`` drafts a row, once,
+        before any graph capture (`allocate_request_state` calls it when the runner asked,
+        `flat_verify_load`). ``max_rows``: the decode rows a step can carry, default
+        ``slots x (spec_tokens + 1)``. Returns the bytes allocated."""
+        store = self._state
+        if store is None:
+            raise RuntimeError("Qwen3.5-MoE: enable_flat_spec_verify before allocate_request_state")
+        if store.flat is None:
+            rows = max_rows if max_rows is not None else store.slots * (int(spec_tokens) + 1)
+            store.flat = FlatVerify(store, spec_tokens, rows)
+            logger.info("Qwen3.5-MoE flat speculative verify: K=%d, %d flat rows, %.2f GiB "
+                        "of tuple buffers (%.2f MiB a slot)", int(spec_tokens), store.flat.max_rows,
+                        store.flat.memory_bytes() / 2**30,
+                        store.flat.memory_bytes() / max(1, store.slots + 1) / 2**20)
+        return store.flat.memory_bytes()
+
+    @property
+    def flat_spec_verify_on(self) -> bool:
+        return self._state is not None and self._state.flat is not None
+
+    def set_flat_verify_rows(self, slots, starts, lens, prompt_slots=()) -> None:
+        """`FlatVerify.set_step`: the runner calls it once per served step, before the forward."""
+        self._state.flat.set_step(slots, starts, lens, prompt_slots)
+
+    def undo_flat_verify_rows(self) -> None:
+        """`FlatVerify.undo_step`: the forward after `set_flat_verify_rows` raised."""
+        if self.flat_spec_verify_on:
+            self._state.flat.undo_step()
+
+    def note_spec_accepted(self, slots, accepted) -> int:
+        """`FlatVerify.note_accepted`: each verified slot's accepted count, before the next step."""
+        if not self.flat_spec_verify_on:
+            return 0
+        return self._state.flat.note_accepted(slots, accepted)
 
     def enable_spec_verify_rollback(self, enabled: bool = True) -> None:
         """Opt in to speculative verify once the caller wires ``rollback_spec_verify``.
@@ -2503,6 +3744,9 @@ class TndQwen3XMoeForCausalLM(TndLlamaForCausalLM):
         if self._state is not None:
             with torch.inference_mode():
                 self._state.restore()
+            if self._state.flat is not None:
+                # Verify wrote no state; folds that ran are guarded by `applied == base`.
+                self._state.flat.undo_step()
 
     @torch.inference_mode()
     def forward(self, token_ids, positions, kv_cache, slot_mapping, block_table, seq_lens,
@@ -2555,6 +3799,10 @@ class TndQwen3XMoeForCausalLM(TndLlamaForCausalLM):
                     f"Qwen3.5-MoE speculative verify row mismatch: spec_verify_mask marks "
                     f"{n_verify_rows} rows in [0:{num_reqs}] but num_verify={num_verify}"
                 )
+            if eff_verify > 0 and store.flat is not None:
+                raise RuntimeError(
+                    "Qwen3.5/3.6-MoE: flat speculative verify is on; verify rows arrive as "
+                    "flat decode rows (GenerationModelRunner flattens them), not as a verify mask")
             if eff_verify > 0:
                 if not self._spec_verify_rollback_wired:
                     raise RuntimeError(
@@ -2585,6 +3833,10 @@ class TndQwen3XMoeForCausalLM(TndLlamaForCausalLM):
         rows = StepRows(store, positions, slot_mapping, block_table, query_start_loc,
                         nd, npf, host_rows=host_rows, graph_rows=graph_rows,
                         verify_prefill_mask=verify_prefill_mask)
+        edge_saves = (self._take_edge_saves(host_rows) if npf > 0 and host_rows is not None
+                      else [])
+        if npf > 0:
+            self._hand_edge_saves(rows, edge_saves)
         created_verify_slots: list[int] = []
         try:
             if verify_prefill_mask is not None:
@@ -2647,6 +3899,7 @@ class TndQwen3XMoeForCausalLM(TndLlamaForCausalLM):
                 if cpu_verify_runner is not None:
                     kv_cache._flashinfer_prefill_runner = orig_prefill_runner
 
+            self._mark_edge_saves(edge_saves)
             hidden_states, _ = self.norm(hidden_states, residual)
             if skip_lm_head:
                 return None, hidden_states
@@ -2704,7 +3957,10 @@ def _gdn_triton_bytes(config, *, decode_rows: int, prefill_lens, dtype_bytes: in
       ``proj`` (``(C + Hv Dv + 2 Hv) db``), ``qkv``, ``out`` (``Hv Dv db``) and ``done``: 49,284 B
       a row at bf16 on Qwen3.6, under the 57,608 B a row this model prices for the step
       (`step_transient_bytes`: ``proj`` and ``core`` plus the term above), so the price stands.
-    * Prompt rows. Two or more run in one launch (`Qwen3XGatedDeltaNet._prompt_varlen`), so
+    * Prompt rows. The terms below count the torch conv that `_prompt_varlen` ran until
+      2026-12-23. `kernels/gdn/conv_prompt.py` replaced it and allocates one ``C L db`` buffer
+      for q, k and v, so the price is an upper bound for that path.
+      Two or more run in one launch (`Qwen3XGatedDeltaNet._prompt_varlen`), so
       every prompt token is live at once: with ``R`` rows, ``L`` tokens and ``kc`` = ``K - 1``,
       the conv buffer ``full`` (``C (R kc + L) db``, after its `order` gather; the gather
       briefly holds two), ``prev`` and ``carried`` (``C R kc db`` each), then either the conv
@@ -2797,7 +4053,8 @@ def _gdn_triton_bytes(config, *, decode_rows: int, prefill_lens, dtype_bytes: in
 def step_transient_bytes(config, *, decode_rows: int, prefill_lens=(),
                          continuing_prefills: int = 0, sampled_rows: int | None = None,
                          dtype_bytes: int = 2, moe_block_m: int = 1,
-                         attention_scores: bool = True, gdn_triton: bool = False) -> dict:
+                         attention_scores: bool = True, gdn_triton: bool = False,
+                         dense_fp8: bool = False) -> dict:
     """Device bytes one eager forward of this model allocates on top of what is resident
     (weights, KV pool, `LinearStateStore`), counted from the code of this module, an upper
     bound by construction: every tensor a phase creates is counted live at once, and each
@@ -2817,6 +4074,11 @@ def step_transient_bytes(config, *, decode_rows: int, prefill_lens=(),
     fp16 or bf16: the kernel branch of `Qwen3XGatedDeltaNet.forward`) and the ``linear``
     count follows what they allocate (`_gdn_triton_bytes`). False (the torch path's upper
     bound, which a CPU run and fp32 take) when the caller does not say.
+    ``dense_fp8``: the dense layers run W8A8 (`Fp8DenseLinear`). Each such GEMM first holds its
+    input's e4m3 copy and scales (``T K`` bytes, plus 9 bytes per 128 values: the E8M0 bytes,
+    their fp32 copy and DeepGEMM's re-laid-out fp32 copy, counted as an upper bound), and the
+    linear layer holds one more ``T (C + Vd)`` model-dtype tensor (the decode step's joined
+    ``proj``, or the prompt path's copy of the strided ``z``).
 
     Returns the parts and ``total`` = saved + stream + the largest of (linear layer, full
     layer, MoE, logits): the layers run one after another, so their transients do not add.
@@ -2868,6 +4130,11 @@ def step_transient_bytes(config, *, decode_rows: int, prefill_lens=(),
 
     stream = 3 * T * H * db
     proj_in = T * (C + Vd) * db + 2 * T * Hv * f     # mixed_qkv, z, beta and g
+
+    def act8(width):                                 # one W8A8 GEMM's quantised input
+        return T * width + 9 * T * (width // 128) if dense_fp8 else 0
+    if dense_fp8:
+        proj_in += act8(H) + T * (C + Vd) * db + act8(Vd)
     proj = proj_in + T * Vd * f                      # and the fp32 ``core`` the layer fills
     norm = 5 * T * Vd * f
     if gdn_triton:
@@ -2898,6 +4165,8 @@ def step_transient_bytes(config, *, decode_rows: int, prefill_lens=(),
             + (Hq * L * L * f if attention_scores else 0))
     moe = (T * E * (db + 2 * f) + T * k * 12 + 2 * (T * k + E * (max(1, int(moe_block_m)) - 1)) * 4
            + T * k * (2 * inter + inter + H) * db + T * H * db + T * (3 * ish + 3 * H) * db)
+    full += act8(H) + act8(Hq * hd)
+    moe += act8(H) + act8(ish)
     logits = sampled * vocab * (db + f)
     saved = int(continuing_prefills) * linear_state_bytes_per_request(config, db)
     total = saved + stream + max(linear, full, moe, logits)

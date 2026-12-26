@@ -71,10 +71,14 @@ void EventBus::attach(const tnd_events_v1 *prov, void *ctx) {
     period_ = 1;
     const uint32_t mask = live ? prov->subscribe_mask : 0u;
     mask_.store(mask, std::memory_order_relaxed);
+    // "Seconds since the provider last collected" counts from here until its
+    // first pump, so a provider that never pumps shows a time that only grows.
+    const uint64_t now = mono_ns();
     for (uint32_t c = 0; c < TND_EV_N_CLASSES; ++c) {
       shares_[c] = Share{};
       seq_[c].store(0, std::memory_order_relaxed);
       dropped_[c].store(0, std::memory_order_relaxed);
+      collected_ns_[c].store(now, std::memory_order_relaxed);
     }
     for (uint32_t c : {static_cast<uint32_t>(TND_EV_SECURITY), static_cast<uint32_t>(TND_EV_ADMIN)})
       if ((mask & TND_EV_SUBSCRIBE(c)) != 0) shares_[c].resize(load_time_share());
@@ -277,22 +281,41 @@ size_t EventBus::pump(size_t max_events) {
   const bool all = max_events == 0;
   batch_.clear();
   size_t taken[TND_EV_N_CLASSES] = {};
+  // The classes this call collects: it takes a record of the class, or finds
+  // none waiting. A bounded call that runs out before a class does not collect
+  // it, and that class's "seconds since collected" keeps growing.
+  bool collected[TND_EV_N_CLASSES] = {};
   {
     std::lock_guard<std::mutex> lk(mu_);
     for (uint32_t c : kShareClasses) {
       Share &sh = shares_[c];
       const size_t take = all ? sh.queued : std::min(max_events - batch_.size(), sh.queued);
+      collected[c] = take > 0 || sh.queued == 0;
       for (size_t i = 0; i < take; ++i) batch_.push_back(sh.pop());
       taken[c] = take;
+      sh.in_drain = take;
     }
   }
   tnd_event e;
-  size_t lossy_left = all ? lossy_.size() : max_events - batch_.size();
+  const size_t in_ring = lossy_.size();
+  const size_t before_ring = batch_.size();
+  size_t lossy_left = all ? in_ring : max_events - batch_.size();
   while (lossy_left > 0 && lossy_.pop(&e)) {
     batch_.push_back(e);
     --lossy_left;
   }
-  if (batch_.empty()) return 0;
+  collected[TND_EV_OPERATIONS] = batch_.size() > before_ring || in_ring == 0;
+  // Stamped when the call ends: a provider stuck inside `drain` has not
+  // collected. Provider's thread only; one clock read and five relaxed stores.
+  const auto stamp = [this, &collected] {
+    const uint64_t now = mono_ns();
+    for (uint32_t c = 0; c < TND_EV_N_CLASSES; ++c)
+      if (collected[c]) collected_ns_[c].store(now, std::memory_order_relaxed);
+  };
+  if (batch_.empty()) {
+    stamp();
+    return 0;
+  }
   uint64_t dropped[TND_EV_N_CLASSES];
   for (size_t c = 0; c < TND_EV_N_CLASSES; ++c) dropped[c] = dropped_[c].load(std::memory_order_relaxed);
   // Plan P14 of the plugin host: count the provider call before making it. This
@@ -305,10 +328,52 @@ size_t EventBus::pump(size_t max_events) {
   {
     // A place is free once drain has returned with its record.
     std::lock_guard<std::mutex> lk(mu_);
-    for (uint32_t c : kShareClasses) shares_[c].held -= std::min(taken[c], shares_[c].held);
+    for (uint32_t c : kShareClasses) {
+      shares_[c].held -= std::min(taken[c], shares_[c].held);
+      shares_[c].in_drain = 0;
+    }
   }
+  stamp();
   room_.notify_all();
   return batch_.size();
+}
+
+EventStats EventBus::stats() {
+  EventStats out;
+  if (mask_.load(std::memory_order_relaxed) == 0) return out;  // no provider: no lock, no clock
+  out.now_ns = mono_ns();
+  std::lock_guard<std::mutex> lk(mu_);
+  const uint32_t mask = mask_.load(std::memory_order_relaxed);  // `attach` changes it under mu_
+  for (uint32_t c = 0; c < TND_EV_N_CLASSES; ++c) {
+    const uint32_t queue = TND_EV_CLASS_QUEUE(c);
+    if ((mask & TND_EV_SUBSCRIBE(c)) == 0 || queue == TND_EV_QUEUE_NONE) continue;
+    EventClassStats &s = out.cls[c];
+    s.on = true;
+    out.any = true;
+    // Two relaxed loads of two counters. The writers that take no lock (`op` on
+    // the driver thread, `lose_fault` on the watchdog) add to both with relaxed
+    // atomics, so this thread may see the new dropped_ with the old seq_. Every
+    // lost record took a seq, so the true `written` is at least `lost`: raise it
+    // to that. Both values still never go down from one reading to the next
+    // (readings are serialised by mu_ and `lost` never goes down).
+    s.lost = dropped_[c].load(std::memory_order_relaxed);
+    s.written = std::max<uint64_t>(seq_[c].load(std::memory_order_relaxed), s.lost);
+    if (queue == TND_EV_QUEUE_NO_LOSS) {
+      const Share &sh = shares_[c];
+      s.waiting = sh.queued + sh.in_drain;
+      s.size = sh.cap;
+    } else {
+      // head before tail: tail only grows and never passes head + size, so the
+      // difference cannot be negative. A push between the two loads can make it
+      // one too many; the bound keeps waiting <= size.
+      s.size = lossy_.slots.size();
+      const size_t head = lossy_.head.load(std::memory_order_acquire);
+      const size_t tail = lossy_.tail.load(std::memory_order_acquire);
+      s.waiting = std::min<uint64_t>(tail - head, s.size);
+    }
+    s.collected_ns = collected_ns_[c].load(std::memory_order_relaxed);
+  }
+  return out;
 }
 
 FaultWatch::FaultWatch(EventBus &bus, uint32_t sources) : bus_(bus), slots_(sources) {

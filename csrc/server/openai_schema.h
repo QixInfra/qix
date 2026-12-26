@@ -63,7 +63,12 @@ struct ServerSamplingParams {
     float repetition_penalty = 1.0f;
     float frequency_penalty = 0.0f;
     float presence_penalty = 0.0f;
-    int   max_new_tokens = 128;        // per-request, NOT part of the cohort key
+    // per-request, NOT part of the cohort key. 128 is only the fallback of a caller
+    // that builds params by hand; an HTTP request that names no limit gets the
+    // context left after its prompt (output_limit_given, ServeLoop::output_room).
+    int   max_new_tokens = 128;
+    // The body named max_tokens or max_completion_tokens. Parse-time only.
+    bool  output_limit_given = false;
     int   min_tokens = 0;              // 0 => off; else EOS finish suppressed below this floor
     long  seed = -1;                   // -1 => unseeded; per-row, NOT part of cohort key
     int   logprobs = 0;                // 0 => off; else top-N logprobs
@@ -95,13 +100,22 @@ struct ServerSamplingParams {
     // temperature (with top_k, top_p, min_p) verifies exactly against the target
     // distribution without draft probability tensors; only penalties and logprobs
     // still run with K = 0.
-    const char *no_draft_reason(bool allow_non_greedy_verify = false) const {
+    //
+    // `penalties_applied` says whether the caller's forward applies a penalty at
+    // all. A penalty needs each row's token history, and a verify row's positions
+    // would each need their own history (the drafts before them), which the verify
+    // paths do not build. When the forward applies no penalty, a penalty changes
+    // no token on either path, so it is no reason to refuse a draft. ServeLoop
+    // passes ServeLoop::kForwardAppliesPenalties (true).
+    const char *no_draft_reason(bool allow_non_greedy_verify = false,
+                                bool penalties_applied = true) const {
         if (allow_non_greedy_verify) {
             if (temperature < 0.0f) return "its temperature is negative";
         } else {
             if (temperature != 0.0f) return "its temperature is not 0";
         }
-        if (penalties_active()) return "it has a repetition, frequency or presence penalty";
+        if (penalties_applied && penalties_active())
+            return "it has a repetition, frequency or presence penalty";
         if (logprobs != 0) return "it asks for logprobs";
         return nullptr;
     }
@@ -161,7 +175,7 @@ struct ChatCompletionRequest {
     // Chat-template controls, kept raw so the renderer can refuse a wrong type:
     // the `chat_template_kwargs` object and the top-level `reasoning_effort`
     // (null when absent). The DeepSeek-V4 renderer reads both; the Jinja
-    // renderer passes chat_template_kwargs to the template as variables.
+    // renderer passes both to the template as variables (the kwarg wins).
     nlohmann::json chat_template_kwargs;
     nlohmann::json reasoning_effort;
     // A non-empty `tools` array was sent. The Jinja and newline-join renderers
@@ -178,6 +192,11 @@ struct ChatCompletionRequest {
     // clamped to 0, so a client can only lower its own priority. Carried in
     // tnd_request_ctx.priority to the scheduler.
     int priority = 0;
+    // vLLM's `cache_salt`: requests with different salts never share a cached
+    // prefix block. Empty when absent or null. A value that is not a non-empty
+    // string is refused (HTTP 400), as in vLLM. Carried in
+    // tnd_request_ctx.cache_key (csrc/server/request_ctx.h).
+    std::string cache_salt;
 
     // Tool definitions: the `tools` array as sent, key order kept.
     // Null when the body has no `tools` or an empty array.
@@ -219,6 +238,7 @@ struct CompletionRequest {
     ServerSamplingParams sampling;
     GrammarSpec grammar;               // response_format / structured_outputs
     int priority = 0;  // as ChatCompletionRequest::priority
+    std::string cache_salt;  // as ChatCompletionRequest::cache_salt
 
     static CompletionRequest from_json(const std::string& body);
     static CompletionRequest from_json(const std::string& body,

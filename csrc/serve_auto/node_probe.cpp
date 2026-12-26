@@ -204,16 +204,20 @@ std::optional<NodeProbe> assumed_node(const std::string &spec, std::string *erro
       {"b200", {"NVIDIA B200", 179ull << 30, 10, 0}},
       {"h200", {"NVIDIA H200", 141ull << 30, 9, 0}},
       {"h100", {"NVIDIA H100 80GB HBM3", 80ull << 30, 9, 0}},
-      // The small-GPU nodes (audit 2026-12-16). Memory is the total nvidia-smi lists for the
-      // card, in MiB; no probe of ours has recorded these, so a real node may differ by a few MiB.
-      // The tests build the same GPUs by hand (tests/test_serve_auto.cpp, kRtx5090 ...).
-      {"rtx5090", {"NVIDIA GeForce RTX 5090", 32607ull << 20, 12, 0}},
-      {"rtx5080", {"NVIDIA GeForce RTX 5080", 16303ull << 20, 12, 0}},
-      {"rtx5060ti8", {"NVIDIA GeForce RTX 5060 Ti", 8151ull << 20, 12, 0}},
-      {"rtx4090", {"NVIDIA GeForce RTX 4090", 24564ull << 20, 8, 9}},
-      {"l4", {"NVIDIA L4", 23034ull << 20, 8, 9}},
-      {"a100-40", {"NVIDIA A100-SXM4-40GB", 40960ull << 20, 8, 0}},
-      {"a100-80", {"NVIDIA A100-SXM4-80GB", 81920ull << 20, 8, 0}},
+      // The small-GPU nodes (audit 2026-12-16). Memory is the total nvidia-smi lists for the card, in MiB.
+      // "measured": read from nvidia-smi on a node we rented. "nominal": the figure the audit used, which
+      // no probe of ours has recorded, so a real node may differ by a few MiB.
+      // tests/fixtures/small_card_plan/cards.tsv repeats each value with its source, and
+      // ServeAutoSmallCards.TheCardTableMatchesTheAssumedNodes fails when the two differ.
+      {"rtx5090", {"NVIDIA GeForce RTX 5090", 32607ull << 20, 12, 0}},     // nominal
+      {"rtx5080", {"NVIDIA GeForce RTX 5080", 16303ull << 20, 12, 0}},     // measured 2026-12-18
+      {"rtx5070ti", {"NVIDIA GeForce RTX 5070 Ti", 16303ull << 20, 12, 0}},  // measured 2026-12-18
+      {"rtx5070", {"NVIDIA GeForce RTX 5070", 12227ull << 20, 12, 0}},     // measured 2026-12-20
+      {"rtx5060ti8", {"NVIDIA GeForce RTX 5060 Ti", 8151ull << 20, 12, 0}},  // nominal
+      {"rtx4090", {"NVIDIA GeForce RTX 4090", 24564ull << 20, 8, 9}},      // measured 2026-12-22
+      {"l4", {"NVIDIA L4", 23034ull << 20, 8, 9}},                         // nominal
+      {"a100-40", {"NVIDIA A100-SXM4-40GB", 40960ull << 20, 8, 0}},        // measured 2026-07-21
+      {"a100-80", {"NVIDIA A100-SXM4-80GB", 81920ull << 20, 8, 0}},        // nominal
   };
   auto fail = [&](const std::string &why) -> std::optional<NodeProbe> {
     if (error) {

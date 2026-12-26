@@ -1,6 +1,6 @@
 """Regression test for EMBEDDING_OVERVIEW §11.1 — v32 SDPA cuDNN fallback.
 
-Older torch builds (e.g. 2.6 + cuDNN 9.19 on sapir-dev) raise
+Older torch builds (e.g. 2.6 + cuDNN 9.19) raise
 ``CUDNN_STATUS_NOT_INITIALIZED`` at the first ``CUDNN_ATTENTION`` SDPA
 call. The fix in ``tnd.models.bert._run_sdpa`` catches the RuntimeError,
 blacklists the failing backend in ``_SDPA_BACKEND_CTX_CACHE``, and

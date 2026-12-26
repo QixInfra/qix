@@ -8,24 +8,25 @@ a CUDA toolkit with nvcc, or FlashInfer's prebuilt kernels (the "Machine" row un
 | Wheel | `uv pip install` or `pip install` | the `tnd` package and `qix-serve` in your own Python environment. This is the way to use qix. No CUDA toolkit is needed to serve once FlashInfer's prebuilt kernels are installed next to it ([Serving with the driver only](#serving-with-the-driver-only)); without them, FlashInfer compiles its attention kernels with `nvcc` at the first start | [below](#install-the-wheel) |
 | Linux packages | `apt install` or `dnf install` of the release files | `/opt/qix` with its own Python, torch and CUDA libraries, FlashInfer's prebuilt kernels, and a `qix` systemd service. The files are attached to the GitHub release from v0.1.3 | [linux-packages.md](linux-packages.md) |
 | Install script | one shell command | `~/.local/share/qix` as a user, or `/opt/qix` as root, with FlashInfer's prebuilt kernels, plus an optional systemd service as root (`--service`). Served from the `main` branch | [install-script.md](install-script.md) |
-| Container image | `docker run` | qix in an image, caches in `/cache/qix`. Public: `ghcr.io/iturintel/qix:0.1.3-cu12`, linux/amd64 only | [container.md](container.md) |
+| Container image | `docker run` | qix in an image, caches in `/cache/qix`. `ghcr.io/iturainfra/qix:<version>-cu12`, linux/amd64 only | [container.md](container.md) |
 | Kubernetes | a Helm chart, or one manifest | qix pods on one GPU node, caches on a volume at `/cache`. Runs the container image. The Helm chart is not in a chart repository: install it from a copy of the repository | [kubernetes.md](kubernetes.md) |
-| Cloud images and recipes | a VM image, or a recipe per cloud | a GPU VM with qix installed. Both run the container image. One Google Cloud image is public; no AWS or Azure image is built. No recipe has been run on a GPU yet | [cloud-images.md](cloud-images.md), [cloud-recipes.md](cloud-recipes.md) |
+| Cloud images and recipes | a VM image, or a recipe per cloud | a GPU VM with qix installed. Both run the container image. One Google Cloud image is public; no AWS or Azure image is built. Of the recipes, only Vast.ai's has run on a GPU (2026-12-16) | [cloud-images.md](cloud-images.md), [cloud-recipes.md](cloud-recipes.md) |
 | Build from source | CMake, or `pip install .` | a build you can change, or one against another `torch` | [build-from-source.md](build-from-source.md) |
 
-What is published today, checked 2026-12-16:
+What is published today, checked 2026-12-25:
 
-- The wheel on PyPI: `iturai-qix` 0.1.3, the newest, for Python 3.10, 3.11, 3.12 and 3.13. 0.1.0 and 0.1.2 have
+- The wheel on PyPI: `iturai-qix` 0.1.4, the newest, for Python 3.10, 3.11, 3.12 and 3.13. 0.1.0 and 0.1.2 have
   Python 3.10 and 3.12 only.
 - The install script.
-- The `.deb` and `.rpm` packages, on the GitHub release from v0.1.3.
-- The container image `ghcr.io/iturintel/qix`, tags `0.1.3-cu12` and `latest`. Both hold release 0.1.3 from the
+- The `.deb` and `.rpm` packages, on the GitHub release v0.1.3. v0.1.4 has none.
+- The container image `ghcr.io/iturainfra/qix`, tags `0.1.3-cu12` and `latest`. Both hold release 0.1.3 from the
   same commit, but they are different builds: `latest` was built on 2026-12-08 and `0.1.3-cu12` on 2026-12-10.
+  `0.1.4-cu12` is not published yet.
 - One Google Cloud machine image, in family `qix` of project `iturai-qix-images`
   ([cloud-images.md](cloud-images.md)).
 
-Not published: the Helm chart in a chart repository, and AWS or Azure machine images. The cloud recipes have not
-been run on a GPU yet.
+Not published: the Helm chart in a chart repository, and AWS or Azure machine images. Of the cloud
+recipes, only Vast.ai's has run on a GPU.
 
 A source build installs in one of two ways:
 

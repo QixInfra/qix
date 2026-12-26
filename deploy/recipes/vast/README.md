@@ -1,7 +1,7 @@
 # qix on Vast.ai
 
-A Vast.ai instance runs the public image `ghcr.io/iturintel/qix:0.1.4-cu12` on one GPU and serves the OpenAI API on port
-8000. This recipe has not been run on Vast.ai yet. Vast starts a container in one of two launch modes, and each needs a different setup:
+A Vast.ai instance runs the image `ghcr.io/iturainfra/qix:0.1.4-cu12` on one GPU and serves the OpenAI API on port
+8000. That tag is not published yet: use `0.1.3-cu12` in its place until it is. Vast starts a container in one of two launch modes, and each needs a different setup:
 
 | Launch mode | Who starts qix | What you pass |
 |---|---|---|
@@ -10,6 +10,12 @@ A Vast.ai instance runs the public image `ghcr.io/iturintel/qix:0.1.4-cu12` on o
 
 SSH mode lets you log in to read `/cache/qix.log` (`QIX_LOG_DIR` moves it); entry-point mode is the shorter path.
 `onstart.sh` exits non-zero when qix-serve is missing or stops within 5 seconds of starting, and prints the end of the log.
+
+
+Verified on 2026-12-16 with the entry-point command below and image `0.1.3-cu12`: one L4 ($0.23/h), `Qwen/Qwen2.5-0.5B-Instruct`, `/health`
+200 on the mapped public port 160 s after `vastai create instance` (the host had the image cached), and a chat request
+answered. Put `--args` last: anything after it, `--raw` for example, reaches `qix-serve` as an argument and the
+server stops with `unrecognized arguments`.
 
 ## Docker options
 
@@ -36,17 +42,17 @@ weights; 200 GB holds a 70B model in BF16.
 vastai search offers 'gpu_name=L40S num_gpus=1 disk_space>=200 direct_port_count>=1' -o 'dph'
 
 # entry-point mode
-vastai create instance <offer id> --image ghcr.io/iturintel/qix:0.1.4-cu12 --disk 200 \
+vastai create instance <offer id> --image ghcr.io/iturainfra/qix:0.1.4-cu12 --disk 200 \
   --env '-p 8000:8000 -e QIX_MODEL=Qwen/Qwen2.5-7B-Instruct -e QIX_HOST=0.0.0.0 -e QIX_PORT=8000 -e QIX_CACHE_DIR=/cache/qix -e HF_HOME=/cache/huggingface' \
   --args
 
 # or SSH mode with the start script
-vastai create instance <offer id> --image ghcr.io/iturintel/qix:0.1.4-cu12 --disk 200 --ssh --direct \
+vastai create instance <offer id> --image ghcr.io/iturainfra/qix:0.1.4-cu12 --disk 200 --ssh --direct \
   --env '-p 8000:8000 -e QIX_MODEL=Qwen/Qwen2.5-7B-Instruct -e QIX_HOST=0.0.0.0 -e QIX_PORT=8000 -e QIX_CACHE_DIR=/cache/qix -e HF_HOME=/cache/huggingface' \
   --onstart deploy/recipes/vast/onstart.sh
 ```
 
-To make a reusable template in the web console: **Templates → New**, image `ghcr.io/iturintel/qix:0.1.4-cu12`, the
+To make a reusable template in the web console: **Templates → New**, image `ghcr.io/iturainfra/qix:0.1.4-cu12`, the
 docker options above, and for SSH mode paste the body of `onstart.sh` into **On-start script**.
 
 ## Reach the server

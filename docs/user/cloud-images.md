@@ -6,7 +6,7 @@ AWS and Azure you build the image once in your own account with Packer, from the
 of the repository.
 
 The full guide, with the build and launch commands for each cloud, is
-[deploy/cloud-images/README.md](https://github.com/Iturintel/qix/blob/main/deploy/cloud-images/README.md).
+[deploy/cloud-images/README.md](https://github.com/Iturainfra/qix/blob/main/deploy/cloud-images/README.md).
 
 ## Google Cloud: the public image
 

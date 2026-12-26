@@ -59,7 +59,7 @@ import torch
 
 from tnd import served_gc, session_log
 from tnd.config import _validate_request_size
-from tnd.sampler import SamplingParams
+from tnd.sampler import SamplingParams, TokenHistory
 
 if TYPE_CHECKING:
     from tnd.engine import PagedAttentionEngine
@@ -838,15 +838,17 @@ class InferenceWorker:
         if self._proposer is not None and self._num_spec_tokens > 0:
             spec_drafts = self._prepare_verify_batch(batch)
 
-        # Penalties (rep/freq/pres) all consume the per-request output-token
-        # history; assemble it whenever ANY penalty is active (A1 union gate).
+        # Penalties (rep/freq/pres) all consume the per-request token history;
+        # assemble it whenever ANY penalty is active (A1 union gate). Each row
+        # carries its prompt too (TokenHistory): repetition covers prompt and
+        # output as Hugging Face and vLLM apply it, frequency and presence count
+        # output only.
         batch_output_tokens = None
         if params.penalties_active:
             req_ids_in_batch = np.asarray(batch["req_ids"][:batch["num_reqs"]])
             batch_output_tokens = [
-                self._active[int(rid)].output_token_ids
-                if int(rid) in self._active
-                else []
+                self._penalty_history(int(rid)) if int(rid) in self._active
+                else TokenHistory()
                 for rid in req_ids_in_batch
             ]
 
@@ -1080,6 +1082,14 @@ class InferenceWorker:
         """The active, unfinished request with this id, or None."""
         active = self._active.get(rid)
         return None if active is None or active.finished else active
+
+    def _penalty_history(self, rid: int) -> TokenHistory:
+        """A request's output so far, with its prompt attached, for the sampler's penalties."""
+        active = self._active[rid]
+        sub = getattr(active, "submission", None)
+        tok = getattr(sub, "_tokenized", None)
+        prompt = tok[active.prompt_index] if tok is not None else ()
+        return TokenHistory(active.output_token_ids, prompt)
 
     def _request_context(self, rid: int) -> list[int]:
         """A request's prompt and its output so far: what a proposer drafts from."""

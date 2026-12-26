@@ -200,8 +200,12 @@ class Cache:
             pad = bucket - n
             sl = slice(first, first + n)
             width = len(tables[0])
-            with tnd.graph_ring_step(self.kv, max_rows, rows=bucket, live=(first, n)), \
+            with tnd.graph_ring_step(self.kv, max_rows, rows=bucket, live=(first, n)) as step, \
                     torch.no_grad():
+                # The host lengths the plan reads equal the device ones the graph reads.
+                assert step.host["seq_lens"].tolist() == lens[sl] + [1] * pad
+                assert step.host["decode_seq_lens"].tolist() == step.decode_seq_lens.tolist()
+                assert step.host["qsl"].tolist() == step.decode_qsl.tolist()
                 logits = tnd(torch.tensor(tokens[sl] + [1] * pad),
                              torch.tensor(positions[sl] + [0] * pad), self.kv,
                              torch.tensor(slots[sl] + [-1] * pad),
@@ -324,6 +328,49 @@ def test_a_prefix_hit_with_the_window_ring_backs_off_and_matches_hf():
         close(got[-1], hf_logits(hf, ids)[-1])
     _, short = second_request(hit_end - PAGE)
     assert not torch.allclose(short, hf_logits(hf, b)[hit_end:], rtol=1e-4, atol=1e-4)
+
+
+def test_a_restored_ring_snapshot_equals_the_refilled_ring_and_matches_hf():
+    """Ring snapshots (`RingSnapshotStore`, `BlockManager::enable_ring_snapshots`). Request 0's
+    prompt ends at P = 22 (not a block edge); its ring is saved right after the prompt, keyed
+    by the block ending at e = 20. Request 1 hits 20 tokens of it: the snapshot is restored
+    into request 1's ring (another ring index, same block order) and the step starts at 20.
+    On [e - W + 1, e) every window layer's restored ring equals the ring the 2-block hit
+    back-off computes, and request 1's logits equal HF's."""
+    from tnd.models.gpt_oss import RingSnapshotStore
+    hf, tnd, _ = build_models(layers=4)
+    ring = tnd.window_ring
+    R = ring.ring_blocks(PAGE)
+    a = [7, 1, 90, 23, 44, 8, 15, 66, 2, 31, 50, 12, 70, 33, 5, 61, 19, 84, 27, 3, 58, 46]
+    e = (len(a) // PAGE) * PAGE
+    b = a[:e] + [63, 8, 25, 91, 40]
+
+    def slots(r, positions):
+        return [(r * R + (p // PAGE) % R, p % PAGE) for p in positions]
+
+    def window_kv(cache, r):
+        pool = cache.kv.window_ring.cache.cache          # [window layers, K|V, blocks, H, B, D]
+        return torch.stack([pool[:, :, blk, :, off] for blk, off in slots(r, range(e - WINDOW + 1, e))])
+
+    restored = Cache(2, ring=ring, layers=4)
+    restored.step(tnd, [(0, a, 0)])
+    store = RingSnapshotStore(restored.kv.window_ring.cache.cache, R, num_slots=2, pin=False)
+    # the runner's path: the save on request 0's next row, the restore on request 1's first
+    wbt = torch.tensor([[0 * R, 0 * R + 1], [1 * R, 1 * R + 1]], dtype=torch.int32).numpy()
+    assert store.copy_for_batch({"num_reqs": 2, "window_block_table": wbt,
+                                 "ckpt_save_plane": [1, -1], "ckpt_restore_plane": [-1, -1]}) == (1, 0)
+    assert store.copy_for_batch({"num_reqs": 2, "window_block_table": wbt,
+                                 "ckpt_save_plane": [-1, -1], "ckpt_restore_plane": [-1, 1]}) == (0, 1)
+
+    refilled = Cache(2, ring=ring, layers=4)
+    refilled.step(tnd, [(0, a, 0)])
+    refilled.tables[1] = list(range(5)) + list(range(8 + 5, 16))     # blocks 0-4 are shared
+    start = e - ring.refill_blocks(PAGE) * PAGE
+    refilled.step(tnd, [(1, b[start:e], start, e)])                  # the back-off only
+    close(window_kv(restored, 1), window_kv(refilled, 1))
+
+    restored.tables[1] = list(range(5)) + list(range(8 + 5, 16))
+    close(restored.step(tnd, [(1, b[e:], e, e)]), hf_logits(hf, b)[e:])
 
 
 def test_a_graph_decode_step_reads_the_ring_from_persistent_buffers_and_equals_eager():
@@ -495,6 +542,34 @@ def test_a_decode_graph_step_plans_the_mounted_sink_runners_once_then_restores_t
             pass
 
 
+def test_each_decode_bucket_runs_on_the_smallest_attention_runners_that_hold_it(monkeypatch):
+    """A graph-mode wrapper's kernels walk every row it was built for, so a 1-row step on wrappers
+    of 264 rows paid for 264. Each bucket gets its class's wrappers, the same ones every time."""
+    from types import SimpleNamespace
+
+    from tnd.models import gpt_oss
+
+    assert gpt_oss.graph_sink_classes(264) == (16, 64, 264)
+    assert gpt_oss.graph_sink_classes(64) == (16, 64) and gpt_oss.graph_sink_classes(8) == (8,)
+    want = {1: 16, 16: 16, 17: 64, 64: 64, 66: 264, 264: 264, None: 264}
+    assert {b: gpt_oss.graph_sink_rows(b, 264) for b in want} == want
+
+    built = []
+
+    def new_runners(self, kv_cache, *, max_num_seqs, max_blocks_per_seq, graph):
+        built.append(max_num_seqs)
+        return {w: SimpleNamespace(max_num_seqs=max_num_seqs, max_blocks_per_seq=max_blocks_per_seq,
+                                   prepare=lambda *a, **k: None) for w in self.window_lefts}
+
+    monkeypatch.setattr(TndGptOssForCausalLM, "_new_sink_runners", new_runners)
+    model, kv = TndGptOssForCausalLM(hf_config()), SimpleNamespace(block_size=PAGE)
+    for _ in range(2):  # the capture, then the replay
+        got = {b: next(iter(model._graph_sink_runners(kv, 264, 4, b).values())).max_num_seqs
+               for b in want}
+        assert got == want
+    assert built == [16, 64, 264]
+
+
 def test_decode_attention_is_chosen_by_measurement_and_a_runner_pair_plans_one_runner_per_step(
         monkeypatch):
     """W9c (plan §0.2.13): auto-config picks gpt-oss's decode-attention path at start from a probe
@@ -612,6 +687,22 @@ def test_decode_attention_is_chosen_by_measurement_and_a_runner_pair_plans_one_r
             assert pair.decode.host == {"seq_lens_cpu": [7, 9]}
             assert getattr(pair.prefill, "seen", None) is None
     assert copy_runner.host == {"seq_lens_cpu": [40], "qo_indptr_cpu": [0, 3]}
+
+    # A decode graph step mounts the bare graph-mode runner. The decode runner plans from the
+    # step's host lengths too; a graph-mode prefill runner keeps the device plan.
+    from tnd.flashinfer_attention import FlashInferSinkDecodeRunner
+
+    class GraphDecode(FlashInferSinkDecodeRunner):
+        __init__, prepare = Rows.__init__, Rows.prepare
+
+    step.host.update(seq_lens=np.array([7, 9]), qsl=np.array([0, 1, 2]))
+    step.num_reqs, step.num_tokens, step.prefill_tokens = 2, 2, 0
+    for runner, want in ((GraphDecode(), {"seq_lens_cpu": [7, 9]}), (Rows(), {})):
+        runner.enable_cuda_graph = True
+        for window_left in model.window_lefts:
+            kv._gpt_oss_sink_runners = {window_left: runner}
+            model.prepare_step(kv, bt[:2], sl[:2], qo[:3])
+            assert runner.host == want
 
     # `TND_GPT_OSS_SINK_SPLIT=0`: the whole mixed step plans and runs as one sink prefill call,
     # while a decode-only step still runs the decode runner (the A/B arm of plan §1c).

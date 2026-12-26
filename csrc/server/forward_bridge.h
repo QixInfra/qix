@@ -30,11 +30,25 @@ namespace tnd { namespace server {
 // first). A convoy pad row carries neutral values: seed -1, temperature 0,
 // top_p 1, top_k -1, min_p 0, ignore_eos 0.
 //
-// `uniform` is true iff every real row shares temperature, top_p, top_k, min_p,
-// the three penalties and logprobs. Then `step` (the forward's second argument)
-// holds exactly those shared values, and the Python side takes the scalar path
-// it always took, CUDA graph included. When it is false, `step` holds row 0's
-// values only and the Python side must sample each row with its own settings.
+// `uniform` is true iff every real row shares temperature, top_p, top_k, min_p
+// and logprobs. Then `step` (the forward's second argument) holds exactly those
+// shared values, and the Python side takes the scalar path it always took, CUDA
+// graph included. When it is false, `step` holds row 0's values only and the
+// Python side must sample each row with its own settings.
+//
+// PENALTIES TRAVEL PER ROW, NEVER IN `step`. `step` always carries
+// repetition 1, frequency 0 and presence 0, and the three penalties are not part
+// of `uniform`. A step with at least one penalised row sets `penalty_rows` > 0
+// and fills the four penalty arrays; a step with none leaves them null and
+// costs one compare per row. The Python side keeps each penalised request's token counts on
+// the GPU in a slot of its PenaltyState (python/tnd/sampler.py), indexed
+// by `penalty_slot`; the serve loop owns the slots (ServeLoop::fill_rows). A
+// slot is filled once from the request's whole prompt plus the outputs it has
+// so far (the `seed_*` CSR arrays, on the step that first uses the slot), and
+// the GPU adds each sampled token itself, so the async loop needs no host copy
+// of a token it has not collected yet. A row that is not penalised, a convoy
+// pad row and a prompt chunk that emits no token carry slot -1, repetition 1,
+// frequency 0, presence 0.
 //
 // THE STRUCT IS PRESENT ON EVERY NON-EMPTY STEP. nullptr means one thing only:
 // there is no server-side row information at all (an empty batch). The seeds
@@ -48,12 +62,27 @@ struct RowSampling {
     const float* min_p = nullptr;         // [num_reqs] 0 = off
     const uint8_t* ignore_eos = nullptr;  // [num_reqs] 1 = never finish on EOS
     bool uniform = true;
+    // Penalties. All null and 0 on a step with no penalised row.
+    const int32_t* penalty_slot = nullptr;       // [num_reqs] -1 = row not penalised
+    const float* repetition_penalty = nullptr;   // [num_reqs] 1 = off
+    const float* frequency_penalty = nullptr;    // [num_reqs] 0 = off
+    const float* presence_penalty = nullptr;     // [num_reqs] 0 = off
+    int32_t penalty_rows = 0;                    // rows with penalty_slot >= 0
+    int32_t penalty_num_slots = 0;               // slots the loop may hand out (fixed)
+    // Slots first used (or used again after an eviction) this step, CSR. Seed j
+    // fills slot seed_slot[j] from seed_tokens[seed_offsets[j] .. seed_offsets[j+1]):
+    // the first seed_prompt_len[j] of them are the prompt, the rest are outputs.
+    int32_t n_seeds = 0;
+    const int32_t* seed_slot = nullptr;          // [n_seeds]
+    const int32_t* seed_prompt_len = nullptr;    // [n_seeds]
+    const int32_t* seed_offsets = nullptr;       // [n_seeds + 1]
+    const int32_t* seed_tokens = nullptr;        // [seed_offsets[n_seeds]]
 };
 
 using ForwardSampleFn = std::function<int32_t(
     const tnd::BatchAssembler::AssembledBatch& batch,
     const ServerSamplingParams& step, // shared settings when rows->uniform; row 0's otherwise
-    const std::vector<std::vector<int32_t>>* output_token_ids, // nullptr unless penalties active
+    const std::vector<std::vector<int32_t>>* output_token_ids, // always nullptr: penalties ride in RowSampling
     const RowSampling* rows, // per-row settings; nullptr = empty batch only
     uint64_t* out_req_ids,   // [num_reqs]
     int32_t*  out_tokens,    // [num_reqs]
@@ -122,6 +151,20 @@ struct AsyncForwardFns {
     // step `slot`, a subset of what its collect reported in `cut`). Called at
     // most once per collect, only when a row survives (see SpecCutOut).
     std::function<void(int32_t slot, const int32_t* rows, int32_t n)> mark_cut;
+    // THE LATE TOKEN MASK (optional; empty when the forward has none). A batch
+    // with AssembledBatch::num_mask_deferred_rows > 0 (dict key
+    // `mask_deferred_rows`) was launched with all ones in those rows. The serve
+    // loop calls this once for that step, after the step before it was
+    // collected and folded and before the next launch or collect(slot):
+    // `rows` (n of them) are row indices into the batch launched on `slot`,
+    // `masks` is n x words uint32 words (words = (vocab_size + 31) / 32, bit 1
+    // = token allowed). The forward picks those rows' tokens under these masks.
+    // A row whose request finished in that fold is named with all ones. A throw
+    // is a forward failure (ServeLoop::fail_forward). When it is set the
+    // scheduler runs greedy grammar rows in every step
+    // (SchedulerCore::set_grammar_late_mask).
+    std::function<void(int32_t slot, const int32_t* rows, const uint32_t* masks,
+                       int32_t n, int32_t words)> apply_mask;
     bool valid() const { return static_cast<bool>(launch) && static_cast<bool>(collect); }
 };
 

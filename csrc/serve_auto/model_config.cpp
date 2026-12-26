@@ -1,5 +1,6 @@
 #include "csrc/serve_auto/model_config.h"
 
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -19,9 +20,18 @@ std::string env_or(const char *name, const std::string &fallback = "") {
   return (v && *v) ? std::string(v) : fallback;
 }
 
+// The values python/tnd/offline.py (`_TRUE`) and huggingface_hub (`constants._is_true`) read as
+// true: 1, ON, YES, TRUE in any letter case, spaces around them ignored. One reading on both
+// sides, so `HF_HUB_OFFLINE=True` cannot be on for the ranks and off for this launcher.
 bool env_true(const char *name) {
-  const std::string v = env_or(name);
-  return v == "1" || v == "true" || v == "TRUE" || v == "yes" || v == "ON" || v == "on";
+  std::string v = env_or(name);
+  const auto space = [](unsigned char c) { return std::isspace(c) != 0; };
+  while (!v.empty() && space(v.back())) v.pop_back();
+  size_t lead = 0;
+  while (lead < v.size() && space(v[lead])) ++lead;
+  v.erase(0, lead);
+  for (char &c : v) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  return v == "1" || v == "ON" || v == "YES" || v == "TRUE";
 }
 
 std::optional<json> parse_file(const fs::path &p) {
@@ -85,6 +95,23 @@ std::string cached_config_path(const std::string &hub_dir, const std::string &re
   return fs::is_regular_file(cfg, ec) ? cfg.string() : "";
 }
 
+bool offline_requested() { return env_true("HF_HUB_OFFLINE") || env_true("TRANSFORMERS_OFFLINE"); }
+
+bool apply_offline_flag(const std::vector<std::string> &argv) {
+  bool on = offline_requested();
+  for (const std::string &a : argv) {
+    if (on || a == "--") break;
+    on = a == "--offline";
+  }
+  // On in any spelling: write every variable as "1". huggingface_hub lets a set HF_HUB_OFFLINE
+  // hide TRANSFORMERS_OFFLINE (HF_HUB_OFFLINE=0 TRANSFORMERS_OFFLINE=1 leaves it online), so the
+  // ranks must not be left to read the operator's spelling their own way.
+  if (on)
+    for (const char *name : {"HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_HUB_DISABLE_TELEMETRY"})
+      ::setenv(name, "1", 1);
+  return on;
+}
+
 ConfigRead read_model_config(const std::string &model, const std::string &revision) {
   ConfigRead r;
   std::error_code ec;
@@ -103,8 +130,14 @@ ConfigRead read_model_config(const std::string &model, const std::string &revisi
       return r;
     }
   }
-  if (env_true("HF_HUB_OFFLINE")) {
-    r.source = "not in the hub cache " + hub + " and HF_HUB_OFFLINE is set";
+  if (offline_requested()) {
+    // No fetch and no retry: name the file the cache lacks.
+    std::string folder = "models--";
+    for (char c : model) folder += (c == '/') ? std::string("--") : std::string(1, c);
+    const fs::path want = fs::path(hub) / folder / "snapshots" /
+                          (revision.empty() ? "<commit of main>" : revision) / "config.json";
+    r.source = want.string() + " is not in the hub cache, and the offline switch is on (--offline, or "
+               "HF_HUB_OFFLINE=1 / TRANSFORMERS_OFFLINE=1), so it was not fetched";
     return r;
   }
   std::string endpoint = env_or("HF_ENDPOINT", "https://huggingface.co");

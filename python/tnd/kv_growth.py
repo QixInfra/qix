@@ -407,7 +407,8 @@ def kv_growth_keeps_util_share(args, env=None) -> tuple[bool, str]:
                    else "no gpu_memory_utilization given")
 
 
-def first_map_blocks(blocks: int, setup_bytes: int, block_bytes: int, keep_util_share: bool) -> int:
+def first_map_blocks(blocks: int, setup_bytes: int, block_bytes: int, keep_util_share: bool,
+                     min_blocks: int = 0) -> int:
     """Blocks to map before the serving graphs are captured, of the ``blocks`` the
     memory probe priced.
 
@@ -421,11 +422,20 @@ def first_map_blocks(blocks: int, setup_bytes: int, block_bytes: int, keep_util_
     beyond one prompt step and the share after the last capture. Mapping is one
     driver allocation per run of up to 1 GiB (csrc/alloc/vmm_backing_runs.h), so
     the second map costs seconds. Without the share, settle may grow into the share
-    and the probe's count stands. At least one block."""
+    and the probe's count stands. At least one block.
+
+    ``min_blocks``: the blocks the serving-step measurement maps
+    (`memory_probe.serve_step_blocks`), so holding the price back never leaves the
+    first map too small to measure the steps. Qwen3-4B on one 12 GB RTX 5070, cold
+    start (2026-12-20): the probe priced 693 blocks from free memory, already net of
+    the 1.52 GiB captures' price; holding that price back again left 1 block, the
+    1024-token step needed 64, and the reserve fell back to the probe's margin. The
+    warm start mapped 223 and measured. Never more than ``blocks``."""
     blocks = int(blocks)
     if not keep_util_share or setup_bytes <= 0 or block_bytes <= 0:
         return blocks
-    return max(1, blocks - -(-int(setup_bytes) // int(block_bytes)))
+    held = max(1, blocks - -(-int(setup_bytes) // int(block_bytes)))
+    return max(held, min(blocks, int(min_blocks)))
 
 
 def measured_growth_bytes(free: int, keep: int) -> int:
@@ -436,6 +446,28 @@ def measured_growth_bytes(free: int, keep: int) -> int:
     mostly free blocks inside CUDA-graph pools, and an eager step cannot allocate
     from a graph pool. Negative: nothing."""
     return int(free - keep)
+
+
+def floor_util(total: int, used: int, reserve: int, floor_bytes: int) -> float:
+    """The ``gpu_memory_utilization`` whose budget pays for the floor pool: what is in use
+    at pricing, the measured reserves (graph captures, attention workspaces, one prompt
+    step) and ``floor_bytes``, over the card's ``total``. Above 1.0: the card cannot hold
+    them at any utilization.
+
+    It is the budget a kept share must leave once `compute_auto_num_gpu_blocks` raised the
+    pool to its floor. Qwen3-4B on one 12 GB RTX 5070 with ``--gpu-memory-utilization
+    0.85`` (2026-12-20, c3): the floor was announced, the share outside 0.85 stayed kept,
+    the decode graphs were refused for room (-1.46 GiB), and the pool stayed at 248 of
+    its 512 floor blocks."""
+    return (int(used) + int(reserve) + int(floor_bytes)) / max(1, int(total))
+
+
+def floor_contract_bytes(owed: int, free: int, keep: int) -> int:
+    """Bytes the pool maps toward its announced floor: the ``owed`` bytes it still lacks,
+    at most what is free beyond ``keep`` (one prompt step's measured margin). The floor
+    is a contract the start already announced, so a kept share does not stop it. 0 when
+    nothing is owed or nothing is free."""
+    return max(0, min(int(owed), int(free) - int(keep)))
 
 
 #: The prompt budget per step from the memory the KV pool leaves
@@ -636,6 +668,34 @@ class Grower:
         self.room_free = None    # free bytes of the room last handed to the engine
         self.stuck = False       # the engine was told the pool cannot grow (grow_room 0)
         self._room_args = 5      # `set_prompt_memory_room` takes the reserve (an older engine: 4)
+        # The floor the start announced when it raised the pool to it under a kept share
+        # (`GenerationModelRunner._measure_memory`); 0: none. `_room` maps up to it.
+        self.floor_blocks = 0
+        # Device bytes kept free outside torch's allocator for the kernels serving loads
+        # after the pool grew (`measured_kernel_loads`); 0: nothing measured, nothing kept.
+        self.load_room = 0
+        # The caching allocator's cap that keeps `load_room` free (`_limit_allocator`), and
+        # what sets it: `allocator_limit` on a CUDA space, None elsewhere (tests inject one).
+        self.allocator_cap = None
+        self.limit = allocator_limit(space.device) if space.device.type == "cuda" else None
+
+    def measured_kernel_loads(self, nbytes: int) -> int:
+        """Keep ``nbytes`` of device memory free, outside torch's caching allocator, for the
+        kernels serving loads after the pool has grown. ``nbytes``: the fall in free memory
+        less what torch's allocator reserved, over the memory probe's first forwards
+        (`GenerationModelRunner._measure_memory`) and the warm-up's first serving thread
+        (`_measure_serve_step`): what the kernels loaded there took outside the allocator.
+        Kernels loaded by the captures in between are not counted. Whether later loads need
+        less than this is UNMEASURED. Returns the bytes kept. Call before `attach`.
+
+        Why: a kernel module that loads lazily (a cuBLAS GEMM for a new shape, a Triton or
+        FlashInfer binary) takes device memory from the driver, not from torch's cache. Once
+        the pool has grown, free memory is the step's margin, and the step's transients
+        then sit in torch's cache (`_release_for_prompt_step`'s cache reuse).
+        With the room kept, the pool and the engine's prompt budget never take it (`_room`, `_publish_room`), and the allocator
+        is capped so its cache cannot take it either (`_limit_allocator`)."""
+        self.load_room = max(0, int(nbytes))
+        return self.load_room
 
     def measured_serve_step(self, costs) -> int:
         """Keep what the serving steps measured (`GenerationModelRunner._measure_serve_step`):
@@ -823,7 +883,8 @@ class Grower:
         if grow_room is None:
             grow_room = sp.capacity - sp.blocks
         self.room_free = int(free)
-        args = (int(max(0, free - self.share)), int(self.block_bytes), int(grow_room),
+        # the kernel-load room is never the engine's to size a step into (`measured_kernel_loads`)
+        args = (int(max(0, free - self.share - self.load_room)), int(self.block_bytes), int(grow_room),
                 int(self.chunk_blocks))
         if self._room_args == 5:
             try:
@@ -870,7 +931,8 @@ class Grower:
         if self.held_settle is not None:
             self.reserve = max(0, self._held(free, total) - self.held_settle)
         n = min(sp.blocks + int(want),
-                sp.fit(mapped + max(0, free - self.share - self.floor_bytes - self.reserve)))
+                sp.fit(mapped + max(0, free - self.share - self.floor_bytes - self.reserve
+                                    - self.load_room)))
         old = sp.blocks
         grew = False
         if n > old:
@@ -882,15 +944,18 @@ class Grower:
             logger.info("prompt budget: the KV the engine needs outgrew the pool; %d -> %d "
                         "blocks, room left for a prompt step %.2f GiB: the floor %.2f GiB and a "
                         "reserve of %.0f MiB, what serving took outside the pool since the "
-                        "settle (growth %d)",
-                        old, sp.blocks, max(0, free - self.share) / GIB, self.floor_bytes / GIB,
-                        self.reserve / (1 << 20), self.demand_grows)
+                        "settle (growth %d); %.0f MiB more stay free for kernel loads",
+                        old, sp.blocks, max(0, free - self.share - self.load_room) / GIB,
+                        self.floor_bytes / GIB, self.reserve / (1 << 20), self.demand_grows,
+                        self.load_room / (1 << 20))
         else:
             self._publish_room(free, grow_room=0)
             logger.info("prompt budget: the pool cannot grow past %d blocks (room %.2f GiB, "
-                        "floor %.2f GiB, reserve %.0f MiB); the engine stops asking", sp.blocks,
-                        max(0, free - self.share) / GIB, self.floor_bytes / GIB,
-                        self.reserve / (1 << 20))
+                        "floor %.2f GiB, reserve %.0f MiB, kernel loads %.0f MiB); the engine "
+                        "stops asking", sp.blocks,
+                        max(0, free - self.share - self.load_room) / GIB, self.floor_bytes / GIB,
+                        self.reserve / (1 << 20), self.load_room / (1 << 20))
+        self._limit_allocator(free, total)
         self._set_cap(self._rows_that_fit(free + cached))
 
     def note_capture(self, nbytes: int) -> None:
@@ -914,7 +979,7 @@ class Grower:
                     self.floor_bytes / GIB, self.reserve / (1 << 20),
                     self.capture_cost / (1 << 20))
 
-    def _room(self, free: int, cached: int, total: int) -> int:
+    def _room(self, free: int, cached: int, total: int, floor: bool = True) -> int:
         """Bytes the pool may still map: free memory beyond one prompt step's measured
         margin (``keep``), and beyond the GPU share outside ``util`` when it is kept.
 
@@ -925,10 +990,23 @@ class Grower:
         for the transient. On 4x B300 EP4 (V4-Flash) the step-1 growth then took
         the whole 5.69 GiB of prompt room on every rank, the dynamic budget found
         no rung that fit and ran every prompt step at its smallest rung, 2,048
-        rows."""
+        rows.
+
+        ``floor``: also map toward the announced floor (`floor_blocks`) past a kept share.
+        `capture_room` passes False, so a capture is not offered the floor's memory.
+
+        Both paths also leave ``load_room`` (`measured_kernel_loads`; 0 when unmeasured)."""
         if self.keep_util_share:
-            return growth_bytes(free, 0, total, self.util, max(self.keep, self.transient))
-        return measured_growth_bytes(free, self.keep)
+            keep = max(self.keep, self.transient) + self.load_room
+            room = growth_bytes(free, 0, total, self.util, keep)
+            if floor and self.floor_blocks > self.space.blocks:
+                # The announced floor wins over the kept share (`floor_contract_bytes`):
+                # on the RTX 5070 at util 0.85 (2026-12-20) the share kept the pool at 248
+                # of its 512 floor blocks with 1.39 GiB free.
+                owed = self.space.mapped_bytes(self.floor_blocks) - self.space.mapped_bytes()
+                room = max(room, floor_contract_bytes(owed, free, keep))
+            return room
+        return measured_growth_bytes(free, self.keep + self.load_room)
 
     def capture_room(self, free: int, cached: int, total: int | None = None,
                      keep_util_share: bool | None = None) -> int:
@@ -943,12 +1021,12 @@ class Grower:
         if total is None:
             total = self.mem(False)[1]
         if keep_util_share is None or keep_util_share == self.keep_util_share:
-            room = int(self._room(int(free) + int(cached), 0, int(total)))
+            room = int(self._room(int(free) + int(cached), 0, int(total), floor=False))
         else:
             saved = self.keep_util_share
             self.keep_util_share = bool(keep_util_share)
             try:
-                room = int(self._room(int(free) + int(cached), 0, int(total)))
+                room = int(self._room(int(free) + int(cached), 0, int(total), floor=False))
             finally:
                 self.keep_util_share = saved
         if getattr(self, "budget", None) is not None and self.room_free is not None:
@@ -958,7 +1036,7 @@ class Grower:
             # memory. So a recording may take the room the engine was given down to the
             # floor rung, at the cost of the largest recording seen so far.
             room = min(room, int(self.room_free - self.share - self.floor_bytes
-                                 - self.capture_cost))
+                                 - self.capture_cost - self.load_room))
         return room
 
     def settle(self) -> None:
@@ -968,6 +1046,16 @@ class Grower:
         before = self.space.blocks
         self.check(force=True)
         free, total, cached = self.mem(False)
+        if self.load_room and free < self.keep + self.load_room:
+            # The first map already took part of the room and the pool never shrinks. The
+            # prompt step comes first: a cap over its memory would fail steps that fit.
+            left = max(0, int(free) - int(self.keep))
+            logger.warning("KV growth: %.0f MiB stay free for kernels that load while serving, "
+                           "not the %.0f MiB measured: the pool's first map left %.2f GiB and "
+                           "one prompt step needs %.2f GiB", left / (1 << 20),
+                           self.load_room / (1 << 20), free / GIB, self.keep / GIB)
+            self.load_room = left
+            self._set_cap(self._rows_that_fit(free + cached))
         # what serving later takes outside the pool is measured from here
         # (`_grow_for_demand`'s reserve)
         self.held_settle = self._held(free, total)
@@ -976,12 +1064,34 @@ class Grower:
         self.refused = self._room(free + cached, 0, total)
         bs = self.block_size
         logger.info("KV pool after the graph captures: %d -> %d blocks%s (%.2f GiB mapped); "
-                    "free %.2f GiB, kept %.2f GiB for one prompt step, allocator cache %.2f GiB, "
+                    "free %.2f GiB, kept %.2f GiB for one prompt step%s, allocator cache %.2f GiB, "
                     "GPU total %.2f GiB",
                     before, self.space.blocks,
                     f" ({before * bs} -> {self.space.blocks * bs} tokens)" if bs else "",
-                    self.space.mapped_bytes() / GIB, free / GIB, self.keep / GIB, cached / GIB,
-                    total / GIB)
+                    self.space.mapped_bytes() / GIB, free / GIB, self.keep / GIB,
+                    (f" and {self.load_room / GIB:.2f} GiB for kernel loads"
+                     if self.load_room else ""),
+                    cached / GIB, total / GIB)
+        self._limit_allocator(free, total)
+
+    def _limit_allocator(self, free: int, total: int) -> None:
+        """Cap torch's caching allocator so ``load_room`` stays free device memory after
+        a growth (``free``: read after it): the cap is what the allocator reserves now plus
+        ``free`` less the room (`allocator_cap_bytes`). A request past the cap makes the
+        allocator free its unused cached segments and retry, as it does today when the
+        driver refuses, but ``load_room`` before the card is full. Without the cap a step
+        whose request fits no cached block takes a new segment from free memory, and the
+        cache can hold that memory until a kernel load finds none. Does nothing when no
+        room was measured (``load_room`` 0) or the space is not on CUDA. A host call: no
+        device sync, no allocator call."""
+        if self.load_room <= 0 or self.limit is None:
+            return
+        cap = int(self.limit(int(free), int(total), int(self.load_room)))
+        if cap != self.allocator_cap:
+            logger.info("KV growth: torch's allocator capped at %.2f GiB of %.2f GiB, so %.0f "
+                        "MiB stay free for kernels that load while serving",
+                        cap / GIB, total / GIB, self.load_room / (1 << 20))
+        self.allocator_cap = cap
 
     def tick(self) -> None:
         self.steps += 1
@@ -1010,6 +1120,7 @@ class Grower:
                 if self.budget is not None:
                     # the engine sizes its steps from the room: hand it the new one
                     self._publish_room(free)
+                self._limit_allocator(free, total)
             else:
                 self.refused = est
         self._set_cap(self._rows_that_fit(free + cached))
@@ -1039,9 +1150,11 @@ class Grower:
 
     def _rows_that_fit(self, avail: int) -> int:
         """The prompt rows whose probe price fits ``avail`` after ``serve_extra``, the part
-        of a serving step that does not shrink with its prompt rows (`attach_budget`)."""
+        of a serving step that does not shrink with its prompt rows (`attach_budget`), and
+        after ``load_room`` (`measured_kernel_loads`)."""
         from tnd.memory_probe import prefill_rows_within
-        return prefill_rows_within(max(0, int(avail) - self.serve_extra), self.rows, self.probe)
+        return prefill_rows_within(max(0, int(avail) - self.serve_extra - self.load_room),
+                                   self.rows, self.probe)
 
     def _set_cap(self, rows: int) -> None:
         """Cap prompt steps at ``rows`` when that is below the probe's rows (memory
@@ -1071,3 +1184,91 @@ def device_memory(device):
         cached = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
         return int(free), int(total), int(cached)
     return mem
+
+
+def allocator_cap_bytes(free: int, reserved: int, load_room: int) -> int:
+    """The most bytes torch's caching allocator may reserve so that ``load_room`` device
+    bytes stay free outside it: what it ``reserved`` now plus ``free`` device memory, less
+    ``load_room``. Below ``reserved`` when free memory is already short of the room: the
+    allocator then frees unused cached segments before it takes a new one. Never below 0."""
+    return max(0, int(reserved) + int(free) - int(load_room))
+
+
+def allocator_limit(device):
+    """``limit(free, total, load_room)`` for `Grower._limit_allocator`: sets torch's
+    per-process memory fraction on ``device`` to `allocator_cap_bytes` over ``total`` and
+    returns the cap in bytes. Reads one allocator counter; no device sync.
+
+    ``device`` may carry no index (``torch.device("cuda")``, as `_KVSpace` keeps the runner's
+    ``"cuda"``): ``set_per_process_memory_fraction`` refuses that with a ValueError.
+    The index is resolved once, to the current device, as ``mem_get_info`` does."""
+    dev = torch.device(device)
+    index = dev.index if dev.index is not None else torch.cuda.current_device()
+
+    def limit(free: int, total: int, load_room: int) -> int:
+        cap = allocator_cap_bytes(free, torch.cuda.memory_reserved(index), load_room)
+        torch.cuda.set_per_process_memory_fraction(min(1.0, cap / max(1, int(total))), index)
+        return cap
+    return limit
+
+
+#: Seconds `crash_memory_report` waits for ``torch.cuda.synchronize`` after a failed step
+#: before it reports the device as not answering. UNMEASURED: no run has timed a sync after
+#: a fault; it only bounds the wait so a hung kernel cannot hold the crash path forever.
+CRASH_SYNC_WAIT_S = 10.0
+
+
+def crash_memory_report(device, grower=None, wait_s: float = CRASH_SYNC_WAIT_S) -> str:
+    """One line on the device after a failed forward: whether ``torch.cuda.synchronize``
+    returns (an earlier asynchronous fault surfaces here), free and total device memory,
+    and torch's reserved and allocated bytes; with ``grower`` (a `Grower`), the kernel-load
+    room and the allocator cap it keeps. Never raises: an unreadable field says why.
+    """
+    import threading
+
+    def mib(n) -> str:
+        return f"{int(n) / (1 << 20):.0f} MiB"
+
+    parts = []
+    try:
+        dev = torch.device(device) if device is not None else None
+    except Exception as e:  # noqa: BLE001 -- a diagnostic never raises
+        return f"crash memory: no device ({type(e).__name__}: {e})"
+    if dev is None or dev.type != "cuda" or not torch.cuda.is_available():
+        return f"crash memory: {dev} is not a CUDA device; nothing to read"
+    box: dict = {}
+
+    def sync():
+        try:
+            torch.cuda.synchronize(dev)
+            box["ok"] = True
+        except BaseException as e:  # noqa: BLE001 -- reported, never raised
+            box["err"] = f"{type(e).__name__}: {e}"
+    t = threading.Thread(target=sync, name="tnd-crash-sync", daemon=True)
+    t.start()
+    t.join(max(0.0, float(wait_s)))
+    if t.is_alive():
+        parts.append(f"synchronize did not return within {wait_s:g} s")
+    elif "err" in box:
+        parts.append(f"synchronize raised {box['err']}")
+    else:
+        parts.append("synchronize returned")
+    try:
+        free, total = torch.cuda.mem_get_info(dev)
+        parts.append(f"free {mib(free)} of {mib(total)}")
+    except Exception as e:  # noqa: BLE001 -- reported, never raised
+        parts.append(f"free memory unreadable ({type(e).__name__}: {e})")
+    try:
+        parts.append(f"torch reserved {mib(torch.cuda.memory_reserved(dev))}, "
+                     f"allocated {mib(torch.cuda.memory_allocated(dev))}")
+    except Exception as e:  # noqa: BLE001 -- reported, never raised
+        parts.append(f"torch counters unreadable ({type(e).__name__}: {e})")
+    if grower is not None:
+        try:
+            cap = getattr(grower, "allocator_cap", None)
+            parts.append(f"kernel-load room {mib(getattr(grower, 'load_room', 0) or 0)}, "
+                         f"allocator cap {mib(cap) if cap is not None else 'none'}, "
+                         f"KV pool {mib(grower.space.mapped_bytes())} mapped")
+        except Exception as e:  # noqa: BLE001 -- reported, never raised
+            parts.append(f"KV growth state unreadable ({type(e).__name__}: {e})")
+    return "crash memory: " + "; ".join(parts)

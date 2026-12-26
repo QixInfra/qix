@@ -19,7 +19,8 @@
       "name": "scheduler",
       "owns": [
         "csrc/core/scheduler_core.*",
-        "csrc/core/indexed_priority_queue.h"
+        "csrc/core/indexed_priority_queue.h",
+        "csrc/core/output_reserve.h"
       ],
       "binary": "tnd_paged_core_tests",
       "gtest": [
@@ -120,7 +121,8 @@
         "PluginHost.NoConfigIsSixteenBuiltinsAndNoFileOrDlopen",
         "PluginHost.AConfiguredModelSourceThatFailsStopsStartup",
         "PluginHost.AGroupWritableConfigEndsTheReplayWithExitStatus2",
-        "PluginHost.TheStepGateFailsAHostBuildWithNoCount"
+        "PluginHost.TheStepGateFailsAHostBuildWithNoCount",
+        "EventMetrics.AForcedLossRaisesTheLostCounterByTheNumberLost"
       ],
       "pytest": [
         "tests/test_python_providers.py",
@@ -168,7 +170,8 @@
       "gtest": [
         "ServeAutoV4Flash.TwoAndFourB200RunOneEpGroup",
         "ServeAutoV4Flash.NoGpuIsRefused",
-        "ServeAutoV1Models.EveryV1ModelGetsAProfileAndALayoutOnEveryTargetNode"
+        "ServeAutoV1Models.EveryV1ModelGetsAProfileAndALayoutOnEveryTargetNode",
+        "ServeAutoConfig.OfflineSwitchNeverRunsCurlAndNamesTheMissingFile"
       ],
       "pytest": [
         "tests/test_serve_generic_row_cap.py",
@@ -188,6 +191,23 @@
       ],
       "pytest": [
         "tests/test_qix_settings.py"
+      ]
+    },
+    {
+      "name": "small_card_plan",
+      "owns": [
+        "python/tnd/config.py",
+        "csrc/serve_auto/node_probe.*",
+        "csrc/serve_auto/serving_profile.*",
+        "tests/fixtures/small_card_plan/*"
+      ],
+      "binary": "tnd_serve_auto_tests",
+      "gtest": [
+        "ServeAutoSmallCards.TheCardTableMatchesTheAssumedNodes",
+        "ServeAutoSmallCards.EveryRowGetsItsLauncherVerdict"
+      ],
+      "pytest": [
+        "tests/test_small_card_plan_table.py"
       ]
     },
     {
@@ -337,6 +357,22 @@
       "gtest": [],
       "pytest": [
         "tests/test_qix_cli.py"
+      ]
+    },
+    {
+      "name": "load_safety",
+      "owns": [
+        "python/tnd/load_policy.py",
+        "python/tnd/offline.py",
+        "scripts/check_unsafe_load.py",
+        "scripts/offline_netns_check.py"
+      ],
+      "binary": null,
+      "gtest": [],
+      "pytest": [
+        "tests/test_unsafe_load_lint.py",
+        "tests/test_load_policy_pickle_refused.py",
+        "tests/test_offline_switch.py"
       ]
     }
   ]

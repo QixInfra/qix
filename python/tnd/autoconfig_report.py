@@ -65,6 +65,9 @@ PLACEMENT = frozenset({
     "TND_AUTOCONFIG_EVIDENCE",
     # Where `log_report` exports the resolved object as JSON; changes no setting.
     "TND_AUTOCONFIG_REPORT_FILE",
+    # The pickle opt-in (`tnd.load_policy`): what may be loaded, not how it runs. Reported
+    # under `loading` as `pickle_weights`.
+    "TND_ALLOW_PICKLE_WEIGHTS",
 })
 
 #: Flags that say what to serve and where, never how fast. Not overrides.
@@ -73,6 +76,7 @@ OPERATOR_CHOICE_FLAGS = frozenset({
     "--sampling-profile", "--generation-config", "--device", "--engine",
     "--ep-rank", "--tp-rank", "--ep-master-addr", "--ep-master-port",
     "--tp-master-addr", "--tp-master-port", "--plugin-config",
+    "--offline", "--allow-pickle-weights",
 })
 
 #: Layout flags `tnd-serve` adds to each rank it starts. Placement only inside such a rank.
@@ -175,14 +179,23 @@ def _jsonable(v: Any) -> Any:
 
 
 def resolved_object(args: Any, env: Mapping[str, str], ovr: list[tuple[str, Optional[str], str]],
-                    resolved: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
+                    resolved: Optional[Mapping[str, Any]] = None,
+                    notes: Optional[Mapping[str, Any]] = None,
+                    loading: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
     """The machine-readable record of what the engine runs with.
 
     The object holds ``schema`` (1), ``settings`` (each ``{"value", "source"}``), ``overrides``
     (each ``{"name", "value", "kind"}``) and ``placement`` (the `PLACEMENT` variables of ``env``).
     ``resolved`` holds values `serve.py` derived into locals rather than back into ``args``
     (`max_blocks_per_seq`, `num_gpu_blocks`); it wins over ``args``. A setting's source is
-    ``operator`` when its variable, or its flag spelled from the arg name, is an override."""
+    ``operator`` when its variable, or its flag spelled from the arg name, is an override.
+    ``notes`` (only when non-empty) holds diagnostics that changed no setting, keyed by topic:
+    ``tp_topology`` is `tnd.tp_topology.check`'s record of a TP pair without P2P.
+    ``loading`` (only when given) is `tnd.serve._loading_report`: ``offline``, ``outbound`` (the
+    addresses the process may call; with the switch on it is empty unless a library can still
+    call out, which is then named), ``model_files`` (file count per format in the model folder),
+    ``weight_files_read`` (each weight file a loader opened, with its format),
+    ``pickle_weights`` and ``trust_remote_code``."""
     resolved = resolved or {}
     forced = {name for name, _, _ in ovr}
     settings: dict[str, dict[str, Any]] = {}
@@ -194,21 +207,46 @@ def resolved_object(args: Any, env: Mapping[str, str], ovr: list[tuple[str, Opti
     for name in _ENV_SETTINGS:
         settings[name] = {"value": _jsonable(env.get(name)),
                           "source": "operator" if name in forced else "auto"}
-    return {
+    obj: dict[str, Any] = {
         "schema": 1,
         "settings": settings,
         "overrides": [{"name": n, "value": _jsonable(v), "kind": k} for n, v, k in ovr],
         "placement": {k: str(env[k]) for k in sorted(PLACEMENT) if k in env},
     }
+    if notes:
+        obj["notes"] = json.loads(json.dumps(dict(notes), default=str))
+    if loading:
+        obj["loading"] = json.loads(json.dumps(dict(loading), default=str))
+    return obj
 
 
 def resolved_line(args: Any, env: Mapping[str, str], ovr: list[tuple[str, Optional[str], str]],
-                  resolved: Optional[Mapping[str, Any]] = None) -> str:
+                  resolved: Optional[Mapping[str, Any]] = None,
+                  notes: Optional[Mapping[str, Any]] = None) -> str:
     """``auto-config: resolved {json}`` with keys sorted and no spaces.
 
     The payload is `resolved_object`; see there for the object's shape and sources."""
     return "auto-config: resolved " + json.dumps(
-        resolved_object(args, env, ovr, resolved), sort_keys=True, separators=(",", ":"))
+        resolved_object(args, env, ovr, resolved, notes), sort_keys=True, separators=(",", ":"))
+
+
+def loading_line(loading: Mapping[str, Any]) -> str:
+    """One ``auto-config: loading`` line an operator can read: the offline switch, the
+    addresses the process may call out to, the model-folder formats, and the two code-running
+    formats' state."""
+    outbound = list(loading.get("outbound") or ())
+    files = loading.get("model_files") or {}
+    read: dict[str, int] = {}
+    for item in loading.get("weight_files_read") or ():
+        read[str(item.get("format"))] = read.get(str(item.get("format")), 0) + 1
+    return ("auto-config: loading offline=%s outbound=%s model files: %s; weight files read: %s; "
+            "pickle weights %s; trust-remote-code %s" % (
+                "on" if loading.get("offline") else "off",
+                "none" if not outbound else "; ".join(str(a) for a in outbound),
+                ", ".join(f"{n} {k}" for k, n in files.items()) or "not on disk",
+                ", ".join(f"{n} {k}" for k, n in sorted(read.items())) or "none yet",
+                loading.get("pickle_weights", "refused"),
+                "on" if loading.get("trust_remote_code") else "off"))
 
 
 def override_line(name: str, value: Optional[str], kind: str) -> str:
@@ -221,20 +259,25 @@ def override_line(name: str, value: Optional[str], kind: str) -> str:
 
 def log_report(args: Any, env: Mapping[str, str], snap: Optional[Mapping[str, str]],
                argv: Optional[Iterable[str]], resolved: Optional[Mapping[str, Any]] = None,
-               report_path: Optional[str] = None) -> None:
+               notes: Optional[Mapping[str, Any]] = None,
+               report_path: Optional[str] = None,
+               loading: Optional[Mapping[str, Any]] = None) -> None:
     """Log the override lines, then the resolved line, and, when a path is set, write the same
     resolved object to it as standalone JSON. Multi-rank launches insert the launcher slot
     before the file extension, and each export replaces its destination atomically.
 
     The path is ``report_path`` when given, else `TND_AUTOCONFIG_REPORT_FILE` from ``env`` (the
-    module never reads the process environment itself). ``snap`` None (no `main()` ran) reports
+    module never reads the process environment itself). ``notes`` goes into the resolved object, so
+    the log line and the file hold the same notes. ``snap`` None (no `main()` ran) reports
     no environment overrides; ``argv`` None reports no flag overrides. A failure logs one warning
     and returns."""
     try:
         ovr = overrides(snap or {}, list(argv or ()))
         for name, value, kind in ovr:
             logger.info("%s", override_line(name, value, kind))
-        obj = resolved_object(args, env, ovr, resolved)
+        obj = resolved_object(args, env, ovr, resolved, notes, loading)
+        if loading:
+            logger.info("%s", loading_line(loading))
         logger.info("%s", "auto-config: resolved " + json.dumps(
             obj, sort_keys=True, separators=(",", ":")))
     except Exception as exc:  # the report must never stop a launch

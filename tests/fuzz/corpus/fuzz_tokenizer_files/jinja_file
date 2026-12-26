@@ -1,0 +1,14 @@
+{"bos_token": "<s>", "eos_token": "</s>", "add_bos_token": false}
+---FUZZ---
+{"eos_token_id": 2}
+---FUZZ---
+{%- if tools %}<|im_start|>system
+# Tools
+{%- for tool in tools %}
+{{ tool | tojson }}{%- endfor %}<|im_end|>
+{%- endif %}{%- for message in messages %}<|im_start|>{{ message.role }}
+{{ message.content }}<|im_end|>
+{%- endfor %}{%- if add_generation_prompt %}<|im_start|>assistant
+{%- endif %}
+---FUZZ---
+{"version": "1.0", "added_tokens": [{"id": 0, "content": "<s>", "special": true}, {"id": 1, "content": "</s>", "special": true}, {"id": 2, "content": "x", "special": false}], "post_processor": {"type": "Sequence", "processors": [{"type": "ByteLevel"}, {"type": "TemplateProcessing", "single": [{"SpecialToken": {"id": "<s>", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}], "special_tokens": {"<s>": {"id": "<s>", "ids": [0], "tokens": ["<s>"]}}}]}, "model": {"type": "BPE", "ignore_merges": true, "byte_fallback": false, "dropout": null, "vocab": {"a": 0, "b": 1, "ab": 2}, "merges": [["a", "b"]]}}

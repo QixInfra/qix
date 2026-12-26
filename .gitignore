@@ -165,8 +165,7 @@ deploy/terraform/*/terraform.tfvars
 # Built .deb packages under artifacts/ (42 MB binaries; a build output, not source)
 /artifacts/*/*.deb
 
-# Merge-conflict shadow files (three were committed to develop by accident;
-# dropped on plan/deepseek-v4-flash-30m-tpm, 800824e)
+# Merge-conflict shadow files (three were committed to develop by accident; dropped in #758)
 *.orig
 # agents runtime isolation
 .agents/runtime/

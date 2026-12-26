@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "csrc/plugin_host/event_stats.h"
 #include "csrc/server/engine_metrics_page.h"
 #include "csrc/server/window_stats.h"
 
@@ -78,7 +79,7 @@ struct EnginePromSnapshot {
   uint64_t kv_host_restored = 0;    // block copies host -> GPU listed
   uint64_t kv_host_hits = 0;        // prefix hits the host tier held (restored + refused)
   uint64_t kv_host_evictions = 0;   // host slots taken from an older content (LRU)
-  uint64_t kv_host_dropped = 0;     // evicted blocks lost: every host slot was pinned
+  uint64_t kv_host_dropped = 0;     // evicted blocks lost: every host slot was pinned, or the oldest was young
   // Window planes (DeepSeek-V4) on the host tier: tnd::HostTierStats' plane counters.
   uint64_t kv_host_plane_spilled = 0;           // plane copies GPU -> host listed
   uint64_t kv_host_plane_spill_present = 0;     // left their block, content already on the host
@@ -129,8 +130,33 @@ std::string render_spec_decode_prometheus(const LoopCounters &c, const std::stri
 // engine="0" and model_name, with vLLM's HELP text. Always rendered.
 std::string render_vllm_tokens_prometheus(const LoopCounters &c, const std::string &model_name);
 
+// vllm:cache_config_info, the gauge a router reads to learn the engine's KV block size. vLLM writes
+// it as a gauge fixed at 1 whose labels are its CacheConfig fields, each as a string, plus `engine`,
+// and no model_name (vllm/v1/metrics/loggers.py log_metrics_info, read 2026-12-21). The Gateway API
+// inference extension's model server protocol names two of those labels: block_size and
+// num_gpu_blocks. TND renders those two and engine="0". `block_size` is tokens per KV block;
+// `num_gpu_blocks` is the pool size in blocks, and the label is left out when it is 0 (not known to
+// this process). Empty when block_size is not positive.
+std::string render_cache_config_prometheus(int32_t block_size, uint64_t num_gpu_blocks);
+
 // The engine counters as Prometheus text, appended after render_window_prometheus().
 std::string render_engine_prometheus(const EnginePromSnapshot &e, const std::string &model_name);
+
+// The EVENTS queues of this process (csrc/plugin_host/events.h), one series per event class a
+// provider subscribed to. An add-on that listens to engine events collects them from these queues;
+// these five families let an operator see loss and backlog without asking the add-on.
+//
+//   tnd_events_written_total            counter  records the engine produced, lost ones included
+//   tnd_events_lost_total               counter  records lost (a full queue, or a full fault hand-off)
+//   tnd_events_waiting                  gauge    records written and not yet collected
+//   tnd_events_queue_size               gauge    the most records the class's queue holds
+//   tnd_events_seconds_since_collected  gauge    s.now_ns minus the class's last collection
+//
+// The only label is `class`: security, admin, usage, fault or operations, in that order. No
+// model_name and no tenant label. Empty when `s.any` is false (no provider subscribed), so a server
+// with no such add-on renders the page it rendered before these families existed. Pure: no I/O, no
+// lock, no clock; "now" is the reading's own `now_ns`.
+std::string render_events_prometheus(const tnd::plugin_host::EventStats &s);
 
 } // namespace server
 } // namespace tnd

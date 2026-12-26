@@ -202,7 +202,7 @@ def test_http_pool_holds_twice_max_num_seqs_with_a_floor():
 
 
 def test_http_pool_counts_held_sessions_up_to_the_interim_cap():
-    """V4-Flash on one B300 replica: 8,400,896 pool tokens
+    """V4-Flash on one B300 replica: 8,400,896 pool tokens,
     128 rows, so 65,632 tokens per session; a host tier of 8 pools adds 8 x 128
     sessions. Each running row and each held session that waits needs a worker; the held
     sessions are capped at `_HTTP_HELD_CAP`. With no host tier that is 2 x max_num_seqs."""
@@ -234,7 +234,7 @@ def test_a_small_model_on_a_large_gpu_does_not_ask_for_more_threads_than_a_conta
 
 
 def test_the_pool_holds_the_running_rows_and_every_session_the_queue_admits():
-    """2x B300, 175,336 GPU blocks and 552,105 host slots a rank, 128 rows
+    """2x B300, 175,336 GPU blocks and 552,105 host slots a rank, 128 rows,
     256 sessions a rank. Counted at the 1,048,576-token context cap the node held 88 sessions
     and the pool had 264 workers; at the pool's share per row it holds 531."""
     from tnd.serve import _HTTP_CONTROL_HEADROOM, http_sessions_held

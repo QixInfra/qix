@@ -1,6 +1,6 @@
 """DeepSeek-V4 under the EP convoy returns only the rows the sampler reads (CPU).
 
-, row 1. On one GPU the forward returns ``[n_seqs, vocab]``
+row 1. On one GPU the forward returns ``[n_seqs, vocab]``
 when the model runner sets `sampled_rows_only` (change 2).
 The convoy paths (`_forward_paged_lockstep`, `_lockstep_ragged`) kept ``[T_group, vocab]``
 on every rank: 3.97 GiB at a 16,512-row step on V4-Flash, in the prompt-step transient,

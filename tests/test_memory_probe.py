@@ -186,6 +186,7 @@ def _runner(gpu, rows=8192, mbps=256, bs=128):
     r.device = "cuda"
     r.max_batch_size, r.max_blocks_per_seq, r.max_num_batched_tokens = 128, mbps, 16384
     r.gpu_memory_utilization = 0.9
+    r.dtype = torch.bfloat16  # _measure_sampler reads it (set by BaseModelRunner.__init__)
     r._max_prefill_tokens = rows
     r._engine_vocab_size = 1000
     r._graph_host = None            # set by __init__ before the probe runs

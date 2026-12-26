@@ -42,12 +42,13 @@ import functools
 import importlib.util
 import logging
 import os
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import time
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 logger = logging.getLogger("tnd.flashinfer_toolchain")
 
@@ -498,7 +499,7 @@ def prebuilt_commands(python: str, installed: Optional[str], cu: Optional[int],
     # a mismatched cubin unless FLASHINFER_DISABLE_VERSION_CHECK=1 (jit/env.py
     # `_get_cubin_dir`). The server sets that variable itself only for a pairing in
     # `lib_facts._KNOWN_PAIRINGS`; for any other (0.6.17 with 0.6.13, the wheel's default,
-    #) a fix that relied on the user's `export` failed at import in every shell
+    #) a fix that relied on the user's `export` failed at import in every shell,
     # unit or container without it. Then leave the cubin out: FlashInfer fetches the
     # trtllm-gen cubins at first use (network, no compiler); the jit-cache alone serves a
     # Hopper and compiles nothing (1x H100, 2026-12-07).
@@ -742,9 +743,24 @@ def fetch_prebuilt(env: Optional[Dict[str, str]] = None, log: logging.Logger = l
     `pip install iturai-qix` or `uvx` start needs neither nvcc nor g++. ``QIX_PREBUILT_KERNELS=0``
     (or ``false``, ``no``, ``off``) turns it off. A failed install is logged and the start goes on:
     `require_kernels` then refuses with the commands, as before. True when a matching jit-cache is
-    installed afterwards."""
+    installed afterwards.
+
+    With the offline switch on (`tnd.offline`: ``--offline``, ``HF_HUB_OFFLINE=1``,
+    ``TRANSFORMERS_OFFLINE=1``) nothing is installed and no command runs: the install would call the
+    package index. The start goes on and `require_kernels` refuses it with the commands, which an
+    operator runs once on a connected host or against a local wheel folder."""
     env = os.environ if env is None else env
     if (env.get(PREBUILT_ENV) or "").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    from tnd import offline  # noqa: PLC0415 -- stdlib only; not needed by the install scripts' commands
+    if offline.is_offline(env):
+        reason = fetch_reason(env)
+        if reason is not None:
+            log.warning("auto-config: flashinfer kernels = %s. The offline switch is on (%s), so the "
+                        "prebuilt kernels were NOT installed: that would call the package index. "
+                        "Install them before the host goes offline, or from a local wheel folder "
+                        "(python -m tnd.flashinfer_toolchain prebuilt prints the commands)",
+                        reason, offline.OFFLINE_FLAG)
         return False
     if fetch_reason(env) is None:
         return False
@@ -791,6 +807,30 @@ def _prebuilt_lock():
 
 LAUNCH_ENV = "QIX_PREBUILT_LAUNCH"
 
+#: The addresses `fetch_prebuilt` asked pip to install from in this process, for the start-up
+#: report's ``outbound`` list (`tnd.serve._loading_report`). Empty when no install ran, which is
+#: every start with the kernels in place and every start with the offline switch on.
+FETCHED_FROM: List[str] = []
+
+
+def _install_sources(cmds: Sequence[str], env: Dict[str, str]) -> List[str]:
+    """Where the install commands ``cmds`` download from: the package index (``PIP_INDEX_URL`` /
+    ``UV_INDEX_URL`` when set, else PyPI) for a command without ``--no-index``, and each
+    ``--find-links`` address."""
+    import shlex
+    out: List[str] = []
+    for cmd in cmds:
+        words = shlex.split(cmd)
+        if "install" not in words:
+            continue
+        if "--no-index" not in words:
+            index = env.get("PIP_INDEX_URL") or env.get("UV_INDEX_URL") or "https://pypi.org"
+            out.append(f"{index.rstrip('/')} (the package index, for FlashInfer's prebuilt kernels)")
+        for i, w in enumerate(words[:-1]):
+            if w == "--find-links":
+                out.append(f"{words[i + 1].rstrip('/')} (FlashInfer's wheel index, for its prebuilt kernels)")
+    return list(dict.fromkeys(out))
+
 
 def _launch_key(env: Dict[str, str]) -> str:
     """The same for every rank and re-exec of one launch, which inherit ``QIX_PREBUILT_LAUNCH`` from
@@ -828,6 +868,9 @@ def _fetch_locked(env: Dict[str, str], log: logging.Logger, run, marker: Optiona
     import shlex
     log.info("auto-config: flashinfer kernels = %s: installing FlashInfer's prebuilt kernels "
              "into this environment (%s=0 turns this off)", reason, PREBUILT_ENV)
+    for where in _install_sources(cmds, env):
+        if where not in FETCHED_FROM:
+            FETCHED_FROM.append(where)
     for cmd in cmds:
         log.info("auto-config: flashinfer kernels = running: %s", cmd)
         try:
@@ -1064,6 +1107,72 @@ def _flashinfer_version() -> str:
         except Exception:  # noqa: BLE001
             continue
     return "unknown"
+
+
+#: Where FlashInfer downloads its trtllm-gen kernel files from when they are not on disk
+#: (flashinfer/jit/cubin_loader.py `FLASHINFER_CUBINS_REPOSITORY`, read from its source at
+#: release 0.6.13), and the variable that moves it.
+CUBIN_REPOSITORY_ENV = "FLASHINFER_CUBINS_REPOSITORY"
+CUBIN_REPOSITORY_DEFAULT = ("https://edge.urm.nvidia.com/artifactory/"
+                            "sw-kernelinferencelibrary-public-generic-local")
+#: FlashInfer's own no-download switch and the first release that reads it.
+NO_DOWNLOAD_ENV = "FLASHINFER_NO_DOWNLOAD"
+NO_DOWNLOAD_SINCE = (0, 6, 8)
+
+
+def _release_tuple(version: Optional[str]) -> Optional[Tuple[int, ...]]:
+    """``(0, 6, 13)`` from ``0.6.13+cu128``; None when the text is not a release number."""
+    m = re.match(r"(\d+)\.(\d+)\.(\d+)", version or "")
+    return tuple(int(g) for g in m.groups()) if m else None
+
+
+def obeys_no_download() -> bool:
+    """True when the installed FlashInfer reads `NO_DOWNLOAD_ENV` (release `NO_DOWNLOAD_SINCE` or later)."""
+    release = _release_tuple(_dist_version("flashinfer-python"))
+    return release is not None and release >= NO_DOWNLOAD_SINCE
+
+
+def cubin_download_address(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """The address FlashInfer may download kernel files from in this process, or None.
+
+    FlashInfer fetches its trtllm-gen kernel files at first use when the
+    ``flashinfer-cubin`` package is not installed, or is another release: each release
+    asks for its own files (the DEB pairs 0.6.18 with cubin 0.6.13 on CUDA 13). That
+    download is FlashInfer's own code. None when FlashInfer is not installed, when
+    ``flashinfer-cubin`` is the same release or an unreadable one, or when
+    `NO_DOWNLOAD_ENV` is set (``--offline`` sets it, `tnd.offline.apply`) and the
+    installed FlashInfer is `NO_DOWNLOAD_SINCE` or later, which then raises instead of
+    downloading. An older or unreadable FlashInfer version ignores the variable, so the
+    address is returned and the start-up report shows it even with ``--offline``.
+    Never raises."""
+    env = os.environ if env is None else env
+    try:
+        if importlib.util.find_spec("flashinfer") is None:
+            return None
+        has_cubin = importlib.util.find_spec("flashinfer_cubin") is not None
+    except Exception:  # noqa: BLE001 -- a broken install: say nothing rather than guess
+        return None
+    release = _release_tuple(_dist_version("flashinfer-python"))
+    cubin = _dist_version("flashinfer-cubin") if has_cubin else None
+    if has_cubin and _release_tuple(cubin) in (None, release):
+        return None
+    blocked = bool(env.get(NO_DOWNLOAD_ENV))
+    if blocked and obeys_no_download():
+        return None
+    where = str(env.get(CUBIN_REPOSITORY_ENV) or CUBIN_REPOSITORY_DEFAULT).rstrip("/")
+    if not has_cubin:
+        have = "flashinfer-cubin is not installed"
+    elif release is None:
+        have = f"FlashInfer's release cannot be read, and flashinfer-cubin {cubin} may be another one"
+    else:
+        have = f"flashinfer-cubin {cubin} is another release"
+    why = f"{have}, so FlashInfer downloads its kernel files at first use"
+    if blocked:
+        since = ".".join(map(str, NO_DOWNLOAD_SINCE))
+        why += (f"; {NO_DOWNLOAD_ENV} may not stop it, because FlashInfer's release cannot be read"
+                if release is None else
+                f"; this FlashInfer is older than {since} and does not read {NO_DOWNLOAD_ENV}")
+    return f"{where} ({why})"
 
 
 def report_lines(cap: Cap, modules: Sequence[str] = V4_ROUTE_MODULES,

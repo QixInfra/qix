@@ -540,7 +540,7 @@ _HTTP_THREADS_FLOOR = 256
 
 # Workers kept for requests that are not generation streams, added on top of
 # every other term (never folded into the held-sessions term: a floor above it
-# would swallow the headroom, which is what hit). http_server.cpp serves 4 such endpoints (/health
+# would swallow the headroom, as measured on 2026-11-26). http_server.cpp serves 4 such endpoints (/health,
 # /metrics, /tnd/window_stats, /tnd/reset_prefix_cache). Each of their clients (a
 # Prometheus scrape, a health probe, the node router, an operator) can hold one
 # idle keep-alive connection, which keeps a worker for up to
@@ -1745,6 +1745,10 @@ def make_forward_cb(
         Logging happens here because the C++ bridge converts the exception and
         the Python traceback is gone by then. No rate limiting: the exception
         propagates, so this fires once per process rather than once per step.
+
+        Then one line on the device (`kv_growth.crash_memory_report`): whether a
+        synchronize returns, free and total device memory, torch's reserved and
+        allocated bytes, and the KV growth's kernel-load room. It never raises.
         """
         n = int(batch.get("num_reqs", 0))
         if _degraded["first_exc"] is None:
@@ -1755,6 +1759,14 @@ def make_forward_cb(
         logger.exception(
             "forward_cb: model forward raised for a batch of %d request(s)", n,
         )
+        try:
+            from tnd.kv_growth import crash_memory_report
+            logger.error("forward_cb: after the raise, %s",
+                         crash_memory_report(getattr(runner, "device", None),
+                                             getattr(runner, "_kv_grower", None)))
+        except Exception as e:  # noqa: BLE001 -- the diagnostic must not replace the crash
+            logger.error("forward_cb: crash memory diagnostic failed (%s: %s)",
+                         type(e).__name__, e)
 
     # Attached to whichever callback is returned so the server can report the
     # counters without holding a reference to this closure's locals. Structured
@@ -1974,6 +1986,29 @@ def make_forward_cb(
             forward_cb.launch = launch
             forward_cb.collect = collect
             forward_cb.set_early_collect = set_early_collect
+            # LATE GRAMMAR MASK: the C++ loop launches a JSON-mode decode step before
+            # the step in flight is folded, with an open mask on the rows whose mask
+            # needs that step's token (`mask_deferred_rows`), then calls apply_mask
+            # once with the real masks (`GenerationModelRunner.forward_apply_mask`).
+            # Without the attribute the loop keeps such rows out until their token
+            # lands, as before.
+            if callable(getattr(runner, "forward_apply_mask", None)):
+                _late_why = runner.late_mask_refusal()
+                if _late_why is None:
+                    def apply_mask(slot: int, rows, masks) -> None:
+                        try:
+                            runner.forward_apply_mask(slot, rows, masks)
+                        except Exception as exc:
+                            # After the launch: the step cannot be retried, so even an
+                            # out-of-memory here is a forward failure.
+                            _record_forward_crash({"num_reqs": len(rows)},
+                                                  exc)
+                            raise
+
+                    forward_cb.apply_mask = apply_mask
+                else:
+                    logger.info("late grammar mask off: %s; a JSON-mode row waits for its "
+                                "previous token before it is scheduled", _late_why)
             if _spec is not None:
                 # MTP on the async loop: the EOS cut's rollback mark, called by the
                 # C++ loop after the fold for the rows that survive it.
@@ -2080,6 +2115,19 @@ def make_forward_cb(
 
         out = _forward(batch, sp_dict, output_token_ids)
 
+        # A row the runner dropped (`_drop_missed_rows`: its state checkpoint was gone) is
+        # missing from every output: walk the rows the output names, not the batch's.
+        _out_rids = out.get("req_ids")
+        if _out_rids is not None and len(_out_rids) != num_reqs:
+            _row_of = {int(r): i for i, r in enumerate(req_ids)}
+            _keep = [_row_of[int(r)] for r in np.asarray(_out_rids)]
+            _vpos = {int(i): v for v, i in enumerate(verify_rows)}
+            if drafts is not None:
+                drafts = [drafts[_vpos[i]] for i in _keep if i in _vpos]
+            verify_rows = [j for j, i in enumerate(_keep) if i in _vpos]
+            req_ids = req_ids[_keep]
+            num_reqs = len(_keep)
+
         tokens_arr = np.asarray(out["tokens"])
         finished_arr = np.asarray(out["finished"], dtype=bool).copy()
         # Per-row ignore_eos: the runner's finished is the EOS check alone, so
@@ -2146,6 +2194,11 @@ def make_forward_cb(
 
         new_token_offsets = np.zeros(num_reqs + 1, dtype=np.int32)
         np.cumsum(accepted_counts, out=new_token_offsets[1:])
+        # A flat-verify model (Qwen3.5/3.6) folds the accepted positions in at the head of the
+        # request's next step: it needs the counts before that step.
+        _note = getattr(runner, "note_spec_accepted", None)
+        if _note is not None:
+            _note(req_ids, accepted_counts)
 
         _forget([int(req_ids[i]) for i in range(num_reqs) if finished_arr[i]])
         # A request missing from this step is dropped (plan §7, problem 3).
@@ -2548,6 +2601,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Pass trust_remote_code=True to HF loaders.",
     )
     p.add_argument(
+        "--offline", action="store_true",
+        help="Make no outbound network call: read the model, its config and its "
+             "tokenizer from the local folder or the Hugging Face cache only, and stop "
+             "with an error naming the file when one is absent. HF_HUB_OFFLINE=1 (or "
+             "TRANSFORMERS_OFFLINE=1) in the environment does the same, except that only "
+             "this flag stops FlashInfer's own kernel-file download (tnd.offline).",
+    )
+    p.add_argument(
+        "--allow-pickle-weights", action="store_true",
+        help="Read pickle weight files (pytorch_model*.bin), a format that can run "
+             "code when loaded. Off by default: such a file is refused by name and only "
+             "safetensors is read. Same as TND_ALLOW_PICKLE_WEIGHTS=1 (tnd.load_policy).",
+    )
+    p.add_argument(
         "--cpu-affinity", choices=("none", "numa"),
         default=os.environ.get("TND_CPU_AFFINITY", "none") or "none",
         help="Pin this process to CPU cores near its GPU. 'numa' gives each "
@@ -2916,8 +2983,8 @@ def _auto_chunk_budget(rows: int, bandwidth_gbs: float, *, ranks: int = 1,
 
     A model split over several GPUs (``ranks`` > 1) gets the whole step token
     budget (``step_tokens``, ``--max-num-batched-tokens``) instead. The
-    one-GPU table does not carry over: 8xH200 GLM-5.2-FP8 TP=8 (2026-09-28;
-    ) ran 512-token chunks at a flat ~135 ms a step, which held prompt
+    one-GPU table does not carry over: 8xH200 GLM-5.2-FP8 TP=8 (2026-09-28)
+    ran 512-token chunks at a flat ~135 ms a step, which held prompt
     intake to ~3.8k tokens/s and output to 61 tok/s at c128 on ~12.8k-token
     prompts. UNMEASURED: no multi-GPU run has used the
     step budget yet; the next GLM-5.2 run on 8 GPUs measures it.
@@ -2961,8 +3028,7 @@ def _hybrid_moe_chunk_budget(hf) -> tuple[int, str] | None:
 #: (`--max-num-batched-tokens`, 8,192), which is also vLLM's `GPT-OSS_Hopper.yaml` value. Measured
 #: on 1x H100 (gpt-oss-120b, build 1d89b2d, 128 sessions, 2 runs per arm, 2026-12-10): with the
 #: opt-in C1 service order on (`TND_KV_STAY_SERVICE_NO_HOST=1`), 8,192 gave 49.3 req/min against
-#: 42.0 (+17 %). C1 is off by default, and no run measured 8,192 with C1 off: UNMEASURED there
-#: (Jira, Hillel; a My GPU slot, so no autobench run id).
+#: 42.0 (+17 %). C1 is off by default, and no run measured 8,192 with C1 off: UNMEASURED there.
 _GPT_OSS_CHUNK_TOKENS = 8192
 
 
@@ -2988,10 +3054,16 @@ def _gpt_oss_chunk_budget(hf, cc: str) -> tuple[int, str] | None:
 
 
 #: The decode step of a hybrid linear-attention MoE costs ``a + c * rows`` milliseconds, by GPU
-#: family: ``(a, c)``. Only the H200 is measured. It is the least-squares fit over the decode-only
-#: steps of the Qwen3.6-35B-A3B run on 1x H200 (build d9cf641, 2026-12-15)
-#: a = 15.20 ms, c = 0.4633 ms per row.
-_HYBRID_DECODE_STEP_MS = {"h200": (15.20, 0.4633)}
+#: family: ``(a, c)``. h200: the least-squares fit over the decode-only
+#: steps of the Qwen3.6-35B-A3B run on 1x H200 (build d9cf641, 2026-12-15):
+#: a = 15.20 ms, c = 0.4633 ms per row. h100: the `graph_replay_gpu` fit over 19,693 steps of one
+#: run (1x H100 SXM, 2026-12-24, bf16 linear state, FP8 expert activations, no flags). It replaced
+#: 8.6531 + 0.1597 (fp32 state, 20,234 steps of a run of 2026-12-23).
+#: The expert and dense kernels still get faster, so a pair is an upper bound on the step: a new measurement changes its one line.
+_HYBRID_DECODE_STEP_MS = {
+    "h200": (15.20, 0.4633),
+    "h100": (8.7846, 0.1219),
+}
 
 #: The decode-graph replay price with every row a dummy, ``F + p * rows`` ms, by GPU family: the
 #: least-squares fit over every captured bucket (`CUDAGraphRunner.measure_replay_costs`, logged as
@@ -3000,8 +3072,9 @@ _HYBRID_DECODE_STEP_MS = {"h200": (15.20, 0.4633)}
 #: h100: (1x H100 SXM), F 13.339 ms, p 0.1363 ms/row. A family with a real
 #: price (`_HYBRID_DECODE_STEP_MS`) uses it; a family with only a dummy fit takes the H200 real
 #: price scaled by its dummy fit against the H200's (`hybrid_decode_price`). On the H100 that
-#: gives 17.12 + 0.8276 ms x rows and 186 rows, where the bare H200 price gave 295 rows and
-#: 17.89 GiB of linear state ( served 32 rows). Bandwidth alone cannot
+#: gave 17.12 + 0.8276 ms x rows and 186 rows until the H100's real price was measured (2026-12-23:
+#: the real step cost 8.65 + 0.16 ms x rows, about a fifth of the scaled slope), where the bare
+#: H200 price gave 295 rows and 17.89 GiB of linear state (a run served 32 rows). Bandwidth alone cannot
 #: replace this: it scales ``a`` and ``c`` by one factor and leaves the row count, 9 a / c, as is.
 _HYBRID_DECODE_DUMMY_FIT_MS = {"h200": (11.840, 0.0763), "h100": (13.339, 0.1363)}
 
@@ -3048,8 +3121,8 @@ def hybrid_decode_price(gpu_family: str, dummy_fit: Optional[tuple[float, float]
     ref_f, ref_p = _HYBRID_DECODE_DUMMY_FIT_MS["h200"]
     if dummy_fit is None and family in _HYBRID_DECODE_STEP_MS:
         a, c = _HYBRID_DECODE_STEP_MS[family]
-        return a, c, (f"decode step {a:.2f} + {c:.4f} ms x rows, measured on 1x "
-                      f"{family.upper()} (2026-12-15)")
+        return a, c, (f"decode step {a:.4f} + {c:.4f} ms x rows, measured on 1x "
+                      f"{family.upper()} with real rows (`_HYBRID_DECODE_STEP_MS` names the run)")
     fit, where = dummy_fit, "this node's dummy-row replay prices"
     if fit is None:
         fit, where = (_HYBRID_DECODE_DUMMY_FIT_MS.get(family),
@@ -3092,11 +3165,56 @@ def hybrid_decode_node_check(prices, gpu_family: str, rows: int,
     return line
 
 
+def _largest_rows(ok: Callable[[int], bool], ceiling: int) -> int:
+    """The largest row count in ``[1, ceiling]`` for which ``ok`` holds, by bisection; ``ok``
+    holds for every count below one where it holds. 1 when it fails at one row (the floor)."""
+    lo, hi = 1, max(1, int(ceiling))
+    if not ok(1):
+        return 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if ok(mid):
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def reservation_balance_rows(*, pool_tokens_for: Callable[[int], int],
+                             reserved_bytes_at: Callable[[int], int], kv_per_token: int,
+                             need_tokens: int, ceiling: int) -> int:
+    """The row count that weighs both losses of an up-front row reservation.
+
+    Each row reserves bytes before any request uses it (`reserved_bytes_at`: the linear state,
+    the window ring, the sampling at that row count). ``M`` is the memory the rows' reservations
+    and the KV pool share, ``r`` the bytes a row reserves, ``k`` the KV bytes of a token and ``L``
+    the shortest conversation a row is sized for (``need_tokens``, `_boot_expected_seq_len`).
+    The conversations held at once, against the best row count for their length:
+
+    * conversations of ``L`` tokens: the rows bind, ``R (r + L k) / M`` of the best (requests
+      wait for a row while KV memory is free);
+    * conversations far longer: the KV binds, ``(M - R r) / M`` of the best (the reserved rows
+      hold memory the conversations need).
+
+    Every length in between loses less than the worse of the two. The two are equal, and the
+    worse one is smallest, at ``R (2 r + L k) = M``: the memory fit with each row's
+    reservation counted twice. With ``r = 0`` it is the memory fit itself. The largest ``R`` in
+    ``[1, ceiling]`` with ``pool_tokens_for(reserved) >= R L + reserved / k``; 1 when none."""
+    kv = max(1, int(kv_per_token))
+    need = max(1, int(need_tokens))
+
+    def ok(rows: int) -> bool:
+        held = int(reserved_bytes_at(rows))
+        return int(pool_tokens_for(held)) >= rows * need + -(-held // kv)
+
+    return _largest_rows(ok, ceiling)
+
+
 class HybridRowPlan(NamedTuple):
     """What `_hybrid_rows_planes_pool` chose: the request rows, the state checkpoint planes, the
     KV pool the rest of the card holds, the bytes of linear state held back for those rows, the
-    limit that bound the rows (``operator``, ``row ceiling``, ``decode saturation`` or ``memory
-    fit``) and the sentence that says so."""
+    limit that bound the rows (``operator``, ``row ceiling``, ``decode saturation``, ``reservation
+    balance`` or ``memory fit``) and the sentence that says so."""
     rows: int
     planes: int
     pool_tokens: int
@@ -3109,7 +3227,9 @@ def _hybrid_rows_planes_pool(*, pool_tokens_for: Callable[[int], int], free_afte
                              state_per_row: int, plane_bytes: int, kv_per_token: int,
                              exp_len: int, row_ceiling: int, gpu_family: str,
                              explicit_rows: Optional[int] = None,
-                             checkpoints_on: bool = True) -> HybridRowPlan:
+                             checkpoints_on: bool = True,
+                             extra_row_bytes: Optional[Callable[[int], int]] = None
+                             ) -> HybridRowPlan:
     """The request rows, the state checkpoint planes and the KV pool of a hybrid linear-attention
     MoE (Qwen3.5/3.6-MoE), priced together on one card.
 
@@ -3124,13 +3244,21 @@ def _hybrid_rows_planes_pool(*, pool_tokens_for: Callable[[int], int], free_afte
     * ``row_ceiling``: the declared client concurrency, or the CSR row limit;
     * decode saturation: ``floor(knee * a / ((1 - knee) * c))``, the row count where the decode
       step ``a + c * rows`` (`hybrid_decode_price`) reaches ``knee`` of its ``1 / c`` throughput
-      limit. 295 rows at the H200 price and a 0.9 knee. Only the H200 price is measured with
-      real rows; the H100 scales it by its measured dummy-row replay prices (186 rows); every
-      other family uses the H200 price as is, and the reason says which;
+      limit. 295 rows at the H200 price and a 0.9 knee. The H200 and H100
+      prices are measured with real rows (648 rows at the H100's); every other family uses the
+      H200 price, scaled by its dummy-row fit when it has one, and the reason says which;
+    * reservation balance (`reservation_balance_rows`): the memory fit with every byte a row
+      reserves up front (its state, and ``extra_row_bytes``, the sampling at that row count)
+      counted twice. Too few rows leave short requests waiting while the pool is free; too many
+      hold state that long conversations need for KV. This is the row count where the worst
+      of the two losses is smallest;
     * memory fit: the largest row count whose state, planes and ``rows * exp_len`` tokens of KV
-      fit the budget. The cost rises with every row: a row adds its state (61.9 MiB) and takes
-      back from the planes only the plane's share of a session's bytes, 12.7 % on Qwen3.6
-      (61.4 MiB of 484.3 MiB), so a bisection finds it.
+      fit the budget. The cost rises with every row: a row adds its state (31.9 MiB) and takes
+      back from the planes only the plane's share of a session's bytes, 7 % on Qwen3.6
+      (31.4 MiB of 454.3 MiB), so a bisection finds it.
+
+    With the measured H100 price (8.7846 + 0.1219 ms x rows) the saturation is 648 rows, so on an
+    80 GB card the memory trade-off, not the saturation, decides the rows.
 
     ``pool_tokens_for(held)`` is the KV pool in tokens when ``held`` bytes beyond the weights are
     kept out of it (`_estimate_pool_tokens` with the budget share, weights and headroom bound).
@@ -3182,29 +3310,51 @@ def _hybrid_rows_planes_pool(*, pool_tokens_for: Callable[[int], int], free_afte
     def fits(rows: int) -> bool:
         return pool_at(rows) >= rows * need
 
-    lo, hi = 1, ceiling
-    fit_note = ""
-    if not fits(1):
-        fit_rows = 1                # not even one row fits: the floor, the runner reports it
-        fit_note = ", the floor: not even one row fits"
-    else:
-        while lo < hi:              # the largest row count that fits
-            mid = (lo + hi + 1) // 2
-            if fits(mid):
-                lo = mid
-            else:
-                hi = mid - 1
-        fit_rows = lo
-    limits = (("row ceiling", ceiling), ("decode saturation", sat_rows), ("memory fit", fit_rows))
-    binding, rows = min(limits, key=lambda kv: kv[1])
+    fit_rows = _largest_rows(fits, ceiling)
+    fit_note = ", the floor: not even one row fits" if not fits(1) else ""
+    extra = extra_row_bytes or (lambda _rows: 0)
+    kv = max(1, int(kv_per_token))
+
+    def reserved_at(rows: int) -> int:
+        """Bytes ``rows`` request slots hold whether or not a request uses them."""
+        return linear_state_store_rows(rows) * int(state_per_row) + int(extra(rows))
+
+    def balanced(rows: int) -> bool:
+        return (pool_at(rows) - int(extra(rows)) // kv
+                >= rows * need + -(-reserved_at(rows) // kv))
+
+    bal_rows = _largest_rows(balanced, ceiling)
+    # a tie names the memory fit: at the floor it is the limit the runner reports
+    limits = (("row ceiling", ceiling), ("decode saturation", sat_rows),
+              ("memory fit", fit_rows), ("reservation balance", bal_rows))
+    binding, rows = min(limits, key=lambda kv_: kv_[1])
     state, planes = held_at(rows)
+    reserved = reserved_at(rows)
     reason = (
         f"{rows} rows, bound by the {binding}: row ceiling {ceiling}; decode saturation "
         f"{sat_rows} (the step reaches {knee:.0%} of its {1000.0 / c_ms:.0f} rows/s limit; "
-        f"{price}; the {knee:.0%} knee is UNMEASURED); memory fit {fit_rows}{fit_note} (state "
-        f"{int(state_per_row) / 2**20:.1f} MiB + {need} tokens of KV a row, and the planes: "
-        f"{planes_note})")
+        f"{price}; the {knee:.0%} knee is UNMEASURED); reservation balance {bal_rows} (rows hold "
+        f"{reserved / 2**30:.2f} GiB up front, {reserved / max(1, reserved + pool_at(rows) * kv):.0%}"
+        f" of the memory they share with the KV pool: a row's state and sampling counted twice, "
+        f"once for its request and once for the long conversation it keeps out); memory fit "
+        f"{fit_rows}{fit_note} (state {int(state_per_row) / 2**20:.1f} MiB + {need} tokens of KV "
+        f"a row, and the planes: {planes_note})")
     return HybridRowPlan(rows, planes, pool_at(rows), state, binding, reason)
+
+
+def _sampler_bytes_for(hf, rows: int, graph: bool = True) -> int:
+    """Device bytes the default request's sampling takes at ``rows`` rows of this checkpoint
+    (`memory_probe.sampler_bytes`, eager sampler plus, with ``graph``, the lazily captured
+    sampling graph), from ``config.json``: ``vocab_size`` and the logits' element size (4
+    bytes for a float32 checkpoint, else 2). 0 when the vocabulary is unknown. ``graph`` is
+    False when the run captures no sampling graph (`model_runner.sampling_graph_possible`)."""
+    from tnd.memory_probe import sampler_bytes
+    vocab = int(getattr(hf, "vocab_size", 0) or 0)
+    if rows <= 0 or vocab <= 0:
+        return 0
+    dt = str(getattr(hf, "torch_dtype", "") or "")
+    return sampler_bytes(rows, vocab, logits_bytes=4 if dt.endswith("float32") else 2,
+                         graph=graph)
 
 
 def _sustainable_max_num_seqs(pool_tokens: int, expected_seq_len: int) -> int:
@@ -3693,7 +3843,7 @@ def _session_rows_ceiling(args, ceiling: int, ranks: int, *, seq_cap_tokens: int
     are not free: under the EP convoy the 1-token forward of every prompt-bearing step pads to
     ``max_num_seqs`` (`V4ForCausalLM._decode_pad`), and the indexer alone costs 2.38 ms at 16
     rows, 7.05 at 64 and 13.30 at 128 at 200k context on 1x B300 (2026-11-05). A pure decode step is
-    fixed-cost-bound (V4-Flash, 2x B300, 9.71 ms at 64 rows, 11.75 at 128)
+    fixed-cost-bound (V4-Flash, 2x B300, 9.71 ms at 64 rows, 11.75 at 128),
     so the ceiling is never cut below the rows the clients can fill.
 
     Seats on (``seats`` above 0, `TND_ROUTER_SEATS=1`): the router places a new conversation by
@@ -3816,9 +3966,21 @@ def per_seq_cap_blocks(args, hf_config, block_size: int) -> int:
         hf_config, int(block_size), pool_tokens=getattr(args, "_auto_pool_tokens", None)))
 
 
-def model_position_cap_blocks(hf_config, block_size: int) -> int | None:
-    """Whole blocks the checkpoint's rotary table covers, or None when the config declares no
-    window, so the caller keeps its value.
+ROPE_TABLE_DEFAULT_POSITIONS = 131072
+"""Rotary table length the models build when the config declares no ``max_position_embeddings``:
+``getattr(config, "max_position_embeddings", 131072)`` in `tnd.models.llama`, `tnd.models.deepseek`
+and `tnd.models.qwen3_x_moe`. Not a measurement: it mirrors those defaults, so the cap
+`model_position_cap_blocks` returns matches the table those models actually build. Change all four
+together."""
+
+
+def model_position_cap_blocks(hf_config, block_size: int) -> int:
+    """Whole blocks the checkpoint's rotary table covers.
+
+    A config that declares no ``max_position_embeddings`` gets the table the Llama, DeepSeek and
+    Qwen3.x models build without one, `ROPE_TABLE_DEFAULT_POSITIONS` (131,072). Before
+    2026-12-21 such a config returned None and the operator's cap was kept, so a cap past 131,072
+    tokens would index past the rotary cache: the failure a declared length had.
 
     The table length follows `tnd.rotary_embedding.get_rope`, not the config's largest number:
     ``yarn`` builds ``original_max_position_embeddings x factor`` positions (the original
@@ -3835,7 +3997,8 @@ def model_position_cap_blocks(hf_config, block_size: int) -> int | None:
             cfg, max_pos = c, v
             break
     if cfg is None:
-        return None
+        cfg = getattr(hf_config, "text_config", None) or hf_config
+        max_pos = ROPE_TABLE_DEFAULT_POSITIONS
     tokens = max_pos
     rs = getattr(cfg, "rope_scaling", None)
     if isinstance(rs, dict):
@@ -3865,7 +4028,7 @@ def clamp_explicit_max_blocks_per_seq(blocks: int, hf_config, block_size: int) -
 
     Returns ``(blocks, reason)``: the cap to use, and a log line when it was lowered."""
     cap = model_position_cap_blocks(hf_config, block_size)
-    if cap is None or blocks <= cap:
+    if blocks <= cap:
         return int(blocks), None
     return cap, (
         f"--max-blocks-per-seq {blocks} ({blocks * block_size} tokens) is past the model's "
@@ -4492,7 +4655,7 @@ MTP_LAYOUT_REFUSALS = {
 #: any count. Each case is a run that measured MTP against plain decoding and found MTP ahead.
 #: Both come from 2x B300, coding sessions (200k-token first prompt, 10 turns, replies of 256
 #: to 1,024 tokens), build f1fcebe4a, 2026-12-04, each arm run once (record:
-#:)
+#:):
 #:   - replicas, 90 sessions: 1,321.5 -> 1,510.3 gen tok/s (1.14x);
 #:   - ep with 2 ranks, 100 sessions: 1,367.1 -> 1,559.4 gen tok/s (1.14x).
 #: The ep case holds for any rank count (engineer's decision, 2026-12-10): the EP run had 2
@@ -5060,8 +5223,8 @@ def fp8_kv_pool_line(*, pool_tokens: int, pool_bytes: int, kv_itemsize: int,
 #: requests/min must rise at c64-c256 and the turn-matched probes must not fall.
 #: EMPTY since 2026-11-24 until that gate is measured: with Qwen3-MoE listed, auto-config switched
 #: Qwen3-30B-A3B on 1x H200 to fp8, the pool doubled (814,646 -> 1,629,292 tokens), the row cap
-#: rose 665 -> 1,024, and the 1,024-row decode graph failed to capture ( and
-#:). The references in our contracts run bf16 KV (`--kv-cache-dtype auto`). Add an
+#: rose 665 -> 1,024, and the 1,024-row decode graph failed to capture on
+#: 2026-11-23. The references in our contracts run bf16 KV (`--kv-cache-dtype auto`). Add an
 #: architecture back only with the A/B's numbers in this comment.
 FP8_KV_AUTO_ARCHITECTURES: tuple = ()
 
@@ -5449,7 +5612,7 @@ _EXPERT_TENSOR = re.compile(r"\.experts\.\d+\.")
 
 
 def _weight_bytes_per_gpu(headers, ep_size: int = 1, include_mtp: bool = False,
-                          drop_prefixes: tuple = ()) -> int:
+                          drop_prefixes: tuple = (), dense_fp8_kept=None) -> int:
     """Bytes of weights ONE GPU holds, from safetensors headers (one dict per file).
 
     Each tensor's size is its byte range in the file (``data_offsets``), so fp8,
@@ -5466,7 +5629,8 @@ def _weight_bytes_per_gpu(headers, ep_size: int = 1, include_mtp: bool = False,
     sibling) is counted at the width the loader gives it on the GPU, not its file
     width. The loader keeps it e4m3 only on the resident paths: routed experts
     unless ``TND_EXPERT_FP8_RESIDENT=0`` (`config.expert_fp8_resident_for`), dense
-    linears only under ``TND_DENSE_FP8_RESIDENT=1``. Every other one is
+    linears only under ``TND_DENSE_FP8_RESIDENT=1`` or when ``dense_fp8_kept`` (a test
+    of the tensor name, `_dense_fp8_kept_names`) says so. Every other one is
     dequantized to bf16, 2 bytes per element. On Qwen3.6-35B-A3B-FP8 the dense
     FP8 weights are about 2.2 B elements (34.45 B e4m3 in the checkpoint minus
     32.2 B in the routed experts, from the Hugging Face metadata), so counting them
@@ -5489,7 +5653,8 @@ def _weight_bytes_per_gpu(headers, ep_size: int = 1, include_mtp: bool = False,
             b = int(t["data_offsets"][1]) - int(t["data_offsets"][0])
             is_expert = bool(_EXPERT_TENSOR.search(name))
             if (t.get("dtype") == "F8_E4M3" and f"{name}_scale_inv" in all_names
-                    and (experts_dequantized if is_expert else dense_dequantized)):
+                    and (experts_dequantized if is_expert else
+                         dense_dequantized and not (dense_fp8_kept and dense_fp8_kept(name)))):
                 b *= 2      # e4m3 on disk, bf16 on the GPU after `_materialize_weight`
             if is_expert:
                 experts += b
@@ -5498,12 +5663,39 @@ def _weight_bytes_per_gpu(headers, ep_size: int = 1, include_mtp: bool = False,
     return dense + experts // max(1, int(ep_size))
 
 
+def _dense_fp8_kept_names(args, hf, quant_config_owner):
+    """A test of a checkpoint tensor name: does this load keep that dense FP8 weight in e4m3?
+    None when it keeps none.
+
+    Qwen3.5/3.6-MoE on one sm_90 GPU with DeepGEMM runs the linear-attention and attention
+    projections in FP8 (`qwen3_x_moe.dense_fp8_decision`, the loader's own rule and its cached
+    probe). They hold 1 byte per element there, not the 2 of a dequantized weight; counting 2
+    makes the KV pool too small by the difference. The shared expert stays bf16.
+    ``quant_config_owner``: the checkpoint's top-level config, which states the quantization.
+    A model over several GPUs is counted as dequantized, which only makes its pool smaller:
+    the probe would open a CUDA context in the launcher beside the ranks."""
+    from tnd.models.qwen3_x_moe import _dense_fp8_slot, dense_fp8_decision, is_hybrid_config
+    if not is_hybrid_config(hf) or _serve_layout_of(args).ranks > 1 or _serving_ranks(args) > 1:
+        return None
+    on, reason = dense_fp8_decision(quant_config_owner, "cuda:0")
+    if not on:
+        logger.info("auto-config: dense FP8 weights counted as bf16 (%s)", reason)
+        return None
+    from tnd.model_loader import _remap_key
+
+    def kept(name: str) -> bool:
+        tnd_key, role = _remap_key(name)
+        return tnd_key is not None and _dense_fp8_slot(tnd_key, role) is not None
+    return kept
+
+
 def _checkpoint_weight_bytes(model: str, revision, ep_size: int = 1,
-                             drop_prefixes: tuple = ()) -> int | None:
+                             drop_prefixes: tuple = (), dense_fp8_kept=None) -> int | None:
     """Per-GPU weight bytes of a safetensors checkpoint already on disk (a local
     directory or the Hugging Face cache), read from the file headers alone --
     no tensor data is read. None when the checkpoint is not found locally.
-    ``drop_prefixes``: the tensors the loader drops (`_weight_bytes_per_gpu`)."""
+    ``drop_prefixes``: the tensors the loader drops; ``dense_fp8_kept``: the dense FP8
+    tensors it keeps in e4m3 (`_weight_bytes_per_gpu`)."""
     import glob
     import struct
     try:
@@ -5523,12 +5715,20 @@ def _checkpoint_weight_bytes(model: str, revision, ep_size: int = 1,
         return None
     if not headers:
         return None
-    return _weight_bytes_per_gpu(headers, ep_size,
-                                 include_mtp=os.environ.get("TND_V4_MTP") == "1",
-                                 drop_prefixes=drop_prefixes)
+    try:
+        return _weight_bytes_per_gpu(headers, ep_size,
+                                     include_mtp=os.environ.get("TND_V4_MTP") == "1",
+                                     drop_prefixes=drop_prefixes, dense_fp8_kept=dense_fp8_kept)
+    except Exception as e:  # noqa: BLE001 -- a header that parses as JSON and is not a tensor table
+        # (a list, a tensor with no data_offsets): the same answer as a header that does not
+        # parse. The loader reads the file next and names what is wrong with it
+        # (tests/fuzz/test_fuzz_python_parsers.py found the uncaught AttributeError).
+        logger.info("auto-config: checkpoint headers unusable (%s: %s)", type(e).__name__, e)
+        return None
 
 
-def _generic_pool_weight_bytes(args, dense_estimate: int, drop_prefixes: tuple = ()) -> tuple:
+def _generic_pool_weight_bytes(args, dense_estimate: int, drop_prefixes: tuple = (),
+                               dense_fp8_kept=None) -> tuple:
     """Per-GPU weight bytes for sizing a non-V4 model's KV pool, and where they came from.
 
     The checkpoint's safetensors headers when they are on disk (the rule the V4
@@ -5553,10 +5753,38 @@ def _generic_pool_weight_bytes(args, dense_estimate: int, drop_prefixes: tuple =
     ep = max(int(getattr(args, "expert_parallel_size", 1) or 1), ep_world_size())
     tp = max(int(getattr(args, "tensor_parallel_size", 1) or 1), tp_world_size())
     measured = _checkpoint_weight_bytes(args.model, getattr(args, "model_revision", None),
-                                        max(ep, tp), drop_prefixes)
+                                        max(ep, tp), drop_prefixes, dense_fp8_kept)
     if measured:
         return measured, "checkpoint headers"
     return dense_estimate, "dense formula, checkpoint not on disk"
+
+
+def _gpt_oss_mxfp4_pad_bytes(hf, cc) -> int:
+    """Device bytes gpt-oss's MXFP4 experts hold beyond their checkpoint headers on sm_90.
+
+    The sm_90 grouped GEMM works on N and K padded to its tile (`moe_gemm.pad_rows`,
+    `moe_gemm.pad128`). `tnd.models.gpt_oss.load_expert_stack` stores the folded E8M0 scales at
+    those extents, one byte per 32 padded values, and the weights at their own rows and K
+    (`moe_gemm.sm90_stored_shape`; TMA reads zeros past them). gpt-oss-120b (36 layers x 128
+    experts, hidden 2,880, expert width 2,880): 0.10 GiB, the scales' padding alone. The weights
+    were padded too until 2026-12-24, 1.69 GiB in all: on 1x H100, 2026-12-23,
+    the headers said 60.77 GiB and the allocator held 62.56 GiB
+    once the experts were resident. `TND_MOE_SM90_WEIGHT_LAYOUT=tile` stores them that way again
+    and this estimate follows it. 0 for another model, off sm_90 (the MXFP4 residency runs on
+    sm_90 only, `GptOssMxFp4Residency`) or when the config does not name its experts.
+    """
+    from tnd.kv_spec import _is_gpt_oss
+    if not _is_gpt_oss(hf) or not str(cc or "").startswith("9"):
+        return 0
+    e = int(getattr(hf, "num_local_experts", 0) or 0)
+    h = int(getattr(hf, "hidden_size", 0) or 0)
+    i = int(getattr(hf, "intermediate_size", 0) or 0)
+    layers = int(getattr(hf, "num_hidden_layers", 0) or 0)
+    if min(e, h, i, layers) <= 0:
+        return 0
+    from tnd.kernels import moe_gemm
+
+    return layers * e * (moe_gemm.sm90_pad_bytes(2 * i, h) + moe_gemm.sm90_pad_bytes(h, i))
 
 
 def _graph_bucket_at_most(rows: int) -> int:
@@ -5680,6 +5908,7 @@ def _apply_auto_config(args, *, explicit_max_num_seqs: bool = False) -> None:
     # read from the top-level config before it is unwrapped: the weight count leaves them out.
     from tnd.model_loader import dropped_tensor_prefixes
     dropped_prefixes = dropped_tensor_prefixes(hf)
+    checkpoint_config = hf      # states the quantization; a wrapper's text_config may not
     # Qwen3.5/3.6-MoE's wrapper keeps every text field under `text_config` (the loader unwraps
     # it the same way, `tnd.models.qwen3_x_moe.unwrap_text_config`).
     from tnd.models.qwen3_x_moe import WRAPPER_ARCH as _Q35_WRAPPER
@@ -5705,11 +5934,13 @@ def _apply_auto_config(args, *, explicit_max_num_seqs: bool = False) -> None:
     # Qwen3.5/3.6-MoE: the block pool holds the full-attention layers only; each request slot
     # also holds the linear layers' state, priced per row below (`hybrid_state_per_row`).
     hybrid_state_per_row = 0
-    from tnd.models.qwen3_x_moe import (full_attention_layers, is_hybrid_config,
-                                        linear_state_bytes_per_request)
+    from tnd.models.qwen3_x_moe import (flat_verify_bytes_per_request, full_attention_layers,
+                                        is_hybrid_config, linear_state_bytes_per_request)
     if is_hybrid_config(hf):
         kv_per_tok = 2 * nkv * hd * 2 * full_attention_layers(hf)
         hybrid_state_per_row = linear_state_bytes_per_request(hf)
+        # n-gram speculation: the flat-verify tuple buffers, one set per request slot.
+        hybrid_state_per_row += flat_verify_bytes_per_request(hf, _ngram_spec_tokens(args))
     hs = getattr(hf, "hidden_size", 0) or 0
     inter = getattr(hf, "intermediate_size", 0) or 4 * hs
     approx_params = nl * (4 * hs * hs + 3 * hs * inter) + 2 * hs * (getattr(hf, "vocab_size", 0) or 0)
@@ -6036,8 +6267,14 @@ def _apply_auto_config(args, *, explicit_max_num_seqs: bool = False) -> None:
         # choice asks how long one decode step streams the weights, and a mixture-of-experts
         # step streams only the active experts. The POOL needs what is resident, which is
         # the checkpoint's real size.
-        pool_weight_bytes, weight_src = _generic_pool_weight_bytes(args, weight_bytes,
-                                                                   dropped_prefixes)
+        pool_weight_bytes, weight_src = _generic_pool_weight_bytes(
+            args, weight_bytes, dropped_prefixes,
+            _dense_fp8_kept_names(args, hf, checkpoint_config))
+        _pad = _gpt_oss_mxfp4_pad_bytes(hf, prof["cc"]) if weight_src == "checkpoint headers" else 0
+        if _pad:
+            pool_weight_bytes += _pad
+            weight_src += (f" + {_pad / 2**30:.2f} GiB the sm_90 expert layout adds to the MXFP4 "
+                           f"stacks")
         vram = int(prof["vram_gb"] * 1e9)
         pool_tokens = _estimate_pool_tokens(args, pool_weight_bytes, kv_per_tok, vram,
                                             engine_share=True)
@@ -6093,6 +6330,14 @@ def _apply_auto_config(args, *, explicit_max_num_seqs: bool = False) -> None:
                                                 engine_share=True)
         exp_len, exp_rule = _boot_expected_seq_len(args, pool_tokens, row_ceiling, _seq_cap_g)
         rows = min(_sustainable_max_num_seqs(pool_tokens, exp_len), row_ceiling)
+        # The sampling graph is reserved only where a decode step can capture one: CUDA graphs on
+        # and no EP/TP collective in the forward (`model_runner.sampling_graph_possible`; the
+        # sampler block below explains the third condition).
+        from tnd.config import tp_world_size as _tp_world_samp
+        _samp_collective = max(int(getattr(args, "expert_parallel_size", 1) or 1), _ep_world(),
+                               int(getattr(args, "tensor_parallel_size", 1) or 1),
+                               _tp_world_samp()) > 1
+        samp_graph = not getattr(args, "no_cuda_graph", False) and not _samp_collective
         if ring is not None:
             # The ring pool is memory the blocks do not get: max_num_seqs x R blocks of
             # every window layer. Priced at the rows found without it, then the pool is
@@ -6108,6 +6353,32 @@ def _apply_auto_config(args, *, explicit_max_num_seqs: bool = False) -> None:
             exp_len, exp_rule = _boot_expected_seq_len(
                 args, pool_tokens, row_ceiling, _auto_seq_cap_tokens(args, hf, bs_r))
             rows = min(_sustainable_max_num_seqs(pool_tokens, exp_len), row_ceiling)
+            if not explicit_max_num_seqs:
+                # Every row holds its ring and its sampling from the start, used or not. The
+                # rows stop where the worst of the two losses is smallest
+                # (`reservation_balance_rows`): requests waiting for a row while the pool is
+                # free, and long conversations short of the KV the idle rows hold.
+                _tlb = 2 * nkv * hd * 2
+                _reserve = lambda r: (ring.ring_pool_bytes(r, bs_r, _tlb)  # noqa: E731
+                                      + _sampler_bytes_for(hf, r, graph=samp_graph))
+                bal = reservation_balance_rows(
+                    pool_tokens_for=lambda held: _estimate_pool_tokens(
+                        args, pool_weight_bytes + held, kv_per_tok, vram, engine_share=True),
+                    reserved_bytes_at=_reserve, kv_per_token=kv_per_tok, need_tokens=exp_len,
+                    ceiling=row_ceiling)
+                if bal < rows:
+                    logger.info("auto-config: rows %d -> %d, the reservation balance: each row "
+                                "holds %.2f MiB of window ring and sampling up front; %d rows "
+                                "hold %.2f GiB, counted twice beside %d tokens of KV a row",
+                                rows, bal, _reserve(1) / 2**20, bal, _reserve(bal) / 2**30,
+                                exp_len)
+                    rows = bal
+                    held_back_bytes -= ring_bytes
+                    ring_rows = rows
+                    ring_bytes = ring.ring_pool_bytes(ring_rows, bs_r, _tlb)
+                    held_back_bytes += ring_bytes
+                    pool_tokens = _estimate_pool_tokens(args, pool_weight_bytes + ring_bytes,
+                                                        kv_per_tok, vram, engine_share=True)
             logger.info("auto-config: window KV ring: kv=%d B/token on the %d full-attention "
                         "layers (%d B/token if all %d layers held the context); ring pool "
                         "%.2f GiB at %d rows x %d blocks, held back from the estimate",
@@ -6130,7 +6401,8 @@ def _apply_auto_config(args, *, explicit_max_num_seqs: bool = False) -> None:
                 kv_per_token=kv_per_tok, exp_len=exp_len, row_ceiling=row_ceiling,
                 gpu_family=_serve_gpu_family(os.environ, prof["name"]),
                 explicit_rows=int(args.max_num_seqs) if explicit_max_num_seqs else None,
-                checkpoints_on=state_checkpoints_requested())
+                checkpoints_on=state_checkpoints_requested(),
+                extra_row_bytes=lambda r: _sampler_bytes_for(hf, r, graph=samp_graph))
             pool_tokens, rows = hybrid.pool_tokens, hybrid.rows
             held_back_bytes += hybrid.state_bytes + hybrid.planes * _plane_bytes
             logger.info("auto-config: linear-attention state %.1f MiB per request slot; "
@@ -6140,6 +6412,35 @@ def _apply_auto_config(args, *, explicit_max_num_seqs: bool = False) -> None:
                         hybrid_state_per_row / 2**20, hybrid.rows, hybrid.state_bytes / 1024**3,
                         hybrid.planes, hybrid.planes * _plane_bytes / 1024**3, kv_per_tok,
                         hybrid.binding, hybrid.reason)
+        # Sampling at the row cap is memory the blocks do not get. The default
+        # request samples at temperature 1, and the eager sampler and the sampling graph a
+        # decode step captures each hold several [rows, vocab] fp32 tensors
+        # (`memory_probe.sampler_bytes`). A small model with a large vocabulary feels it:
+        # Qwen2.5-0.5B (vocab 151,936) on a 16 GB RTX 5080 got 905 rows from the whole pool,
+        # and those rows' sampling (about 3.6 GiB) did not fit beside it (2026-12-17).
+        # Priced at the rows found without it, then the rows are priced again from the pool
+        # left; the second row count is no larger, so the estimate stays on the safe side (as
+        # the ring above). `pool_tokens` itself stays the pool estimate the later rules and the
+        # log line read; only the row count moves.
+        samp_rows = int(args.max_num_seqs) if explicit_max_num_seqs else rows
+        # The sampling graph is reserved only where a decode step can capture one. Of the
+        # three conditions in `model_runner.sampling_graph_possible`, two are known here:
+        # CUDA graphs are on, and the forward holds no EP/TP collective (the runner refuses a
+        # lazy capture there). The third, a model that refuses graphs or records its own, needs
+        # the loaded model; it is not known before the weights load, so such a model is still
+        # priced with the graph (the safe side: fewer rows, never more).
+        samp_bytes = _sampler_bytes_for(hf, samp_rows, graph=samp_graph)
+        if samp_bytes and rows > 0:
+            samp_pool = _estimate_pool_tokens(args, pool_weight_bytes + held_back_bytes
+                                              + samp_bytes, kv_per_tok, vram, engine_share=True)
+            rows_before = rows
+            rows = max(1, min(rows, _sustainable_max_num_seqs(samp_pool, exp_len)))
+            logger.info("auto-config: sampling at %d rows x vocab %d holds %.2f GiB outside "
+                        "the KV pool (eager sampler%s), held back from the "
+                        "estimate: %d -> %d sustainable rows", samp_rows,
+                        int(getattr(hf, "vocab_size", 0) or 0), samp_bytes / 1024**3,
+                        " and sampling graph" if samp_graph else ", no sampling graph captured",
+                        rows_before, rows)
         logger.info("auto-config: weights %.2f GiB/GPU (%s), kv=%d B/token, est pool=%d tokens "
                     "(budget share %.3f of the card: %s; the runner measures the real pool at "
                     "start and logs it as `KV pool after the graph captures`), "
@@ -6491,6 +6792,13 @@ def _apply_sampling_profile(args, checkpoint_values: dict) -> dict:
     return merge(values, checkpoint_values)
 
 
+def served_default_penalties(server_kwargs: dict) -> bool:
+    """Whether the server's default sampling (the ``Server`` arguments) penalises a request
+    that names no penalty: then every such request is a penalised row."""
+    rep = server_kwargs.get("default_repetition_penalty")
+    return rep is not None and float(rep) != 1.0
+
+
 def _sampling_defaults_kwargs(args, model_dir: str) -> dict:
     """Both startup-time sampling tiers, collapsed into Server arguments.
 
@@ -6745,6 +7053,13 @@ def _serve_tnd(args) -> None:
         # source; `_pin_thread_device` in model_runner covers the kernels that
         # read the CURRENT device rather than their operands.
         args.device = resolve_tp_device(args.device, tp_size, args.tp_rank)
+        # A TP group with no P2P (or across sockets) all-reduces through host memory.
+        # Rank 0 says so once; the layout is kept. Skipped for a multi-node manifest (the group's
+        # GPUs are not all on this host) and when the visible GPUs are fewer than the group.
+        if (int(args.tp_rank or 0) == 0 and not os.environ.get("TND_DISTRIBUTED_MANIFEST")
+                and torch.cuda.device_count() >= int(tp_size)):
+            from tnd import tp_topology as _tpt
+            args._tp_topology = _tpt.check(int(tp_size), log=logger)
 
     # DISTRIBUTED PLACEMENT. When TND_DISTRIBUTED_MANIFEST names a rank mesh,
     # the process-visible CUDA ordinal comes from enumeration against the mesh's
@@ -6936,7 +7251,19 @@ def _serve_tnd(args) -> None:
     # The PyTorch runner / AutoConfig accept the repo id directly, so only the
     # C++ Server's model_dir needs this resolution.
     model_dir = args.model
-    if not os.path.isdir(model_dir):
+    from tnd import offline as _offline
+    if not os.path.isdir(model_dir) and _offline.is_offline():
+        # Offline: the cached folder, read off disk, or an error naming the file. No hub call.
+        from tnd.model_loader import _cached_snapshot_folder, _hub_storage_folder
+        model_dir = _cached_snapshot_folder(args.model, args.model_revision)
+        if model_dir is None:
+            raise _offline.missing(
+                os.path.join(_hub_storage_folder(args.model), "snapshots",
+                             args.model_revision or "<commit of main>", "config.json"),
+                f"the config.json of {args.model!r} at revision "
+                f"{args.model_revision or 'main'}")
+        logger.info("Resolved C++ tokenizer model_dir (offline): %s", model_dir)
+    elif not os.path.isdir(model_dir):
         from huggingface_hub import snapshot_download
 
         try:
@@ -7176,6 +7503,10 @@ def _serve_tnd(args) -> None:
         eos_token_ids=eos_ids.ids,
         mtp_entry="serve",
         mtp_requested=bool(args.mtp_speculative),
+        spec_verify_tokens=_ngram_spec_tokens(args),
+        # Default penalties make every request that omits them a penalised row;
+        # the memory probe prices the penalty tables and a penalised step.
+        served_default_penalties=served_default_penalties(generation_defaults),
     )
 
     # TP Phase 0: attach the process-wide TpGroup to the model after the load
@@ -7605,6 +7936,8 @@ def _serve_tnd(args) -> None:
         if (
             getattr(getattr(runner, "kv_cache", None), "_flashinfer_prefill_runner", None)
             is None
+            # A flat-verify model runs verify rows as decode rows: no prefill runner needed.
+            and not getattr(getattr(runner, "model", None), "flat_spec_verify_on", False)
         ):
             logger.warning(
                 "--ngram-speculative requested but FlashInfer paged-prefill verify runner "
@@ -7760,7 +8093,10 @@ def _serve_tnd(args) -> None:
     from tnd import autoconfig_report as _acr
     _acr.log_report(args, os.environ, _ACR_SNAPSHOT, _ACR_ARGV,
                     resolved={"max_blocks_per_seq": max_blocks_per_seq,
-                              "num_gpu_blocks": num_gpu_blocks})
+                              "num_gpu_blocks": num_gpu_blocks},
+                    notes=({"tp_topology": args._tp_topology}
+                           if getattr(args, "_tp_topology", None) else None),
+                    loading=_loading_report(args))
 
     # C1: an operator's --max-blocks-per-seq is checked against the whole
     # KV pool before readiness (`ServeLoop::check_seq_capacity`). The pool is the
@@ -8060,6 +8396,44 @@ def _serve_tnd(args) -> None:
     logger.info("stopped cleanly")
 
 
+def _loading_report(args) -> Optional[dict]:
+    """The ``loading`` part of the start-up report: the offline switch, the addresses the
+    process may call out to, the formats of the files in the model folder, and whether the
+    two formats that can run code are read (tnd.offline, tnd.load_policy). The addresses
+    include the package indexes this process installed FlashInfer's prebuilt kernels from,
+    when it did (tnd.flashinfer_toolchain.fetch_prebuilt), and the host FlashInfer downloads
+    its own kernel files from when flashinfer-cubin is missing or another release and FlashInfer's
+    no-download switch does not stop it (tnd.flashinfer_toolchain.cubin_download_address). None on a failure:
+    the report must never stop a launch."""
+    try:
+        from tnd import load_policy, offline
+        model = getattr(args, "model", None)
+        folder = model if model and os.path.isdir(model) else None
+        if folder is None and model:
+            from tnd.model_loader import _cached_snapshot_folder
+            folder = _cached_snapshot_folder(model, getattr(args, "model_revision", None))
+        from tnd import flashinfer_toolchain
+        outbound = offline.outbound_addresses(model) + list(flashinfer_toolchain.FETCHED_FROM)
+        # FlashInfer's own kernel download, when flashinfer-cubin is missing or another
+        # release and nothing stops it. Listed even offline, so "outbound=none" is never printed over it.
+        cubins = flashinfer_toolchain.cubin_download_address()
+        if cubins:
+            outbound.append(cubins)
+            if offline.is_offline():
+                logger.warning(
+                    "auto-config: the offline switch is on, but FlashInfer can still download "
+                    "its kernel files: %s. %s", cubins,
+                    "Pass --offline to stop it, after one online start and one request have put "
+                    "the files on disk." if flashinfer_toolchain.obeys_no_download() else
+                    "Install FlashInfer 0.6.8 or later, which obeys --offline, and pass --offline.")
+        out = {"offline": offline.is_offline(), "outbound": outbound}
+        out.update(load_policy.report(folder, bool(getattr(args, "trust_remote_code", False))))
+        return out
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("auto-config: loading report not built: %s: %s", type(exc).__name__, exc)
+        return None
+
+
 def _read_config_json(model: str, revision: str | None = None) -> Optional[dict]:
     """The checkpoint's raw ``config.json``, or ``None`` when it cannot be read.
 
@@ -8073,9 +8447,11 @@ def _read_config_json(model: str, revision: str | None = None) -> Optional[dict]
             path = os.path.join(model, "config.json")
         else:
             from huggingface_hub import hf_hub_download
+            from tnd import offline as _offline
 
             path = hf_hub_download(
                 repo_id=model, filename="config.json", revision=revision,
+                **_offline.hub_kwargs(),
             )
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
@@ -8470,8 +8846,8 @@ DENSE_HOST_TIER_DEFAULT = False
 
 #: The reason `default_kv_host_tier` logs for a dense cache whose model keeps state-checkpoint planes and gets the
 #: tier with no flag. At c128 the running sessions' KV alone (128 x 21,654 tokens, about 2.7M) is larger than the
-#: device pool (2.26M tokens), so a returning turn finds its checkpoint only in host RAM (1x H200, Qwen3.6, run
-#: 31 % of returning turns hit at c128). The 64-session crash of, the reason the
+#: device pool (2.26M tokens), so a returning turn finds its checkpoint only in host RAM (1x H200, Qwen3.6, 2026-12-16:
+#: 31 % of returning turns hit at c128). The 64-session crash of 2026-11-22, the reason the
 #: dense default stayed off, reads in its log as the GPU running out of memory: 21 steps in 88 s found 1.69 MiB free,
 #: then a 24-row GEMM failed with `CUBLAS_STATUS_EXECUTION_FAILED`. The KV growth had left the 0.14 GiB probe floor
 #: for a serving step measured at 1.47 GiB; `kv_growth.Grower.attach_budget` now prices every rung with that step
@@ -9789,6 +10165,16 @@ def main(argv: list[str] | None = None) -> None:
         os.environ.update(qix.env)
     _ACR_ARGV = list(argv)
     args = build_arg_parser().parse_args(argv)
+    # The offline switch and the pickle opt-in go into the environment first, before any
+    # config read below and before tnd-serve or a rank is started, so every process
+    # inherits them (tnd.offline, tnd.load_policy). Unset, neither line does anything.
+    # `apply` also runs for the variable-only spellings: it rewrites both variables to "1"
+    # so the Hugging Face libraries and tnd-serve read the switch the way tnd.offline does.
+    from tnd import offline as _offline
+    _offline.apply(args.offline)
+    if args.allow_pickle_weights:
+        from tnd import load_policy as _load_policy
+        os.environ[_load_policy.ALLOW_PICKLE_ENV] = "1"
     # A bad TND_ASYNC_SPEC stops the start here, before torch and the model load.
     try:
         async_spec_value(os.environ)

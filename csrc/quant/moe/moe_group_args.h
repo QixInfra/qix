@@ -7,7 +7,10 @@
 // Layouts (the Hopper grouped expert GEMM, csrc/quant/moe/moe_gemm_sm90.cu):
 //   x        [R, K]                 activations, rows sorted by expert
 //   offsets  [E + 1]                expert e owns rows offsets[e] .. offsets[e+1]
-//   w        [E, N, K]              weights, `weight_bits` per value, K contiguous
+//   w        [E, w_rows, w_k]       weights, `weight_bits` per value, K contiguous. The stored
+//                                  extents: w_rows <= N and w_k <= K. The kernel's N and K are
+//                                  padded to its tile; the stored weights are not (TMA reads
+//                                  zeros past them)
 //   scale    [E, N*K/group]         one byte per `group` values of K; the sm_90 kernel
 //                                  reads them in 64 x 128 fold blocks, the offset is the same
 //   out      [R, N]                 output rows in the same order as x
@@ -37,16 +40,21 @@ struct GroupView {
 // `x_row` is x's row length in elements; -1 (the default) means K. It differs
 // from K when the weights are padded to the kernel's K granularity and x is not
 // (the sm_90 MXFP4 path: K = 2944, x_row = 2880 for gpt-oss).
+// `w_rows` and `w_k` are the stored weight's rows and K values per expert; -1 (the
+// default) means N and K. They set the weight offset only: the scales are stored
+// at the padded N and K (gpt-oss's down stack: N = K = 2944, w_rows = w_k = 2880).
 TND_MOE_HD inline GroupView group_view(const int64_t* offsets, int e, int64_t N,
                                        int64_t K, int weight_bits, int group,
-                                       int64_t x_row = -1) {
+                                       int64_t x_row = -1, int64_t w_rows = -1,
+                                       int64_t w_k = -1) {
   GroupView v;
   const int64_t begin = offsets[e];
   const int64_t end = offsets[e + 1];
   v.rows = end > begin ? end - begin : 0;
   v.x_elem = begin * (x_row < 0 ? K : x_row);
   v.out_elem = begin * N;
-  v.w_byte = static_cast<int64_t>(e) * N * K * weight_bits / 8;
+  v.w_byte = static_cast<int64_t>(e) * (w_rows < 0 ? N : w_rows) * (w_k < 0 ? K : w_k) *
+             weight_bits / 8;
   v.scale_elem = static_cast<int64_t>(e) * (K / group) * N;
   return v;
 }

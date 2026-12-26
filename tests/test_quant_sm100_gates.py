@@ -195,7 +195,7 @@ class KernelSourceTest(unittest.TestCase):
             self.assertNotIn("#include <torch", code)
 
     def test_the_tu_builds_from_the_shared_header(self):
-        """One source per kernel ( D1)
+        """One source per kernel ( D1):
         the TU instantiates fp8_tma::Fp8GemmTma and defines no epilogue of its
         own."""
         self.assertIn('#include "csrc/quant/fp8_gemm_tma.cuh"', self.code)

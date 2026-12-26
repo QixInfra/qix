@@ -1,0 +1,1 @@
+text <tool_call>{"name": "a", "arguments": {"s": "</tool_call>

@@ -8,6 +8,9 @@
 
 #include <fcntl.h>
 #include <signal.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -568,6 +571,88 @@ TEST(ServeAutoConfig, FactsReadNestedTextConfig) {
   EXPECT_EQ(f.model_type, "deepseek_v41");
 }
 
+// With the offline switch on, a config.json the cache lacks is not fetched. A `curl`
+// placed first on PATH would leave a marker if it ran; the source names the file instead.
+TEST(ServeAutoConfig, OfflineSwitchNeverRunsCurlAndNamesTheMissingFile) {
+  const fs::path root = fs::temp_directory_path() / ("tnd_offline_" + std::to_string(::getpid()));
+  fs::create_directories(root / "bin");
+  fs::create_directories(root / "hub");
+  {
+    std::ofstream curl(root / "bin" / "curl");
+    curl << "#!/bin/sh\ntouch '" << (root / "curl_ran").string() << "'\nexit 22\n";
+  }
+  fs::permissions(root / "bin" / "curl", fs::perms::owner_all);
+  const std::string old_path = std::getenv("PATH") ? std::getenv("PATH") : "";
+  const auto saved = [](const char *n) { const char *v = std::getenv(n); return v ? std::optional<std::string>(v) : std::nullopt; };
+  const std::vector<const char *> names = {"HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_HUB_DISABLE_TELEMETRY",
+                                           "HF_HUB_CACHE", "HF_ENDPOINT"};
+  std::map<std::string, std::optional<std::string>> before;
+  for (const char *n : names) before[n] = saved(n);
+  ::setenv("PATH", ((root / "bin").string() + ":" + old_path).c_str(), 1);
+  ::setenv("HF_HUB_CACHE", (root / "hub").string().c_str(), 1);
+  ::setenv("HF_ENDPOINT", "http://127.0.0.1:9", 1);  // the discard port: a fetch could not leave the host
+  for (const char *n : {"HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"}) ::unsetenv(n);
+
+  // The switch off: the fetch is attempted (the fake curl runs), so the marker proves the probe works.
+  EXPECT_FALSE(apply_offline_flag({"--model", "org/absent"}));
+  EXPECT_FALSE(read_model_config("org/absent", "").config.has_value());
+  EXPECT_TRUE(fs::exists(root / "curl_ran"));
+  fs::remove(root / "curl_ran");
+
+  // `--offline` after `--` belongs to another program; before it, it turns the switch on.
+  EXPECT_FALSE(apply_offline_flag({"--model", "org/absent", "--", "--offline"}));
+  EXPECT_TRUE(apply_offline_flag({"--model", "org/absent", "--offline"}));
+  EXPECT_STREQ(std::getenv("HF_HUB_OFFLINE"), "1");
+  EXPECT_STREQ(std::getenv("TRANSFORMERS_OFFLINE"), "1");
+  const auto off = read_model_config("org/absent", "");
+  EXPECT_FALSE(off.config.has_value());
+  EXPECT_FALSE(fs::exists(root / "curl_ran"));
+  EXPECT_NE(off.source.find("models--org--absent"), std::string::npos) << off.source;
+  EXPECT_NE(off.source.find("config.json"), std::string::npos) << off.source;
+  EXPECT_NE(off.source.find("--offline"), std::string::npos) << off.source;
+
+  // The older spelling alone is the same switch.
+  ::unsetenv("HF_HUB_OFFLINE");
+  EXPECT_TRUE(offline_requested());
+  EXPECT_FALSE(read_model_config("org/absent", "").config.has_value());
+  EXPECT_FALSE(fs::exists(root / "curl_ran"));
+
+  // Every value Python and huggingface_hub read as true is true here too, in any letter case.
+  for (const char *value : {"True", "TRUE", "true", "Yes", "yes", "On", "ON", "on", " 1 "}) {
+    ::unsetenv("TRANSFORMERS_OFFLINE");
+    ::setenv("HF_HUB_OFFLINE", value, 1);
+    EXPECT_TRUE(offline_requested()) << value;
+    EXPECT_FALSE(read_model_config("org/absent", "").config.has_value()) << value;
+    EXPECT_FALSE(fs::exists(root / "curl_ran")) << value;
+    // ... and the launcher rewrites it to the one spelling every reader agrees on.
+    EXPECT_TRUE(apply_offline_flag({"--model", "org/absent"})) << value;
+    EXPECT_STREQ(std::getenv("HF_HUB_OFFLINE"), "1") << value;
+    EXPECT_STREQ(std::getenv("TRANSFORMERS_OFFLINE"), "1") << value;
+  }
+  // HF_HUB_OFFLINE=0 with TRANSFORMERS_OFFLINE=1: huggingface_hub alone would stay online
+  // (its HF_HUB_OFFLINE hides the other name). Here it is on, and both become "1".
+  ::setenv("HF_HUB_OFFLINE", "0", 1);
+  ::setenv("TRANSFORMERS_OFFLINE", "1", 1);
+  EXPECT_TRUE(apply_offline_flag({"--model", "org/absent"}));
+  EXPECT_STREQ(std::getenv("HF_HUB_OFFLINE"), "1");
+  EXPECT_FALSE(read_model_config("org/absent", "").config.has_value());
+  EXPECT_FALSE(fs::exists(root / "curl_ran"));
+  // Values that are not true leave the switch off and write nothing.
+  for (const char *value : {"0", "false", "no", "off", "", "2"}) {
+    ::setenv("HF_HUB_OFFLINE", value, 1);
+    ::setenv("TRANSFORMERS_OFFLINE", value, 1);
+    EXPECT_FALSE(apply_offline_flag({"--model", "org/absent"})) << value;
+    EXPECT_STREQ(std::getenv("HF_HUB_OFFLINE"), value) << value;
+  }
+
+  ::setenv("PATH", old_path.c_str(), 1);
+  for (const auto &[n, v] : before) {
+    if (v) ::setenv(n.c_str(), v->c_str(), 1);
+    else ::unsetenv(n.c_str());
+  }
+  fs::remove_all(root);
+}
+
 TEST(ServeAutoConfig, LocalDirectoryAndHubCache) {
   const fs::path root = fs::temp_directory_path() / ("tnd_cfg_" + std::to_string(::getpid()));
   fs::create_directories(root / "local");
@@ -1092,6 +1177,48 @@ TEST_F(ServeAutoBinary, AnEpLaunchPassesTheRouteKeyAndStopsEveryChild) {
   EXPECT_EQ(wait_exit(40), kExitOk);
   for (const char *f : {"router.pid", "rank_18000.pid", "rank_18001.pid"})
     EXPECT_TRUE(gone(f)) << f << " is still running after a clean stop";
+}
+
+// tnd-serve killed with SIGKILL runs no stop_all. Each child leads
+// its own process group, so nothing else reaches it: before
+// PR_SET_PDEATHSIG the router kept its port and each rank its GPU memory. The
+// kernel now sends each child SIGTERM when tnd-serve dies. Linux only: macOS
+// has no such call, and tnd-serve ships for Linux.
+TEST_F(ServeAutoBinary, AKilledLauncherTakesItsRouterAndRanksWithIt) {
+#ifndef __linux__
+  GTEST_SKIP() << "PR_SET_PDEATHSIG is Linux only";
+#else
+  // The orphans come to this process, which can then see each one end.
+  ASSERT_EQ(::prctl(PR_SET_CHILD_SUBREAPER, 1), 0);
+  start({"--layout", "ep", "--group-size", "2", "--", "--model", "m"}, "0,1");
+  wait_files(3);
+  const std::vector<std::string> files = {"router.pid", "rank_18000.pid", "rank_18001.pid"};
+  std::vector<pid_t> pids;
+  for (const auto &f : files) {
+    for (int i = 0; i < 50 && lines(f).empty(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    ASSERT_FALSE(lines(f).empty()) << f;
+    pids.push_back(std::stoi(lines(f)[0]));
+    ASSERT_EQ(::kill(pids.back(), 0), 0) << f << " is not running before the kill";
+  }
+  ::kill(pid_, SIGKILL);
+  EXPECT_EQ(wait_exit(10), 128 + SIGKILL);
+  std::vector<bool> ended(pids.size(), false);
+  for (int i = 0; i < 100 && std::count(ended.begin(), ended.end(), false) > 0; ++i) {
+    for (size_t k = 0; k < pids.size(); ++k) {
+      if (ended[k]) continue;
+      int status = 0;
+      const pid_t r = ::waitpid(pids[k], &status, WNOHANG);
+      ended[k] = r == pids[k] || (r < 0 && ::kill(pids[k], 0) != 0 && errno == ESRCH);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  for (size_t k = 0; k < pids.size(); ++k) {
+    EXPECT_TRUE(ended[k]) << files[k] << " outlived a killed tnd-serve by 10 s";
+    if (!ended[k]) ::kill(-pids[k], SIGKILL);
+  }
+  ::prctl(PR_SET_CHILD_SUBREAPER, 0);
+#endif
 }
 
 TEST_F(ServeAutoBinary, AReplicasLaunchPassesTheRouteKeyWithGroupSizeOne) {
@@ -2463,4 +2590,116 @@ TEST_F(ServeAutoBinary, AnOperatorTpSizeStartsEveryRankAndRankZeroTakesThePort) 
 TEST_F(ServeAutoBinary, ADeadTpRankEndsTheLaunchWith9) {
   start({"--layout", "tp", "--group-size", "2", "--", "--model", "m", "--port", "8000"}, "0,1", "18001");
   EXPECT_EQ(wait_exit(40), kExitDied);
+}
+
+// ---- the small-card plan table ---------------------------------------------------------------------
+//
+// tests/fixtures/small_card_plan/ holds one table of small model x small card (table.tsv), the cards
+// (cards.tsv) and the models' public config.json (models.json). These tests check the launcher's side of
+// it on a CPU box: the --assume-node families carry the name, compute capability and memory cards.tsv
+// records, and the pre-load fit check gives each row the verdict its `launcher` column names. A row marked
+// `wrongly-fits` is a known finding (the launcher accepts a start that a run of ours showed cannot work):
+// the launcher is not held to that answer, so a fix that makes it refuse does not fail here.
+// tests/test_small_card_plan_table.py checks the `runtime` column, the KV pool priced after the weights
+// load, and runs the server's auto-config for every cell.
+
+namespace {
+
+fs::path small_card_dir() {
+  // TND_SERVE_PROFILE_SOURCE_DIR is <source>/csrc/serve_auto/profiles, so the fixtures are three folders up.
+  return fs::path(TND_SERVE_PROFILE_SOURCE_DIR).parent_path().parent_path().parent_path() / "tests" / "fixtures" /
+         "small_card_plan";
+}
+
+// The rows of a tab-separated file as column -> value. Lines starting with '#' are comments; the first
+// other line names the columns.
+std::vector<std::map<std::string, std::string>> read_tsv(const fs::path &path) {
+  std::vector<std::map<std::string, std::string>> rows;
+  std::ifstream in(path);
+  EXPECT_TRUE(in.good()) << path;
+  std::vector<std::string> columns;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.empty() || line[0] == '#') continue;
+    std::vector<std::string> cells;
+    size_t at = 0;
+    for (;;) {
+      const size_t tab = line.find('\t', at);
+      cells.push_back(line.substr(at, tab == std::string::npos ? tab : tab - at));
+      if (tab == std::string::npos) break;
+      at = tab + 1;
+    }
+    if (columns.empty()) {
+      columns = cells;
+      continue;
+    }
+    EXPECT_EQ(cells.size(), columns.size()) << path << ": " << line;
+    std::map<std::string, std::string> row;
+    for (size_t i = 0; i < columns.size() && i < cells.size(); ++i) row[columns[i]] = cells[i];
+    rows.push_back(std::move(row));
+  }
+  return rows;
+}
+
+}  // namespace
+
+TEST(ServeAutoSmallCards, TheCardTableMatchesTheAssumedNodes) {
+  const auto cards = read_tsv(small_card_dir() / "cards.tsv");
+  ASSERT_GE(cards.size(), 7u);
+  for (auto card : cards) {
+    const NodeProbe n = assumed(card["card"] + "x1");
+    ASSERT_EQ(n.gpu_count(), 1) << card["card"];
+    EXPECT_EQ(n.gpus[0].memory_bytes, std::stoull(card["nvidia_smi_mib"]) << 20) << card["card"];
+    EXPECT_EQ(n.gpus[0].name, card["gpu_name"]) << card["card"];
+    EXPECT_EQ(std::to_string(n.gpus[0].cc_major) + "." + std::to_string(n.gpus[0].cc_minor), card["compute"])
+        << card["card"];
+    EXPECT_EQ(n.gpu_family(), "other") << card["card"];
+  }
+  // The two cards the table added: the measured totals of 2026-12-20 and 2026-12-18.
+  EXPECT_EQ(assumed("rtx5070x1").gpus[0].name, "NVIDIA GeForce RTX 5070");
+  EXPECT_EQ(assumed("rtx5070x1").gpus[0].memory_bytes, 12227ull << 20);
+  const NodeProbe two = assumed("rtx5070tix2");  // a family name that ends in a letter before the 'x'
+  ASSERT_EQ(two.gpu_count(), 2);
+  EXPECT_EQ(two.gpus[0].name, "NVIDIA GeForce RTX 5070 Ti");
+  EXPECT_EQ(two.gpus[0].memory_bytes, 16303ull << 20);
+}
+
+TEST(ServeAutoSmallCards, EveryRowGetsItsLauncherVerdict) {
+  std::ifstream models_in(small_card_dir() / "models.json");
+  ASSERT_TRUE(models_in.good());
+  const json models = json::parse(models_in);
+  const auto rows = read_tsv(small_card_dir() / "table.tsv");
+  ASSERT_GE(rows.size(), 80u);
+  int refused = 0;
+  int findings = 0;
+  for (auto row : rows) {
+    const std::string cell = row["model"] + " on " + row["card"];
+    ASSERT_TRUE(models.contains(row["model"])) << cell;
+    const std::string &want = row["launcher"];
+    ASSERT_TRUE(want == "fits" || want == "refuse" || want == "wrongly-fits") << cell;
+    const ModelFacts f = facts(models[row["model"]], row["model"]);
+    ASSERT_GT(f.approx_weight_bytes, 0u) << cell;
+    const auto plan = resolve_plan(profiles(), assumed(row["card"] + "x1"), f);
+    EXPECT_EQ(plan.profile, "dense-one-gpu") << cell;
+    EXPECT_EQ(plan.layout, "single") << cell;
+    const FitCheck fit = check_fit(assumed(row["card"] + "x1").gpus[0], f);
+    ASSERT_TRUE(fit.known) << cell;
+    const std::string numbers = " (the fit check needs " + std::to_string(fit.need / 1e9) + " GB of the card's " +
+                                std::to_string(fit.gpu_memory / 1e9) + " GB)";
+    if (row["launcher"] == "refuse") {
+      ++refused;
+      EXPECT_TRUE(plan.refusal.has_value()) << cell << ": the table says refuse, the launcher accepts" << numbers;
+      if (plan.refusal) EXPECT_TRUE(has(plan.refusal, "does not fit one ")) << cell << ": " << *plan.refusal;
+    } else if (row["launcher"] == "wrongly-fits") {
+      // A known finding, not an expected result: either answer passes. The Python test holds the list.
+      ++findings;
+      std::cout << "known finding: " << cell << " is " << (plan.refusal ? "refused" : "accepted")
+                << " by the launcher" << numbers << "; the table says the start cannot work (" << row["source"]
+                << ")\n";
+    } else {
+      EXPECT_FALSE(plan.refusal.has_value()) << cell << ": the table says fits, the launcher refuses" << numbers;
+    }
+  }
+  EXPECT_LE(findings, 1);  // Qwen3-14B on one RTX 5090. A new one is a decision: see the Python test.
+  EXPECT_GE(refused, 10);  // 7B, 8B and 14B models on 12 and 16 GB; 14B on 24 GB
 }

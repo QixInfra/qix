@@ -50,9 +50,11 @@ class _BudgetRig(unittest.TestCase):
 
     U = MIB      # as MeasuredMarginTest: 1 U buys 512 blocks of 2 KiB
 
-    def make(self, free, env=None, keep=False, cached=0, no_price_floor="half"):
+    def make(self, free, env=None, keep=False, cached=0, no_price_floor="half", load_room=0):
         """``cached``: allocator cache a release does not return (graph pools).
-        ``no_price_floor``: the floor while no step price exists (`Grower.attach`)."""
+        ``no_price_floor``: the floor while no step price exists (`Grower.attach`).
+        ``load_room``: the warm-up's kernel loads (`Grower.measured_kernel_loads`); with it
+        the allocator cap goes to ``st.caps_bytes`` (a fake torch reserving ``st.reserved``)."""
         lib = FakeLib()
         sp = kg.KvSpace(capacity=16384, blocks=1024, device="cpu", lib=lib)
         sp.tensor((2, 16384, 1024), 1, torch.uint8)
@@ -74,6 +76,15 @@ class _BudgetRig(unittest.TestCase):
         g = kg.Grower(sp, p, 0.9375, set_blocks=lambda n: setattr(st, "blocks", n), mem=mem,
                       block_size=128)
         b = FakeBudget()
+        st.reserved, st.caps_bytes = 40 * MIB, []
+        if load_room:
+            g.measured_kernel_loads(load_room)
+
+            def limit(free_now, total, room):
+                cap = kg.allocator_cap_bytes(free_now, st.reserved, room)
+                st.caps_bytes.append(cap)
+                return cap
+            g.limit = limit
         with mock.patch.dict(os.environ, env or {}, clear=False):
             g.attach(grow, st.caps.append, keep_util_share=keep, why="test", budget=b,
                      no_price_floor=no_price_floor)
@@ -193,6 +204,87 @@ class KnifeEdgeTest(_BudgetRig):
         self.assertEqual(b.rooms[-1][0], room0 - U // 8)
 
 
+class KernelLoadRoomTest(_BudgetRig):
+    """1x H100, gpt-oss-120b (2026-12-21): the demand growth left the floor rung
+    exactly, the step's transients then sat in torch's cache, the node read 81,077 of about
+    81,080 MiB used, and a cuBLAS kernel that loads outside the allocator failed
+    (``CUBLAS_STATUS_EXECUTION_FAILED``). With the warm-up's kernel loads measured, the
+    growth, the engine's room and the allocator's cache all leave that room free."""
+
+    def test_after_a_growth_to_the_floor_the_kernel_load_room_stays_free_device_memory(self):
+        """Fails before the fix: no kernel-load room exists, the growth stops at the floor
+        rung, and a cache free to take every byte the driver gives leaves none."""
+        U = self.U
+        L = U // 2
+        g, sp, st, b = self.make(free=20 * U, load_room=L)
+        b.want = 1 << 20                          # the KV outgrew the room: grow to the floor
+        g.tick()
+        floor = b.ladder[0][1]
+        head = b.rooms[-1][0]
+        self.assertGreaterEqual(head, floor, "the floor rung still fits")
+        self.assertLessEqual(head + L, st.free, "the engine never sizes a step into the room")
+        # torch's cache takes all it can: up to its cap, never more than the driver has
+        taken = max(0, min(st.caps_bytes[-1] - st.reserved, st.free))
+        self.assertGreaterEqual(st.free - taken, L, "a kernel load finds its room free")
+
+    def test_a_first_map_that_left_too_little_cuts_the_room_not_the_prompt_step(self):
+        """The pool never shrinks: with less free than ``keep`` plus the room at settle, the
+        room gives way, so the allocator cap never fails a step that fitted before."""
+        U = self.U
+        g, sp, st, b = self.make(free=6 * U + U // 4, load_room=2 * U)
+        self.assertEqual(g.load_room, max(0, st.free - g.keep))
+        self.assertLess(g.load_room, 2 * U)
+        self.assertGreaterEqual(st.caps_bytes[-1] - st.reserved, g.keep,
+                                "the capped allocator still gets one prompt step")
+
+    def test_the_crash_report_names_sync_memory_and_counters_and_never_raises(self):
+        """`crash_memory_report`, which `serve._record_forward_crash` logs after a failed
+        forward: a sticky fault makes synchronize raise and free memory unreadable; the line
+        says so and returns."""
+        cuda = torch.cuda
+        fault = RuntimeError("CUDA error: an illegal memory access was encountered")
+        with mock.patch.object(cuda, "is_available", return_value=True), \
+                mock.patch.object(cuda, "synchronize", side_effect=fault), \
+                mock.patch.object(cuda, "mem_get_info", return_value=(3 * MIB, 81080 * MIB)), \
+                mock.patch.object(cuda, "memory_reserved", return_value=10240 * MIB), \
+                mock.patch.object(cuda, "memory_allocated", return_value=9216 * MIB):
+            line = kg.crash_memory_report("cuda:0")
+            self.assertIn("synchronize raised RuntimeError: CUDA error: an illegal memory", line)
+            self.assertIn("free 3 MiB of 81080 MiB", line)
+            self.assertIn("torch reserved 10240 MiB, allocated 9216 MiB", line)
+            with mock.patch.object(cuda, "mem_get_info", side_effect=fault):
+                line = kg.crash_memory_report("cuda:0", grower=object())
+            self.assertIn("free memory unreadable (RuntimeError", line)
+            self.assertIn("KV growth state unreadable", line)
+        with mock.patch.object(cuda, "is_available", return_value=True), \
+                mock.patch.object(cuda, "synchronize", return_value=None), \
+                mock.patch.object(cuda, "mem_get_info", return_value=(3 * MIB, 81080 * MIB)), \
+                mock.patch.object(cuda, "memory_reserved", return_value=0), \
+                mock.patch.object(cuda, "memory_allocated", return_value=0):
+            self.assertIn("synchronize returned", kg.crash_memory_report("cuda:0"))
+        self.assertIn("not a CUDA device", kg.crash_memory_report("cpu"))
+
+    def test_the_allocator_limit_takes_an_unindexed_cuda_device(self):
+        """Two starts of gpt-oss on 1x H100 died (2026-12-22). The reason:
+        the KV space keeps ``torch.device("cuda")``, and ``set_per_process_memory_fraction``
+        raised ``ValueError ... but got:cuda``. torch's own index check runs here on CPU."""
+        from torch.cuda import _utils as cuda_utils
+        cuda = torch.cuda
+        seen = []
+
+        def fraction(frac, device):
+            seen.append((frac, cuda_utils._get_device_index(device)))  # torch's strict check
+
+        for dev, index in ((torch.device("cuda"), 3), ("cuda", 3), ("cuda:1", 1)):
+            seen.clear()
+            with mock.patch.object(cuda, "current_device", return_value=3), \
+                    mock.patch.object(cuda, "memory_reserved", return_value=40 * MIB), \
+                    mock.patch.object(cuda, "set_per_process_memory_fraction", fraction):
+                cap = kg.allocator_limit(dev)(20 * MIB, 100 * MIB, 10 * MIB)
+            self.assertEqual(cap, 50 * MIB)
+            self.assertEqual(seen, [(0.5, index)])
+
+
 class KeptShareBudgetTest(_BudgetRig):
     """Under expert or tensor parallelism (and with
     an operator's ``--gpu-memory-utilization``) the pool keeps the GPU share outside
@@ -248,6 +340,28 @@ class KeptShareBudgetTest(_BudgetRig):
         self.assertEqual(b.rooms[-1][0], 6 * U)
         self.assertGreaterEqual(b.rooms[-1][0], b.ladder[-1][1], "the top rung fits")
 
+
+    def test_the_first_map_keeps_the_blocks_the_serve_steps_measure(self):
+        """Qwen3-4B on one 12 GB RTX 5070, cold start (2026-12-20): the pool was priced
+        from free memory at 693 blocks, already net of the 1.52 GiB captures' price, and
+        holding the price back again left 1 block. The serving steps (a 1,024-token
+        prompt, 13 decode rows) need 64 + 13 blocks, so the first map keeps those."""
+        from tnd import memory_probe as mp
+        block = 16 * 147456                          # 16 tokens x 147,456 B/token
+        setup = int(1.52 * 2**30)
+        need = mp.serve_step_blocks(1024, 13, 16)
+        self.assertEqual(need, 64 + 13)
+        self.assertEqual(mp.serve_step_blocks(1024, 13, 16, pairs=True), 64 + 13)
+        self.assertEqual(kg.first_map_blocks(693, setup, block, True), 1, "the bug: 1 block")
+        self.assertEqual(kg.first_map_blocks(693, setup, block, True, min_blocks=need), need)
+        warm = kg.first_map_blocks(917, setup, block, True)
+        self.assertGreater(warm, need)
+        self.assertEqual(kg.first_map_blocks(917, setup, block, True, min_blocks=need), warm,
+                         "the warm start's count already covers the steps")
+        self.assertEqual(kg.first_map_blocks(40, setup, block, True, min_blocks=need), 40,
+                         "never more than the probe priced")
+        self.assertEqual(kg.first_map_blocks(693, setup, block, False, min_blocks=need), 693)
+        mp.serve_steps(1024, 13, 16, 1016, 1000, 2048, need)   # runs on that pool, no raise
     def test_a_growth_never_maps_into_the_kept_share(self):
         """Boundary: the engine asks for far more than the margin; the pool stops at the
         floor rung above the share, not at the floor rung alone."""
@@ -333,7 +447,7 @@ class PricedFloorTest(_BudgetRig):
         self.assertIsNone(g2.set_step_price(lambda p: p * 0.001))
 
     def test_a_hybrid_model_keeps_its_top_rung_where_the_top_rung_has_no_price(self):
-        """ (1x H200, Qwen3.6): the table had no price at 8,192 rows, so the
+        """1x H200, Qwen3.6 (2026-12-16): the table had no price at 8,192 rows, so the
         floor fell to half and growth cut every later chunk to 4,096. ``no_price_floor="top"``
         (a hybrid linear-attention model) keeps the top rung; ``"half"`` keeps today's floor."""
         pool = 400 * MIB
@@ -361,6 +475,71 @@ class PricedFloorTest(_BudgetRig):
             self.assertEqual((b.floor, g.floor_rows), (2048, 2048))
         with self.assertRaises(ValueError):
             self.make(free=20 * self.U, no_price_floor="quarter")
+
+
+# --- under a kept share, a pool raised to its floor reaches the floor -----------
+# Qwen3-4B on one 12 GB RTX 5070 with --gpu-memory-utilization 0.85 (2026-12-20): the start
+# announced "raised to the floor of 512", mapped 248 blocks before the captures, and the kept
+# share outside util 0.85 stopped `Grower.settle` there with 1.39 GiB free. Same rig as above:
+# 128 MiB card, util 0.9375 (an 8 MiB share), a 6 MiB prompt step, 512 blocks a MiB.
+
+
+def _floor_grower(free, floor_blocks, util=0.9375):
+    sp = kg.KvSpace(capacity=16384, blocks=1024, device="cpu", lib=FakeLib())
+    sp.tensor((2, 16384, 1024), 1, torch.uint8)
+    st = types.SimpleNamespace(free=free, engine_blocks=1024, grown=[])
+
+    def mem(release):
+        return st.free, 128 * MIB, 0
+
+    def grow(n):
+        st.grown.append(n)
+        st.free -= (n - st.engine_blocks) * 2 * 1024
+        st.engine_blocks = n
+        return True
+    g = kg.Grower(sp, probe(rows=4096, b1=1536, reserve=6 * MIB), util,
+                  set_blocks=lambda n: None, mem=mem, block_size=128)
+    g.floor_blocks = floor_blocks
+    g.attach(grow, None, keep_util_share=True, why="test")
+    return g, sp, st
+
+
+class FloorContractTest(unittest.TestCase):
+
+    def test_floor_util_is_the_budget_that_pays_for_the_floor(self):
+        # the RTX 5070 c3 numbers, rounded: 11.59 GiB card, 9.3 used, 0.72 reserves, 1.125 floor
+        gib = 1 << 30
+        need = kg.floor_util(int(11.59 * gib), int(9.3 * gib), int(0.72 * gib), int(1.125 * gib))
+        self.assertAlmostEqual(need, (9.3 + 0.72 + 1.125) / 11.59, places=6)
+        self.assertGreater(need, 0.85, "util 0.85 does not pay for the floor")
+        self.assertGreater(kg.floor_util(10, 6, 3, 2), 1.0, "a card that cannot hold it: > 1")
+
+    def test_floor_contract_bytes_is_what_is_owed_within_free_beyond_one_step(self):
+        self.assertEqual(kg.floor_contract_bytes(2 * MIB, 10 * MIB, 6 * MIB), 2 * MIB)
+        self.assertEqual(kg.floor_contract_bytes(9 * MIB, 10 * MIB, 6 * MIB), 4 * MIB, "free caps it")
+        self.assertEqual(kg.floor_contract_bytes(2 * MIB, 5 * MIB, 6 * MIB), 0, "no room past one step")
+        self.assertEqual(kg.floor_contract_bytes(0, 10 * MIB, 6 * MIB), 0, "nothing owed")
+
+    def test_settle_maps_up_to_the_floor_past_a_kept_share(self):
+        # 10 U free: the 8 U share plus the 6 U step leave nothing to grow into
+        _, sp, _ = _floor_grower(10 * MIB, floor_blocks=0)
+        self.assertEqual(sp.blocks, 1024, "no floor announced: the share holds the pool")
+        _, sp, st = _floor_grower(10 * MIB, floor_blocks=2048)
+        self.assertEqual(sp.blocks, 2048, "the floor's 2 U are free beyond one step: mapped")
+        self.assertGreaterEqual(st.free, 6 * MIB, "one prompt step stays free")
+
+    def test_the_floor_takes_only_memory_free_beyond_one_step(self):
+        _, sp, st = _floor_grower(10 * MIB, floor_blocks=1024 + 10 * 512)
+        self.assertEqual(sp.blocks, 1024 + 4 * 512, "10 U free - 6 U step = 4 U of the 10 owed")
+        self.assertEqual(st.free, 6 * MIB)
+
+    def test_a_capture_is_not_offered_the_floors_memory(self):
+        g, sp, _ = _floor_grower(10 * MIB, floor_blocks=2048)
+        # after the settle: 8 U free, under the 8 U share and the 6 U step
+        self.assertLess(g.capture_room(8 * MIB, 0, 128 * MIB), 0)
+        g.floor_blocks = 4096       # still owed: the capture room ignores it
+        self.assertEqual(g.capture_room(8 * MIB, 0, 128 * MIB),
+                         kg.growth_bytes(8 * MIB, 0, 128 * MIB, 0.9375, max(g.keep, g.transient)))
 
 
 if __name__ == "__main__":

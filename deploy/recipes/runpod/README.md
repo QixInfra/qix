@@ -1,16 +1,16 @@
 # qix on RunPod
 
-A RunPod pod runs the image `ghcr.io/iturintel/qix:0.1.4-cu12` on one GPU and serves the OpenAI API on port 8000.
+A RunPod pod runs the image `ghcr.io/iturainfra/qix:0.1.4-cu12` on one GPU and serves the OpenAI API on port 8000.
 [`qix-template.json`](qix-template.json) is the pod template. It uses the image's own entry point, so the
 container start command stays empty; every setting is an environment variable.
 
-The image is public, so the pod needs no registry credentials. This template has not been run on RunPod yet.
+The image is public, so the pod needs no registry credentials.
 
 ## Settings
 
 | Setting | Value | What it does |
 |---|---|---|
-| Container image | `ghcr.io/iturintel/qix:0.1.4-cu12` | the qix image, release 0.1.4 |
+| Container image | `ghcr.io/iturainfra/qix:0.1.4-cu12` | the qix image, release 0.1.4 |
 | Container start command | empty | the image's entry point starts `qix-serve` |
 | Expose HTTP ports | `8000` | the OpenAI API and `GET /health` |
 | Volume mount path | `/cache` | weights and qix's start-up cache survive a pod restart. The image runs as uid 1000, so the volume must be writable by that uid; if it is not, the container stops with exit 73 and says so |
@@ -30,24 +30,40 @@ B300 (see the [installation page](../../../docs/user/installation.md)).
 
 In the console: **Templates → New Template**, and copy the table above.
 
-**The REST commands below do not work today.** They and [`qix-template.json`](qix-template.json) target RunPod's
-REST API v1 (`rest.runpod.io`). RunPod retired v1 on 2026-11-15, and `rest.runpod.io` no longer resolves. These
-commands have not been ported to its current API. The console path above does not use this API, so the retired API
-does not affect it.
+The REST commands use RunPod's REST API v2 (`https://api.runpod.io/v2`). RunPod retired v1 (`rest.runpod.io`) on
+2026-11-15. [`qix-template.json`](qix-template.json) and the pod request below pass RunPod's published v2 schema
+(`https://api.runpod.io/v2/openapi.json`, checked 2026-12-16). Neither has been sent to RunPod yet. The key needs the
+`templates:write` and `pods:write` scopes.
 
 ```bash
+API=https://api.runpod.io/v2
+AUTH="Authorization: Bearer $RUNPOD_API_KEY"
+
 # 1. the template; the answer carries its id
-curl -s https://rest.runpod.io/v1/templates \
-  -H "Authorization: Bearer $RUNPOD_API_KEY" -H 'Content-Type: application/json' \
+curl -s $API/templates -H "$AUTH" -H 'Content-Type: application/json' \
   -d @deploy/recipes/runpod/qix-template.json
 
-# 2. a pod from it, on one L40S
-curl -s https://rest.runpod.io/v1/pods \
-  -H "Authorization: Bearer $RUNPOD_API_KEY" -H 'Content-Type: application/json' \
-  -d '{"name": "qix", "templateId": "<template id>", "gpuTypeIds": ["NVIDIA L40S"], "gpuCount": 1}'
+# 2. a pod from it, on one L40S. A v2 pod takes one GPU type; list the ids with: curl -s "$API/catalog/gpus" -H "$AUTH"
+#    minCudaVersion keeps the pod off hosts whose driver is older than the image's CUDA 12.9 needs.
+#    env merges per key with the template's, so this sets the model for this pod only.
+curl -s $API/pods -H "$AUTH" -H 'Content-Type: application/json' -d '{
+  "name": "qix", "templateId": "<template id>",
+  "gpu": {"id": "NVIDIA L40S", "count": 1, "minCudaVersion": "12.9"},
+  "env": {"QIX_MODEL": "Qwen/Qwen2.5-7B-Instruct"}
+}'
+
+# 3. its state: "status" goes PROVISIONING, STARTING, RUNNING
+curl -s $API/pods/<pod id> -H "$AUTH"
+
+# 4. remove it; this also deletes the template's persistent volume on that host
+curl -s -X DELETE $API/pods/<pod id> -H "$AUTH"
 ```
 
-To serve another model, change `QIX_MODEL` on the pod (**Edit Pod**), not in the template.
+v1 field names are refused: v2 answers 422 for an unknown field such as `imageName` or `volumeInGb`. The template has
+no `readme` field in v2. RunPod Spot (interruptible) pods have no v2 equivalent.
+
+To serve another model, set `QIX_MODEL` on the pod (the `env` of step 2, or **Edit Pod** in the console), not in the
+template.
 
 ## Reach the server
 

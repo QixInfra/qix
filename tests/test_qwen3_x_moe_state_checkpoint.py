@@ -29,6 +29,10 @@ copies the GPU path uses. Cases:
      are the priced bytes, and a round trip of an fp32 state errs by at most 2**-8 of its
      largest value.
 
+The last section covers the same model's dense layers in the checkpoint's block FP8
+(`qwen3_x_moe.DenseFp8Residency`): where the route is on, the W8A8 arithmetic of the joined
+layers, and the warm-up of every step row count outside a CUDA-graph capture.
+
 No transformers needed: the model is built from a plain config namespace.
 """
 
@@ -36,15 +40,18 @@ from __future__ import annotations
 
 import os
 import sys
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn as nn
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
 from tnd.kv_spec import PLANE_STATE_CHECKPOINT, plane_bytes, plane_kind  # noqa: E402
+from tnd.models import qwen3_x_moe as q3  # noqa: E402
 from tnd.models.qwen3_x_moe import (STATE_CHECKPOINTS_ENV, TndQwen3XMoeForCausalLM,  # noqa: E402
                                     hybrid_linear_cache_spec)
 
@@ -194,7 +201,7 @@ def test_plane_layout_matches_the_spec_lanes():
 def test_a_plane_holds_the_state_in_bf16_and_its_bytes_are_the_priced_bytes():
     """Case 8 ( lane WI-6). The planes object allocates exactly the bytes
     `state_checkpoint_plane_bytes` prices from the config alone, with the recurrent state in
-    `state_plane_dtype` (bf16) while the live store stays fp32. On Qwen3.6-35B-A3B the plane is
+    `state_plane_dtype` (bf16) while the live store of this fp32 model stays fp32. On Qwen3.6-35B-A3B the plane is
     32,931,840 B, 51.1 % of the 64,389,120 B an fp32 plane took."""
     from tnd.models.qwen3_x_moe import state_checkpoint_plane_bytes, state_plane_dtype
     config = SimpleNamespace(**CFG)
@@ -664,16 +671,20 @@ def test_dropping_missed_rows_filters_every_per_row_output_array():
     assert out["logprobs"].shape == (3, 2)
 
 
-def test_dropping_missed_rows_refuses_materialized_verify_outputs():
-    """A step whose verify outputs were materialized (`accepted_counts`) keeps full-length
-    positional rows, so dropping a missed row would misalign them: it refuses."""
+def test_dropping_missed_rows_filters_materialized_verify_outputs():
+    """A step whose verify outputs were materialized (`accepted_counts`) loses the missed
+    row there too, so the serve loop reads every kept row at its own index. Only the
+    on-device accept decision (`spec_accept`) still refuses."""
     import numpy as np
     from tnd.model_runner import GenerationModelRunner
     out = {"req_ids": np.array([1, 2], dtype=np.uint64),
            "tokens": np.array([10, 20], dtype=np.int32),
            "accepted_counts": np.array([1, 2], dtype=np.int32)}
-    with pytest.raises(RuntimeError, match="accepted_counts"):
-        GenerationModelRunner._drop_missed_rows(out, frozenset({2}))
+    res = GenerationModelRunner._drop_missed_rows(out, frozenset({2}))
+    assert res["req_ids"].tolist() == [1] and res["accepted_counts"].tolist() == [1]
+    with pytest.raises(RuntimeError, match="accept decision"):
+        GenerationModelRunner._drop_missed_rows(dict(out, spec_accept=np.ones(1)),
+                                                frozenset({2}))
 
 
 def test_a_server_that_will_not_wire_checkpoints_turns_them_off_before_the_runner(monkeypatch):
@@ -833,3 +844,368 @@ def test_a_state_plane_goes_to_the_host_and_back_with_its_tag_and_the_tier_copie
     assert bool((store.applied[:, 3] == 2 * BLOCK - 1).all())
     tier.close()
 
+
+
+def _conv_qkv_in_torch(mixed, conv_state, weight, row_of, cu_seqlens, read_idx, fresh, key_dim,
+                       head_k_dim, out_dtype):
+    """`tnd.kernels.gdn.conv_prompt.conv_prompt_qkv` in torch, one row at a time."""
+    from tnd.models.qwen3_x_moe import _l2norm
+    out = []
+    for r, (a, b) in enumerate(zip(cu_seqlens.tolist(), cu_seqlens.tolist()[1:])):
+        if a == b:
+            continue                            # a prompt graph's filler row
+        kept = conv_state[read_idx[r], :, 1:] if fresh[r] else conv_state.new_zeros(
+            conv_state.shape[1], conv_state.shape[2] - 1)
+        x = torch.cat([kept, mixed[a:b].t()], dim=1).unfold(1, conv_state.shape[2], 1)
+        out.append(torch.nn.functional.silu((x * weight[:, None, :]).sum(-1)).t())
+    x = torch.cat(out).to(out_dtype)
+    q, k = (_l2norm(p.reshape(len(x), -1, head_k_dim)).reshape(len(x), -1)
+            for p in (x[:, :key_dim], x[:, key_dim:2 * key_dim]))
+    return q, k, x[:, 2 * key_dim:].contiguous()
+
+
+def _conv_window_in_torch(mixed, conv_state, cu_seqlens, read_idx, write_idx, fresh):
+    """`tnd.kernels.gdn.conv_prompt.conv_prompt_window` in torch."""
+    K = conv_state.shape[2]
+    for r, (a, b) in enumerate(zip(cu_seqlens.tolist(), cu_seqlens.tolist()[1:])):
+        kept = conv_state[read_idx[r]] * (fresh[r] != 0)
+        conv_state[write_idx[r]] = torch.cat([kept, mixed[a:b].t()], dim=1)[:, -K:].clone()
+
+
+def _chunk_kernel_in_torch(q, k, v, g, beta, scale, initial_state, A_log, dt_bias,
+                           cu_seqlens=None, return_intermediate_states=False, **_):
+    """`tnd.kernels.gdn.chunk_gated_delta_rule` token by token in torch, with the raw gate
+    inputs and the normalised q and k the prompt path hands it. ``h`` lists every row's state
+    entering each 64-token chunk, rows in order."""
+    from tnd.models.qwen3_x_moe import DELTA_CHUNK
+    rep = v.shape[2] // q.shape[2]
+    q = q[0].float().repeat_interleave(rep, dim=1) * scale
+    k = k[0].float().repeat_interleave(rep, dim=1)
+    v, beta = v[0].float(), beta[0].float().sigmoid()
+    g = -A_log.float().exp() * torch.nn.functional.softplus(g[0].float() + dt_bias.float())
+    bounds = [0, q.shape[0]] if cu_seqlens is None else cu_seqlens.tolist()
+    out, last, h = torch.zeros_like(v), [], []
+    for r, (a, b) in enumerate(zip(bounds, bounds[1:])):
+        S = initial_state[r].clone()
+        for t in range(a, b):
+            if (t - a) % DELTA_CHUNK == 0:
+                h.append(S)
+            S = S * g[t].exp()[:, None, None]
+            delta = (v[t] - (S * k[t][..., None]).sum(-2)) * beta[t][:, None]
+            S = S + k[t][..., None] * delta[:, None, :]
+            out[t] = (S * q[t][..., None]).sum(-2)
+        last.append(S)
+    got = (out[None], torch.stack(last))
+    return got + (torch.stack(h)[None],) if return_intermediate_states else got
+
+
+@pytest.mark.parametrize("graph", [False, True])
+def test_a_state_saved_inside_a_prompt_row_equals_the_state_of_a_step_that_stops_there(
+        monkeypatch, graph):
+    """The scheduler names a plane and 128 tokens for a 150-token prompt row that continues a
+    state (``ckpt_edge_plane``, ``ckpt_edge_tokens``). The plane then holds what `copy_out`
+    saves after a step that ends at those 128 tokens, and the row beside it, which saves
+    nothing, changes no plane. ``graph``: the prompt graph's row layout (a filler row and a pad
+    row behind the real ones), filled in by `before_prompt_graph` as before a replay."""
+    import copy
+    import numpy as np
+    from tnd.models import qwen3_x_moe as mod
+
+    monkeypatch.setattr(mod, "_GDN_KERNELS", (_chunk_kernel_in_torch, None, None, None, None,
+                                               _conv_qkv_in_torch, _conv_window_in_torch))
+    monkeypatch.setattr(mod, "_GDN_KERNELS_ON_CPU", True)
+    # the one helper the eager plan takes from the Triton package, which has no macOS build
+    index = SimpleNamespace(prepare_chunk_indices=lambda cu, chunk: torch.tensor(
+        [[r, c] for r, n in enumerate((cu[1:] - cu[:-1]).tolist())
+         for c in range(-(-n // chunk))]))
+    monkeypatch.setitem(sys.modules, "tnd.kernels.gdn", SimpleNamespace(index=index))
+    monkeypatch.setitem(sys.modules, "tnd.kernels.gdn.index", index)
+    model, store = make_model(planes=3)
+    engine = StubEngine()
+    engine.set_state_edge_saves = lambda tokens: setattr(engine, "edge_chunk", tokens)
+    assert model.attach_state_checkpoint_engine(engine, BLOCK)
+    assert engine.edge_chunk == mod.DELTA_CHUNK == 64
+    torch.manual_seed(5)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.normal_(std=0.1)
+    layers = [m for m in model.modules() if isinstance(m, mod.Qwen3XGatedDeltaNet)]
+    assert len(layers) == 3
+    fill_slot(store, 0, applied=2 * BLOCK - 1)
+    x = torch.randn(70 + 150, CFG["hidden_size"])
+    start = 2 * BLOCK
+
+    def run(st, tokens, rows, pad_to=0, hand=None):
+        """The three linear layers over ``rows`` = [(slot, first position, length)]."""
+        slots, starts, lens = (list(c) for c in zip(*rows))
+        real = sum(lens)
+        if pad_to:                              # a filler row, then the pad row
+            slots, starts, lens = slots + [-1, -1], starts + [0, 0], lens + [0, pad_to - real]
+            tokens = torch.cat([tokens, torch.zeros(pad_to - real, tokens.shape[1])])
+        pos = torch.cat([torch.arange(s, s + n) for s, n in zip(starts, lens)])
+        slot_map = torch.where(torch.arange(len(pos)) < real, torch.arange(len(pos)), -1)
+        table = torch.arange(len(rows) * 64).view(len(rows), 64)
+        if pad_to:
+            table = torch.cat([table, torch.full((2, 64), 999)])
+        qsl = torch.tensor([0] + lens).cumsum(0)
+        st.bind(table.numpy(), slots, starts, [max(n, 1) for n in lens])
+        info = mod.StepRows(st, pos, slot_map, table, qsl, 0, len(lens), graph_rows=bool(pad_to))
+        if hand is not None:
+            hand(info)
+        with torch.no_grad():
+            for layer in layers:
+                layer(tokens, st, info)
+
+    # what a step that ends after the 128th token leaves in the slot
+    stops, want = copy.deepcopy(store), mod.StateCheckpointPlanes(store, 1,
+                                                                 ssm_dtype=torch.bfloat16)
+    run(stops, x[70:70 + 128], [(0, start, 128)])
+    want.copy_out(stops, 0, 0, start + 128)
+
+    # the served step: a decode row, a fresh 70-token prompt, the 150-token row with the save
+    full = _named(_prompt_batch([(1, 1, 3, 9, 10), (2, 2, 1, 0, 70), (3, 3, 0, start, start + 150)]),
+                  [-1] * 3, [-1] * 3)
+    full.update(num_decodes=1, ckpt_edge_plane=np.array([-1, -1, 2], dtype=np.int32),
+                ckpt_edge_tokens=np.array([0, 0, 128], dtype=np.int32))
+    model._checkpoints.tokens[2] = 77
+    assert model.copy_state_checkpoints_for_batch(full) == (0, 0)
+    assert model._checkpoints.tokens[2] == -1, "a plane reads as empty until it is written"
+    half = (np.array([0, 70, 220]), np.concatenate([np.arange(70), np.arange(start, start + 150)]))
+
+    def hand(info):
+        if graph:                               # capture built the tensors; a replay fills them
+            model._hand_edge_saves(info, [])
+            model.before_prompt_graph(torch.from_numpy(half[1]), torch.arange(220),
+                                      torch.arange(128).view(2, 64), half)
+        else:
+            taken = model._take_edge_saves(half)
+            model._hand_edge_saves(info, taken)
+            model._mark_edge_saves(taken)
+
+    before = model._checkpoints.ssm[:, :2].clone()
+    run(store, x, [(1, 0, 70), (0, start, 150)], pad_to=256 if graph else 0, hand=hand)
+    got = model._checkpoints
+    assert got.tokens[2] == start + 128 and model._edge_saves == []
+    torch.testing.assert_close(got.ssm[:, 2], want.ssm[:, 0], rtol=1e-2, atol=1e-3)
+    torch.testing.assert_close(got.conv[:, 2], want.conv[:, 0], rtol=1e-5, atol=1e-6)
+    assert float(got.ssm[:, 2].abs().max()) > 0 and torch.equal(got.ssm[:, :2], before)
+
+
+def test_the_compiled_engine_and_the_model_agree_on_a_save_inside_a_prompt_row(monkeypatch):
+    """The real `EngineCore` runs a 150-token prompt as one row and names the save the model then
+    reads: 128 tokens (the last multiple of 64) into one plane. A second request with the same
+    first 130 tokens starts at token 128 and restores that plane."""
+    import numpy as np
+    from tnd.models import qwen3_x_moe as mod
+    pc = _engine_module()
+    if not hasattr(pc.EngineCore, "set_state_edge_saves"):
+        pytest.skip("the built _paged_core predates set_state_edge_saves")
+    monkeypatch.setattr(mod, "_GDN_KERNELS", (None,) * 7)       # never called: no layer runs
+    monkeypatch.setattr(mod, "_GDN_KERNELS_ON_CPU", True)
+    model, _ = make_model(planes=4)
+    core = pc.EngineCore(256, BLOCK, SLOTS, 512, 16, True)
+    core.set_request_slots(True)
+    assert model.attach_state_checkpoint_engine(core, BLOCK)
+    assert core.state_edge_chunk_tokens() == mod.DELTA_CHUNK
+
+    prompt = list(range(1000, 1150))
+    core.add_request(1, prompt, 1)
+    batch = core.step_initial()
+    assert list(np.asarray(batch["query_start_loc"])[:2]) == [0, 150], "the prompt is not cut"
+    model.copy_state_checkpoints_for_batch(batch)
+    (save,) = model._edge_saves
+    assert (save.start, save.length, save.tokens) == (0, 150, 128)
+    model._mark_edge_saves(model._take_edge_saves((batch["query_start_loc"], batch["positions"])))
+    assert int(model._checkpoints.tokens[save.plane]) == 128
+
+    ids, done = np.array([1], dtype=np.uint64), np.array([True])
+    core.add_request(2, prompt[:130] + [7] * 9, 1)
+    batch = core.step(ids, np.array([5], dtype=np.int32), done)
+    assert [int(r) for r in batch["req_ids"][:int(batch["num_reqs"])]] == [2]
+    assert int(np.asarray(batch["positions"])[0]) == 128, "the hit starts at the saved edge"
+    assert int(batch["ckpt_restore_plane"][0]) == save.plane
+    assert model.copy_state_checkpoints_for_batch(batch) == (0, 1)
+
+
+# ------------------------------------------------- dense layers in block FP8 (CPU arithmetic)
+
+FP8_CFG = dict(quant_method="fp8", fmt="e4m3", activation_scheme="dynamic",
+               weight_block_size=[128, 128])
+
+
+def _quant(w: torch.Tensor):
+    """Hugging Face block FP8: e4m3 and a free (not power-of-two) fp32 scale per 128x128."""
+    N, K = w.shape
+    blocks = w.reshape(N // 128, 128, K // 128, 128)
+    s = blocks.abs().amax(dim=(1, 3)).clamp(min=1e-8) / 448.0
+    q = (blocks / s[:, None, :, None]).reshape(N, K).to(torch.float8_e4m3fn)
+    return q, s.to(torch.bfloat16)          # the Qwen3.6 FP8 checkpoint stores bf16 scales
+
+
+def _w8a8(x, q, s):
+    from tnd.kernels.deepgemm_ops import e8m0_to_fp32
+    from tnd.kernels.v4_fp8_linear import act_quant_fp8_torch
+    K = x.shape[-1]
+    xq, xs = act_quant_fp8_torch(x, 128)
+    xf = (xq.float().reshape(-1, K // 128, 128) * e8m0_to_fp32(xs).reshape(-1, K // 128, 1))
+    wf = q.float() * s.float().repeat_interleave(128, 0).repeat_interleave(128, 1)
+    return xf.reshape(-1, K) @ wf.t(), x.float() @ wf.t()
+
+
+def test_the_rule_is_on_only_on_sm90_with_a_passing_deepgemm(monkeypatch):
+    from tnd.kernels import deepgemm_ops as dgo
+    cfg = types.SimpleNamespace(quantization_config=dict(FP8_CFG))
+    on, why = q3.dense_fp8_decision(cfg, "cpu")
+    assert not on and "not a CUDA GPU" in why
+    on, why = q3.dense_fp8_decision(types.SimpleNamespace(quantization_config=None), "cuda:0")
+    assert not on and "not block-FP8" in why
+
+    cc = {"v": (9, 0)}
+    probe = {"v": ""}
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a: cc["v"])
+    monkeypatch.setattr(dgo, "unavailable_reason", lambda *_a: probe["v"])
+    on, why = q3.dense_fp8_decision(cfg, "cuda:0")
+    assert on and "sm_90" in why
+    for other in ((8, 9), (10, 0), (12, 0), (9, 1)):
+        cc["v"] = other
+        on, why = q3.dense_fp8_decision(cfg, "cuda:0")
+        assert not on and f"sm_{other[0]}{other[1]}" in why
+    cc["v"], probe["v"] = (9, 0), "import deep_gemm failed"
+    on, why = q3.dense_fp8_decision(cfg, "cuda:0")
+    assert not on and "import deep_gemm failed" in why
+    probe["v"] = ""
+    block64 = types.SimpleNamespace(quantization_config=dict(FP8_CFG, weight_block_size=[64, 64]))
+    assert not q3.dense_fp8_decision(block64, "cuda:0")[0]
+
+
+def test_the_residency_joins_parts_and_the_layers_compute_w8a8():
+    torch.manual_seed(0)
+    H = 256
+    gdn_cfg = types.SimpleNamespace(hidden_size=H, linear_num_value_heads=2,
+                                    linear_num_key_heads=1, linear_key_head_dim=128,
+                                    linear_value_head_dim=128, linear_conv_kernel_dim=4,
+                                    rms_norm_eps=1e-6)
+    gdn = q3.Qwen3XGatedDeltaNet(gdn_cfg, layer_idx=0, state_index=0)
+    attn = nn.Module()
+    attn.qkv_proj = nn.Linear(H, 512, bias=False)
+    attn.o_proj = q3._GatedOProj(256, H, bias=False)
+    mlp = nn.Module()
+    mlp.shared_expert = nn.Module()
+    mlp.shared_expert.gate_up_proj = nn.Linear(H, 256, bias=False)
+    mlp.shared_expert.down_proj = nn.Linear(128, H, bias=False)
+    root = nn.Module()
+    root.layers = nn.ModuleList([nn.Module(), nn.Module()])
+    root.layers[0].linear_attn = gdn
+    root.layers[1].self_attn = attn
+    root.layers[1].mlp = mlp
+
+    parts = {  # (tnd key, role, hf key, rows, cols)
+        "qkv": ("layers.0.linear_attn.in_proj_qkv.weight", None, 512, H),
+        "z": ("layers.0.linear_attn.in_proj_z.weight", None, 256, H),
+        "out": ("layers.0.linear_attn.out_proj.weight", None, H, 256),
+        "q": ("layers.1.self_attn.qkv_proj.weight", "q", 256, H),
+        "k": ("layers.1.self_attn.qkv_proj.weight", "k", 128, H),
+        "v": ("layers.1.self_attn.qkv_proj.weight", "v", 128, H),
+        "o": ("layers.1.self_attn.o_proj.weight", None, H, 256),
+        "gate": ("layers.1.mlp.shared_expert.gate_up_proj.weight", "gate", 128, H),
+        "up": ("layers.1.mlp.shared_expert.gate_up_proj.weight", "up", 128, H),
+    }
+    store, qs = {}, {}
+    for name, (_key, _role, n, k) in parts.items():
+        qs[name] = _quant(torch.randn(n, k) * 0.05)
+        store[f"hf.{name}"], store[f"hf.{name}_scale_inv"] = qs[name]
+    store["hf.down"] = torch.randn(H, 128).to(torch.bfloat16)        # stored bf16: not claimed
+
+    res = q3.DenseFp8Residency(root, "cpu")
+    order = ["qkv", "q", "o", "k", "gate", "z", "out", "up", "v"]    # shards arrive in any order
+    for name in order:
+        key, role, _n, _k = parts[name]
+        assert res.fill(key, role, store, f"hf.{name}", "shard") == (name not in ("gate", "up"))
+    assert not res.fill("layers.1.mlp.shared_expert.down_proj.weight", None, store, "hf.down",
+                        "shard")
+    assert not res.fill("layers.1.mlp.gate.weight", None, store, "hf.down", "shard")
+    res.finalize()
+    assert root._dense_fp8 and res.installed == 4
+
+    assert gdn.in_proj_qkv is None and gdn.in_proj_z is None
+    assert isinstance(gdn.in_proj_qkvz, q3.Fp8DenseLinear)
+    assert isinstance(mlp.shared_expert.down_proj, nn.Linear)          # left to the loader
+    assert isinstance(mlp.shared_expert.gate_up_proj, nn.Linear)       # bf16: FP8 measured slower
+    assert "weight" not in dict(attn.o_proj.named_parameters(recurse=False))
+    merged = gdn._merged_in_proj()                                      # b|a only, bf16
+    assert merged.shape == (2 * gdn.num_v_heads, H)
+
+    x = torch.randn(5, H)
+
+    def joined(*names):
+        return (torch.cat([qs[n][0].view(torch.uint8) for n in names]).view(torch.float8_e4m3fn),
+                torch.cat([qs[n][1] for n in names]))
+
+    for mod, names in ((gdn.in_proj_qkvz, ("qkv", "z")), (attn.qkv_proj, ("q", "k", "v"))):
+        assert isinstance(mod, q3.Fp8DenseLinear)
+        want, bf16 = _w8a8(x, *joined(*names))
+        got = mod(x)
+        torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+        # FP8 activation rounding only: a few percent from the unquantised product
+        assert float((got - bf16).norm() / bf16.norm()) < 0.05
+
+    gate = torch.randn(5, 256)
+    attn.o_proj._gate = gate
+    y = x[:, :256] * torch.sigmoid(gate)
+    torch.testing.assert_close(attn.o_proj(x[:, :256]), _w8a8(y, *qs["o"])[0], rtol=1e-5,
+                               atol=1e-5)
+
+    # parts in different dtypes, and an incomplete group, fail loud
+    bad = q3.DenseFp8Residency(root, "cpu")
+    assert bad.fill(*parts["q"][:2], store, "hf.q", "s")
+    store["hf.k16"] = torch.randn(128, H).to(torch.bfloat16)
+    with pytest.raises(RuntimeError, match="different dtypes"):
+        bad.fill(*parts["k"][:2], store, "hf.k16", "s")
+    with pytest.raises(RuntimeError, match="incomplete"):
+        bad.finalize()
+
+
+def test_the_warm_up_runs_each_shape_at_every_step_row_count_outside_capture(monkeypatch):
+    from tnd import startup_cache as sc
+    torch.manual_seed(0)
+    root = nn.Module()
+    root.a = q3.Fp8DenseLinear(*_quant(torch.randn(256, 256) * 0.05))
+    root.b = q3.Fp8DenseLinear(*_quant(torch.randn(256, 256) * 0.05))   # same shape as a
+    root.c = q3.Fp8DenseLinear(*_quant(torch.randn(512, 256) * 0.05))
+    root._dense_fp8 = True
+    seen = []
+
+    def fake_warmed_rows(name, inputs, rows, call, **_kw):
+        rows = list(rows)
+        for t in rows:
+            assert tuple(call(t) or ()) == ()                # the call returns no config pairs
+        seen.append((inputs["N"], inputs["K"], rows))
+        return {"rows": rows[:2], "swept": len(rows), "called": len(rows), "hit": False}
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_a: None)
+    layers = q3._dense_fp8_warm_layers
+    monkeypatch.setattr(q3, "_dense_fp8_warm_layers", lambda m: layers(m, cuda_only=False))
+    monkeypatch.setattr(sc, "warmed_rows", fake_warmed_rows)
+    warm = q3.TndQwen3XMoeForCausalLM.warm_dense_fp8
+    line = warm(root, 5)
+    assert seen == [(256, 256, [1, 2, 3, 4, 5]), (512, 256, [1, 2, 3, 4, 5])]
+    assert "2 shapes" in line and "4 row counts bring a distinct kernel config" in line
+
+    # the helper keeps one layer per [N, K]
+    assert [(m.out_features, m.in_features) for m in layers(root, cuda_only=False)] == [
+        (256, 256), (512, 256)]
+    assert layers(root) == []                                # CPU weights: nothing to warm
+
+    # inside a capture nothing runs (a compile there would break the graph)
+    seen.clear()
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert warm(root, 5) is None and not seen
+    # a failure is logged and the start goes on
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(sc, "warmed_rows", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("x")))
+    assert warm(root, 5) is None
+    root._dense_fp8 = False
+    assert warm(root, 5) is None

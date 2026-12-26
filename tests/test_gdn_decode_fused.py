@@ -150,6 +150,7 @@ def ref_gdn_decode_step(hidden, weights, conv_w, A_log, dt_bias, norm_w, conv_po
     beta = torch.where(done[:, None], torch.zeros_like(beta), beta)
 
     S = torch.where(live[:, None, None, None], ssm_pool[read], torch.zeros_like(ssm_pool[read]))
+    S = S.float()                             # the pool is in the model dtype, the math in fp32
     S = S * g.exp()[..., None, None]
     delta = (v - (S * k[..., None]).sum(-2)) * beta[..., None]
     S = S + k[..., None] * delta[..., None, :]
@@ -159,7 +160,7 @@ def ref_gdn_decode_step(hidden, weights, conv_w, A_log, dt_bias, norm_w, conv_po
 
     new_conv, new_ssm, new_applied = conv_pool.clone(), ssm_pool.clone(), applied.clone()
     new_conv.index_copy_(0, write, win)
-    new_ssm.index_copy_(0, write, S)
+    new_ssm.index_copy_(0, write, S.to(ssm_pool.dtype))
     new_applied.index_copy_(0, write, pos.to(torch.int32))
     return y.to(dtype).reshape(n, VAL_DIM), new_conv, new_ssm, new_applied
 

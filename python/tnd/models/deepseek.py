@@ -846,7 +846,26 @@ class DeepseekMoE(nn.Module):
             return "packed-int4 experts have no expert-parallel arm"
         return None
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:  # x: [T, hidden]
+    def folds_gated_shared(self, x: torch.Tensor) -> bool:
+        """Whether `forward` can take ``gated_shared`` for ``x``: the FP8-resident fused
+        arm on one GPU, with no shared experts of its own and no tensor-parallel all-reduce.
+        Only that arm folds the gated add into the top-k sum
+        (`fused_moe_triton._reduce_topk_into`); the caller adds it itself otherwise. The
+        add then comes after the all-reduce and after ``shared_experts``, as before."""
+        return (x.is_cuda and self._use_fused and self._fp8_resident
+                and not self._int4_resident and self._ep_dispatcher is None
+                and self.ep_world == 1 and self.shared_experts is None
+                and self._tp_all_reduce is None)
+
+    def forward(self, x: torch.Tensor,
+                gated_shared=None) -> torch.Tensor:  # x: [T, hidden]
+        """``gated_shared=(shared, gate_weight, stream)`` adds ``sigmoid(x @ gate_weight.T)
+        * shared`` to the routed sum inside its reduce kernel, which also computes the gate's
+        dot product; ``stream`` (or None) wrote ``shared``, and the reduce waits for it. Only where `folds_gated_shared` is True:
+        anywhere else it raises."""
+        if gated_shared is not None and not self.folds_gated_shared(x):
+            raise RuntimeError("DeepseekMoE: gated_shared given where folds_gated_shared is "
+                               "False; add the gated shared expert after forward instead")
         topk_w, topk_idx = self._route(x)
         if self._use_fused and x.is_cuda:
             # Lazy one-time stack (mirrors DeepSeekMLA._ensure_absorbed): the
@@ -897,6 +916,14 @@ class DeepseekMoE(nn.Module):
                     self.w2_packed, self.w2_scale,
                     topk_w, topk_idx.to(torch.int32),
                     group_size=self._int4_group_size)
+            elif gated_shared is not None:
+                # Qwen3.5/3.6: the top-k sum, the gate and the gated add in one launch.
+                from tnd.kernels.fused_moe_triton import fused_experts_fp8
+                shared, gate_weight, stream = gated_shared
+                out = fused_experts_fp8(
+                    x, self.w1, self.w2, topk_w, topk_idx.to(torch.int32),
+                    self.w1_scale, self.w2_scale, shared=shared, shared_gate=gate_weight,
+                    shared_stream=stream)
             else:
                 from tnd.kernels.fused_moe_triton import fused_experts
                 out = fused_experts(

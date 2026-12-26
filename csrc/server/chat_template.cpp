@@ -7,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include "csrc/server/dsv4_chat.h"
+#include "csrc/tokenize/tokenizer.h"
 
 namespace tnd {
 namespace server {
@@ -92,12 +93,21 @@ ThinkReplyView think_reply_view(const std::string& text, bool final, ThinkStart 
     return v;
 }
 
+namespace {
+// minja's errors carry the template's source lines after the first one.
+std::string first_line(const std::string& text) { return text.substr(0, text.find('\n')); }
+}  // namespace
+
 ChatTemplate::ChatTemplate(std::string source, std::string bos_token,
-                           std::string eos_token)
+                           std::string eos_token, std::string tool_use_source)
     : source_(std::move(source)),
+      tool_use_source_(std::move(tool_use_source)),
       format_(source_.empty() ? Format::kNewlineJoin : Format::kJinja),
       empty_(source_.empty()) {
     if (!empty_) {
+        if (!tool_use_source_.empty())
+            tool_use_tmpl_ =
+                std::make_unique<minja::chat_template>(tool_use_source_, bos_token, eos_token);
         tmpl_ = std::make_unique<minja::chat_template>(
             source_, std::move(bos_token), std::move(eos_token));
     }
@@ -123,7 +133,8 @@ std::string ChatTemplate::set_reasoning_split(ReasoningSplit mode) {
         case ReasoningSplit::kAuto:
             break;
     }
-    think_split_ = source_.find(kThinkClose) != std::string::npos;
+    think_split_ = source_.find(kThinkClose) != std::string::npos ||
+                   tool_source().find(kThinkClose) != std::string::npos;
     return think_split_
                ? "the chat template holds </think>: <think>...</think> -> reasoning_content"
                : "the chat template holds no </think>: replies are not split";
@@ -199,7 +210,8 @@ std::string ChatTemplate::apply(const std::vector<ChatMessage>& messages,
     // No tool field anywhere: the call this function always made.
     if (!tool_path) return tmpl_->apply(inputs);
 
-    if (tools.is_array() && !tools.empty()) inputs.tools = tools;
+    const bool has_tools = tools.is_array() && !tools.empty();
+    if (has_tools) inputs.tools = tools;
     // minja can inject a generic tool prompt of its own into a template that
     // has no tool support. The model was not trained on that text and the
     // server has no parser for its answer, so those four are off: only the
@@ -209,7 +221,7 @@ std::string ChatTemplate::apply(const std::vector<ChatMessage>& messages,
     opts.polyfill_tool_call_examples = false;
     opts.polyfill_tool_calls = false;
     opts.polyfill_tool_responses = false;
-    return tmpl_->apply(inputs, opts);
+    return (has_tools && tool_use_tmpl_ ? tool_use_tmpl_ : tmpl_)->apply(inputs, opts);
 }
 
 RenderedChat ChatTemplate::render(const ChatCompletionRequest& req) const {
@@ -227,12 +239,29 @@ RenderedChat ChatTemplate::render(const ChatCompletionRequest& req) const {
                                            " is set by the server and cannot be sent");
             if (!kw.empty() && !empty_) extra = nlohmann::ordered_json(kw);
         }
+        // A top-level `reasoning_effort` is a template variable too (vLLM adds
+        // it to apply_chat_template's arguments), so gpt-oss's template reads
+        // it. A `chat_template_kwargs.reasoning_effort` wins over it, as a
+        // request's kwargs win over vLLM's defaults.
+        const nlohmann::json& effort = req.reasoning_effort;
+        if (!effort.is_null()) {
+            if (!effort.is_string()) throw ChatRequestError("reasoning_effort must be a string");
+            if (!empty_ && !extra.contains("reasoning_effort")) extra["reasoning_effort"] = effort;
+        }
         // Tools reach the template only when they are active: `tool_choice`
         // "none" renders none. Without tools, tool messages and kwargs this is
         // the two-argument apply.
-        out.prompt = apply(req.messages,
-                           req.tools_active() ? req.tools : nlohmann::ordered_json(),
-                           /*add_generation_prompt=*/true, extra);
+        try {
+            out.prompt = apply(req.messages,
+                               req.tools_active() ? req.tools : nlohmann::ordered_json(),
+                               /*add_generation_prompt=*/true, extra);
+        } catch (const std::runtime_error& e) {
+            // The template refused these messages (raise_exception: "roles must
+            // alternate") or cannot print these tools. The request is at fault,
+            // not the server: a 400 with the reason, not a bare 500.
+            throw ChatRequestError("the model's chat template cannot render this request: " +
+                                   first_line(e.what()));
+        }
         if (think_split_) {
             out.reply_thinking = true;
             out.think_start =
@@ -276,6 +305,32 @@ ChatTemplate::Format select_chat_format(
     say("no Jinja template and no DeepSeek-V4 format tokens (missing: " + missing +
         "); message contents are joined with newlines");
     return ChatTemplate::Format::kNewlineJoin;
+}
+
+ChatTemplate chat_template_for(const tnd::tokenize::Tokenizer& tok, std::string* why) {
+    const ChatTemplate::Format fmt = select_chat_format(
+        tok.chat_template(), [&tok](const std::string& t) { return tok.has_added_token(t); }, why);
+    if (fmt == ChatTemplate::Format::kDeepseekV4) return ChatTemplate::deepseek_v4();
+    if (why != nullptr && tok.bos_token().empty() &&
+        tok.chat_template().find("bos_token") != std::string::npos) {
+        *why += "; the template writes bos_token, but tokenizer_config.json names no such "
+                "single token, so chat prompts have no BOS";
+    }
+    const std::string& tool_use = tok.tool_use_chat_template();
+    if (!tok.chat_template().empty() && !tool_use.empty()) {
+        // A second template this server cannot use must not stop a server that
+        // can still answer every request without tools.
+        try {
+            (void)nlohmann::json(tool_use).dump();  // throws on invalid UTF-8
+            ChatTemplate both(tok.chat_template(), tok.bos_token(), tok.eos_token(), tool_use);
+            if (why != nullptr) *why += "; its tool_use template renders requests with tools";
+            return both;
+        } catch (const std::exception& e) {
+            if (why != nullptr)
+                *why += "; its tool_use template is ignored: " + first_line(e.what());
+        }
+    }
+    return ChatTemplate(tok.chat_template(), tok.bos_token(), tok.eos_token());
 }
 
 }  // namespace server

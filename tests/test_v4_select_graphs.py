@@ -1,6 +1,5 @@
 """The SELECTING decode step has a graph-safe form: the indexer lane gathered
-at a static width (docs/plans/2026-09-28-deepseek-v4-flash-70m-tpm-b200-b300.md
-Step 1).
+at a static width.
 
 WHY THESE TESTS EXIST. Past `graph_ctx_limit` (2,051 tokens on V4-Flash) a CSA
 layer's lightning indexer picks `index_topk` of its compressed entries, and

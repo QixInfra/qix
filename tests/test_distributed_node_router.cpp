@@ -15,6 +15,7 @@
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#include <set>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -27,6 +28,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 
 #include "csrc/server/tnd_httplib.h"
 #include <nlohmann/json.hpp>
@@ -2685,6 +2689,22 @@ TEST(NodeRouterColdRepin, AConversationWithNoFirstByteMovesToACopyThatCameUp) {
   EXPECT_EQ(lm.charged, 150);
 }
 
+// The kernel's cap on any socket's listen queue, or -1 when it cannot be read. The router asks for
+// 4,096 (CPPHTTPLIB_LISTEN_BACKLOG) and the kernel lowers it to this number. Linux defaults to 4,096
+// (since 5.4); macOS to 128. At 128 the burst below fails on macOS, 76-164 of 512 streams failed
+// (2026-12-21), and passes 3 of 3 with kern.ipc.somaxconn=1024.
+static long kernel_listen_limit() {
+#if defined(__APPLE__)
+  int v = 0;
+  size_t n = sizeof(v);
+  return ::sysctlbyname("kern.ipc.somaxconn", &v, &n, nullptr, 0) == 0 ? v : -1;
+#else
+  std::ifstream f("/proc/sys/net/core/somaxconn");
+  long v = -1;
+  return (f >> v) ? v : -1;
+#endif
+}
+
 // Burst connect: on 4x B300 the q_nc4 cell sent 512 streams
 // at once, right after a c128 cell, and 6-13 of them got 502 "no copy accepted the request" while
 // every copy was marked DOWN. The router holds two sockets per stream, so at c512 its sockets were
@@ -2698,6 +2718,10 @@ TEST(NodeRouterBurst, FiveHundredTwelveStreamsAfter128KeepAliveOnesAreAllServed)
   tnd_test::LowFdsHeld low(1024, 4 * kBurst + 1024);
   if (!low.ok())
     GTEST_SKIP() << "the hard open-file limit is below " << 1024 + 4 * kBurst + 1024;
+  const long listen_limit = kernel_listen_limit();
+  if (listen_limit >= 0 && listen_limit < kBurst)
+    GTEST_SKIP() << "the kernel caps a listen queue at " << listen_limit << " connections, below the "
+                 << kBurst << " this burst opens at once (macOS: sudo sysctl -w kern.ipc.somaxconn=1024)";
   std::vector<std::unique_ptr<FakeCopy>> copies;
   NodeRouterConfig cfg;
   for (int i = 0; i < kCopies; ++i) {
@@ -4813,4 +4837,67 @@ TEST(NodeRouterIdentity, AForgedForwardedForArrivesReplacedByTheRealPeer) {
   EXPECT_EQ(a.header("X-Real-IP"), "");
   EXPECT_EQ(a.header("Forwarded"), "");
   EXPECT_EQ(a.header("X-Api-Key"), "k");
+}
+
+// The request id: the router answers under the request's X-Request-Id and hands the
+// same id to the copy, so the router's `done` line and the copy's log lines
+// name one request by one string. A missing or unusable id is replaced once, at
+// the router, and the copy receives the replacement.
+TEST(NodeRouterRequestId, TheIdReachesTheClientTheCopyAndTheDoneLine) {
+  FakeCopy a("a");
+  NodeRouter router(load_config({&a}, 1));
+  const int port = router.bind();
+  ASSERT_GT(port, 0);
+  testing::internal::CaptureStdout();
+  std::string generated, replaced;
+  {
+    Serving serving(router);
+    const bool ready = wait_ready(port, 10);
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_read_timeout(10, 0);
+    const auto post = [&](const httplib::Headers &h, bool stream) {
+      return cli.Post("/v1/completions", h,
+                      json({{"prompt", "hello"}, {"max_tokens", 4}, {"stream", stream}}).dump(),
+                      "application/json");
+    };
+    if (ready) {
+      // A client's id: echoed on a buffered answer and on a stream, forwarded unchanged.
+      auto r = post({{"X-Request-Id", "trace-7"}}, false);
+      EXPECT_TRUE(r && r->status == 200);
+      if (r) EXPECT_EQ(r->get_header_value("X-Request-Id"), "trace-7");
+      EXPECT_EQ(a.header("X-Request-Id"), "trace-7");
+      r = post({{"x-request-id", "trace-8"}}, true);
+      EXPECT_TRUE(r && r->status == 200);
+      if (r) EXPECT_EQ(r->get_header_value("X-Request-Id"), "trace-8");
+      if (r) EXPECT_EQ(r->get_header_value_count("X-Request-Id"), 1u);
+      EXPECT_EQ(a.header("X-Request-Id"), "trace-8");
+      // No id: the router makes one, and the copy gets that one.
+      r = post({}, false);
+      EXPECT_TRUE(r && r->status == 200);
+      if (r) generated = r->get_header_value("X-Request-Id");
+      EXPECT_EQ(generated.size(), 32u) << generated;
+      EXPECT_EQ(a.header("X-Request-Id"), generated);
+      // An id with a space is not kept: the copy never sees the client's text.
+      r = post({{"X-Request-Id", "two words"}}, false);
+      EXPECT_TRUE(r && r->status == 200);
+      if (r) replaced = r->get_header_value("X-Request-Id");
+      EXPECT_EQ(replaced.size(), 32u) << replaced;
+      EXPECT_NE(replaced, generated);
+      EXPECT_EQ(a.header("X-Request-Id"), replaced);
+      // A route the router answers itself carries an id too.
+      auto h = cli.Get("/health", {{"X-Request-Id", "probe-1"}});
+      EXPECT_TRUE(h && h->get_header_value("X-Request-Id") == "probe-1");
+    }
+    EXPECT_TRUE(ready);
+  } // the router stops and every done line is written
+  const std::string log = testing::internal::GetCapturedStdout();
+  const auto done = log_lines(log, "done");
+  ASSERT_EQ(done.size(), 4u) << log;
+  // One line per request, in any order: a stream's line is written when the
+  // copy's stream ends, which can be after the client has sent its next request.
+  std::multiset<std::string> logged;
+  for (const auto &line : done)
+    logged.insert(field(line, "request_id"));
+  EXPECT_EQ(logged, (std::multiset<std::string>{"trace-7", "trace-8", generated, replaced})) << log;
+  EXPECT_EQ(log.find("two words"), std::string::npos) << "a refused id is never logged";
 }

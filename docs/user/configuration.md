@@ -101,7 +101,7 @@ without `qix-serve` (`python/tnd/qix_settings.py`).
 |---|---|---|
 | The GPUs | NVML, loaded with `dlopen` at run time: count, name, compute capability, memory, active NVLink links, driver and CUDA driver version. `CUDA_VISIBLE_DEVICES` narrows the set. | `csrc/serve_auto/node_probe.cpp` |
 | Host memory | Available memory, logged in the `node` line | `csrc/serve_auto/node_probe.cpp` |
-| The checkpoint's `config.json` | A local directory; else the Hugging Face cache; else a `curl` fetch from `HF_ENDPOINT` (default `https://huggingface.co`), unless `HF_HUB_OFFLINE` is set | `csrc/serve_auto/model_config.cpp:88-131` |
+| The checkpoint's `config.json` | A local directory; else the Hugging Face cache; else a `curl` fetch from `HF_ENDPOINT` (default `https://huggingface.co`), unless the offline switch is on (`--offline`, `HF_HUB_OFFLINE` or `TRANSFORMERS_OFFLINE`) | `csrc/serve_auto/model_config.cpp:101-150` |
 
 From `config.json` it takes the `model_type`, the `architectures` list, the routed-expert count
 (`n_routed_experts`, `num_local_experts` or `num_experts`), whether the model has
@@ -298,7 +298,7 @@ usage: qix-serve [--dry-run [--assume-node <family>x<count>]] [--layout single|e
 | Flag | Meaning |
 |---|---|
 | `--dry-run` | Print the plan and the commands; start nothing |
-| `--assume-node <family>x<count>` | With `--dry-run` only: plan for another node, for example `b200x4`. Families: `b300`, `b200`, `h200`, `h100`. No GPU is probed. |
+| `--assume-node <family>x<count>` | With `--dry-run` only: plan for another node, for example `b200x4`. Families: `b300`, `b200`, `h200`, `h100`, and the small cards `rtx5090`, `rtx5080`, `rtx5070ti`, `rtx5070`, `rtx5060ti8`, `rtx4090`, `l4`, `a100-40`, `a100-80`. No GPU is probed. |
 | `--layout single\|ep\|replicas` | Skip the profile's layout and use this one |
 | `--group-size N` | With `--layout`: ranks per EP group, or the number of copies (`replicas`) |
 | `--groups N` | With `--layout ep`: number of groups (default 1). With `--layout replicas`: the number of copies, like `--group-size`; each copy is one GPU, so `--group-size` and `--groups` cannot both be above 1 |
@@ -317,6 +317,16 @@ layout environment variables do the same (`csrc/serve_auto/launch.cpp:27-29`): `
 or `TND_TP_WORLD_SIZE` other than 1, `TND_EP_RANK` or `TND_TP_RANK` other than 0, and any value of
 `TND_AUTOCONFIG_CHILD` or `TND_DISTRIBUTED_MANIFEST`.
 
+When the server runs tensor-parallel on one node, rank 0 checks each pair of its GPUs. If a pair has no
+peer-to-peer (P2P) access, or `nvidia-smi topo -m` shows it linked across CPU sockets (`SYS`), it logs one warning:
+
+```
+auto-config: tensor parallel TP=2: GPU 0 <-> GPU 1 has no P2P access, link SYS. Every all-reduce goes through host memory (NCCL shared-memory transport), so decode slows as the batch grows. ...
+```
+
+The layout is not changed. The same reason is in the `auto-config: resolved` line under `notes.tp_topology`. On such a
+node, compare against one server per GPU, or serve on GPUs that share a socket.
+
 ### Environment read by `qix-serve`
 
 | Variable | Meaning |
@@ -330,7 +340,9 @@ or `TND_TP_WORLD_SIZE` other than 1, `TND_EP_RANK` or `TND_TP_RANK` other than 0
 | `TND_SERVE_RANK_CMD` | The command that starts a rank. Default: `tnd-serve-launch --` when that wrapper is on `PATH` (it ships with the `.deb` package only), else `python3 -m tnd.serve` (`rank_command()` in `csrc/serve_auto/tnd_serve_main.cpp`) |
 | `TND_PLUGIN_CONFIG` | The plugin configuration file, when `--plugin-config` is not given |
 | `CUDA_VISIBLE_DEVICES` | The GPUs `qix-serve` may use |
-| `HF_HUB_OFFLINE`, `HF_ENDPOINT` | How `config.json` is fetched (above) |
+| `HF_HUB_OFFLINE`, `TRANSFORMERS_OFFLINE` | The offline switch: model files come from the local folder or the Hugging Face cache only. Unlike `--offline`, it does not stop FlashInfer's own kernel-file download ([trusted-network.md](trusted-network.md), "Offline: no outbound call") |
+| `HF_ENDPOINT` | Where `config.json` is fetched from when the switch is off (above) |
+| `TND_ALLOW_PICKLE_WEIGHTS` | Same as `--allow-pickle-weights`: read pickle weight files, which are refused by default ([trusted-network.md](trusted-network.md), "File formats that can run code") |
 | `HF_TOKEN`, `HF_HOME` | The token for a gated model and the Hugging Face cache; passed to every process unchanged |
 | `QIX_MODEL`, `QIX_HOST`, `QIX_PORT`, `QIX_CACHE_DIR`, `QIX_ARGS` | The shared settings (above) |
 
@@ -360,6 +372,62 @@ users meet:
 | `--reasoning-parser auto\|think\|qwen3\|deepseek_r1\|none` | How `/v1/chat/completions` splits a reply's `<think>...</think>` block into `reasoning_content` and `content` ([openai-server.md](openai-server.md#reasoning-text)). `auto` (default): split when the chat template holds `</think>`. `think` (`qwen3` and `deepseek_r1` are vLLM's names for it): always. `none`: never. DeepSeek-V4 and gpt-oss keep their own split. |
 | `--sleep-remote` | Let peers that are not loopback call `/sleep`, `/wake_up` and `/is_sleeping` ([operations.md](operations.md#sleep-and-wake)). Default off. |
 | `--plugin-config` | The plugin configuration file ([plugins.md](plugins.md)). Default none. |
+
+## Limits on structured-output requests
+
+The server refuses a regular expression, a JSON-schema `pattern` or an EBNF grammar that would take too long to
+compile, and a request that would wait behind too many other compiles ([openai-server.md](openai-server.md), the
+table of refused requests). Six environment variables of the rank process (`python3 -m tnd.serve`, or any launcher
+that starts it) move the limits. They say what a client may ask of the server; they do not change speed, so
+auto-configuration does not choose them.
+
+| Variable | Default | Meaning |
+|---|---:|---|
+| `TND_GRAMMAR_MAX_RUN_COST` | `2000` | The highest estimated cost of the rows of optional items in one constraint. One unit is about 1 ms of a one-thread compile against a 152,064-token vocabulary. Sixteen `.?` in a row are about 1,700. |
+| `TND_GRAMMAR_MAX_COMPILE_COST` | `25000` | The highest estimated cost of the whole constraint, counted repeats of wide classes included. `^.{1,280}$` is about 6,300. |
+| `TND_GRAMMAR_MAX_TEXT_BYTES` | `262144` | The longest regular expression, EBNF grammar or single schema `pattern` the server reads, in bytes. A longer one is a `400` before anything reads it. |
+| `TND_GRAMMAR_MAX_SCHEMA_BYTES` | `2097152` | The longest JSON schema the server reads, in bytes: `response_format`, `structured_outputs.json` and the schema a forced `tool_choice` builds from `tools`. A longer one is a `400` before anything parses it. The default is not measured on a server; on one laptop a 2 MiB schema took 18 to 85 ms of CPU to check. |
+| `TND_GRAMMAR_MAX_WAITING_SHORT` | the HTTP threads (`TND_SERVER_HTTP_THREADS`): 264 or more under `python3 -m tnd.serve` | How many quick compiles may wait for a slot. The next one is a `503` with `Retry-After` at once. |
+| `TND_GRAMMAR_MAX_WAITING_LONG` | the HTTP threads (`TND_SERVER_HTTP_THREADS`): 264 or more under `python3 -m tnd.serve` | How many compiles estimated as slow may wait for a slot. The next one is a `503` with `Retry-After` at once. Past half of the HTTP workers a slow compile also waits at most 1 s for a slot (below). |
+
+`python3 -m tnd.serve` sets `TND_SERVER_HTTP_THREADS` itself when you leave it unset (`http_pool_threads` in
+`python/tnd/serve.py`): the largest of 256, twice `--max-num-seqs`, and `--max-num-seqs` plus the sessions memory can
+hold, plus 8 control workers. That is 264 threads or more. It is fewer only when the container limits how many threads
+the process may start. A C++ server started with the variable unset has 256 threads, so 256 quick and 256 slow compiles
+may wait there.
+
+Requests that send the same constraint while it is being compiled wait for that one compile.
+
+A request that waits for a compile holds one HTTP worker, and so does a request that waits for another one's. The
+HTTP workers are `TND_SERVER_HTTP_THREADS` minus the 8 kept for `/health` and `/metrics`. These rules keep slow
+compiles from holding all of them:
+
+- A compile that can start at once never waits, so the waiting bound of its row does not refuse it.
+- Slow requests share half of the HTTP workers with no time limit. A slow request waits for a compile estimated as
+  slow, runs one, or waits for another request's slow compile. Quick requests are bounded only by
+  `TND_GRAMMAR_MAX_WAITING_SHORT` and by the pool itself.
+- A new slow compile past that half is not refused at once. It waits at most 1 s for a slot. If no slot frees in that
+  time, it is a `503` with `Retry-After`, and so is every request that sent the same constraint and waits for it. So a
+  burst of many different slow constraints is served as far as the server compiles them within 1 s each past the half;
+  the rest get a `503`. While such a request waits it holds its HTTP worker, so during a large burst other requests,
+  also those with no grammar, may wait up to about that long for a worker.
+- A request that sends the same constraint as a slow compile waits for that compile, even past the half, while the
+  compile has had its place in the queue for less than 1 s: it adds no compile, and it waits at most for that one. It
+  still counts toward the half for the requests after it. So a burst of one new slow constraint gets no `503`.
+
+A value you set yourself replaces only the bound of its row. `0` turns that limit off:
+
+- `0` for one of the four size and cost limits: the server reads and compiles a text of any size or cost.
+- `0` for `TND_GRAMMAR_MAX_WAITING_SHORT`: any number of quick compiles may wait. The pool itself still bounds them.
+- `0` for `TND_GRAMMAR_MAX_WAITING_LONG`: any number of slow compiles may wait, and the half-of-the-workers rule above
+  is off too, with its 1 s wait limit. Slow compiles can then hold every HTTP worker but the 8 kept for `/health` and
+  `/metrics`, so requests with no grammar wait behind them.
+
+A value that is not a number of 0 or more is ignored, and the server prints a warning that names the variable and the
+value. The start-up line `structured output ON` prints the values in use.
+
+The `/metrics` page shows what the limits did; [metrics.md](metrics.md#grammar-compile-counters) lists the seven
+families and their labels.
 
 ## Two settings that change output
 

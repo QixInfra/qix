@@ -5,7 +5,7 @@ the model in the user-data, and read one `READY` line on the serial console when
 
 **Google Cloud: built, booted and public. AWS and Azure: not built yet.** On 2026-12-16 the Google Cloud build made
 image `qix-20261216142530` (family `qix`, project `iturai-qix-images`, 150 GB) from the container
-`ghcr.io/iturintel/qix:0.1.3-cu12`. A `g2-standard-8` machine with one L4 booted it and answered a chat request
+`ghcr.io/iturainfra/qix:0.1.3-cu12`. A `g2-standard-8` machine with one L4 booted it and answered a chat request
 ([Tested](#tested)). Anyone with a Google account can launch it ([Use the public Google Cloud
 image](#use-the-public-google-cloud-image)). No AWS or Azure image has been built, and none is published.
 
@@ -21,7 +21,7 @@ The qix container uses CUDA 12.9, which needs NVIDIA driver 575 or later on the 
 the one with driver 580; a family with an older driver (such as `...-nvidia-570`) boots, but qix cannot use the GPU.
 
 The build adds docker and the NVIDIA container toolkit when the base image lacks them, pulls the qix container
-(`ghcr.io/iturintel/qix:<version>-cu12`), and installs three systemd units and one script. For Google Cloud you can
+(`ghcr.io/iturainfra/qix:<version>-cu12`), and installs three systemd units and one script. For Google Cloud you can
 launch the public image; for AWS and Azure you build your own in your own account.
 
 ## What happens at boot
@@ -133,15 +133,15 @@ None go in a file. Each builder signs in the way its cloud's own tools do:
 ```bash
 # AWS (Ubuntu 22.04 base; -var aws_ubuntu_release=24.04 for the 24.04 base)
 packer build -only='amazon-ebs.qix' \
-  -var qix_image=ghcr.io/iturintel/qix:<version>-cu12 -var aws_region=us-east-1 deploy/cloud-images
+  -var qix_image=ghcr.io/iturainfra/qix:<version>-cu12 -var aws_region=us-east-1 deploy/cloud-images
 
 # Google Cloud
 packer build -only='googlecompute.qix' \
-  -var qix_image=ghcr.io/iturintel/qix:<version>-cu12 -var gcp_project_id=<project> deploy/cloud-images
+  -var qix_image=ghcr.io/iturainfra/qix:<version>-cu12 -var gcp_project_id=<project> deploy/cloud-images
 
 # Azure (the resource group must exist)
 packer build -only='azure-arm.qix' \
-  -var qix_image=ghcr.io/iturintel/qix:<version>-cu12 \
+  -var qix_image=ghcr.io/iturainfra/qix:<version>-cu12 \
   -var azure_subscription_id=<subscription> -var azure_resource_group=<group> deploy/cloud-images
 ```
 
@@ -151,7 +151,7 @@ The build machine needs no GPU. Google Cloud and Azure default to a CPU machine 
 boot the base image, install the packages and pull the container: the Google Cloud build took 11 min 36 s (Packer
 1.16.3). Every variable, with its default, is in [qix.pkr.hcl](qix.pkr.hcl).
 
-`qix_image` defaults to `ghcr.io/iturintel/qix:0.1.4-cu12`, a version tag. It does not default to `:latest`, because
+`qix_image` defaults to `ghcr.io/iturainfra/qix:0.1.4-cu12`, a version tag. It does not default to `:latest`, because
 a tag like that can be moved to another build, and then two builds of the same template would differ. Pass
 `-var qix_image=...` to bake in another version.
 
@@ -159,7 +159,7 @@ a tag like that can be moved to another build, and then two builds of the same t
 
 The image family `qix` in project `iturai-qix-images` is public: any signed-in Google account may
 launch its image. The machine runs in your own project, so you need GPU quota there. The image holds qix 0.1.3
-(`ghcr.io/iturintel/qix:0.1.3-cu12`) and is 150 GB, so the boot disk must be 150 GB or more.
+(`ghcr.io/iturainfra/qix:0.1.3-cu12`) and is 150 GB, so the boot disk must be 150 GB or more.
 
 In the Google Cloud console, open Compute Engine > VM instances > Create instance and set:
 
@@ -277,7 +277,7 @@ After a change to the user-data (stop the machine, edit, start), the next boot r
 
 On 2026-12-16, on Google Cloud only:
 
-- Build: `packer build -only='googlecompute.qix' -var qix_image=ghcr.io/iturintel/qix:0.1.4-cu12
+- Build: `packer build -only='googlecompute.qix' -var qix_image=ghcr.io/iturainfra/qix:0.1.4-cu12
   -var gcp_project_id=<project>`, with every other variable at its default, finished in 11 min 36 s (Packer 1.16.3).
   It made the 150 GB image in family `qix` named at the top of this page. The default base family
   `common-cu129-ubuntu-2204-nvidia-580` exists and built.

@@ -201,11 +201,13 @@ struct Reader {
     }
     return n;
   }
+  // An empty array has no storage: v.data() is null, and memcpy's pointers must not be, even
+  // for zero bytes. The three array readers below copy only when there is an element.
   std::vector<float> vec_f32() {
     const int32_t n = count();
     need(static_cast<size_t>(n) * sizeof(float));
     std::vector<float> v(static_cast<size_t>(n));
-    std::memcpy(v.data(), p, v.size() * sizeof(float));
+    if (n > 0) std::memcpy(v.data(), p, v.size() * sizeof(float));
     p += v.size() * sizeof(float);
     return v;
   }
@@ -213,7 +215,7 @@ struct Reader {
     const int32_t n = count();
     need(static_cast<size_t>(n) * sizeof(int32_t));
     std::vector<int32_t> v(static_cast<size_t>(n));
-    std::memcpy(v.data(), p, v.size() * sizeof(int32_t));
+    if (n > 0) std::memcpy(v.data(), p, v.size() * sizeof(int32_t));
     p += v.size() * sizeof(int32_t);
     return v;
   }
@@ -223,7 +225,7 @@ struct Reader {
     const int32_t n = count();
     need(static_cast<size_t>(n) * sizeof(T));
     std::vector<T> v(static_cast<size_t>(n));
-    std::memcpy(v.data(), p, v.size() * sizeof(T));
+    if (n > 0) std::memcpy(v.data(), p, v.size() * sizeof(T));
     p += v.size() * sizeof(T);
     return v;
   }
@@ -235,6 +237,12 @@ struct Reader {
     return v;
   }
 };
+
+// The fewest bytes one admission takes in a payload: its fixed fields and the two
+// empty length-prefixed arrays (req_id, prompt count, max_output, task,
+// num_spec_tokens, extra_key_lo, extra_key_hi, params count).
+constexpr size_t kMinAdmissionBytes =
+    3 * sizeof(uint64_t) + 5 * sizeof(int32_t);
 
 std::vector<uint8_t> serialize(const TpBatchFrame &f) {
   std::vector<uint8_t> b;
@@ -301,6 +309,9 @@ TpBatchFrame deserialize(const std::vector<uint8_t> &b) {
   f.query_start_loc = r.vec_i32();
   f.sample_indices = r.vec_i32();
   const int32_t n_adm = r.count();
+  // The counts of the two element lists are checked against the bytes left before
+  // anything is allocated, as the vector readers above do.
+  r.need(static_cast<size_t>(n_adm) * kMinAdmissionBytes);
   f.admissions.resize(static_cast<size_t>(n_adm));
   for (TpAdmission &a : f.admissions) {
     a.req_id = r.u64();
@@ -313,6 +324,7 @@ TpBatchFrame deserialize(const std::vector<uint8_t> &b) {
     a.params = r.bytes();
   }
   const int32_t n_fin = r.count();
+  r.need(static_cast<size_t>(n_fin) * sizeof(uint64_t));
   f.finished.resize(static_cast<size_t>(n_fin));
   for (uint64_t &rid : f.finished) rid = r.u64();
   f.control = r.i32();

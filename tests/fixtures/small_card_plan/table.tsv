@@ -1,0 +1,120 @@
+# The small-card plan table: one row per small model on one small card (one GPU, bf16, no flags).
+# Tab-separated; a line starting with # is a comment. Checked on CPU by two core tests:
+#   launcher column  ServeAutoSmallCards.EveryRowGetsItsLauncherVerdict (tests/test_serve_auto.cpp)
+#   runtime column   tests/test_small_card_plan_table.py
+#
+# model            a key of models.json.
+# card             a row of cards.tsv, which is also the --assume-node family.
+# launcher         what tnd-serve decides before any weight loads: "fits" or "refuse". A third value,
+#                  "wrongly-fits", marks a known finding: the launcher accepts the start today, and a run of ours
+#                  shows it cannot work. The test does not hold the launcher to that answer, and it fails when a
+#                  row says "fits" while its runtime column says "refuse", so a new case cannot hide as a pass.
+# runtime          what the runner decides once the weights are loaded and the start-up probe has measured its
+#                  reserves: "pool" (a KV pool above the floor of 512 blocks), "refuse" (it stops with a message),
+#                  or "-" (not checked: the source column says why).
+# torch_total_gib  the card's total as torch read it on that run, when it differs from the card's row in cards.tsv.
+# used_gib         device memory in use when the pool is priced: the weights and the start-up state.
+# reserve_gib      what the probe keeps out of the pool: graph captures and buffers, one prompt step, and, in runs
+#                  since 2026-12-19, sampling at the row cap.
+# logged_blocks    the KV blocks that start logged. The test must come within 5 % of it. Empty when the row's bytes
+#                  are not that card's own.
+# source           where used_gib and reserve_gib come from:
+#                    measured     the "memory measured at startup" line of our run on that card, on that date;
+#                    carried      the same model's line on the nearest card we ran. Not measured on this card;
+#                    lower bound  less memory than the real start holds: the resident weights alone, or the memory a
+#                                 run logged in use with no reserves. A refusal at a lower bound holds for the real start.
+#
+# To add a cell: add a row. To correct a carried row: run the model on the card and copy the line's numbers.
+model	card	launcher	runtime	torch_total_gib	used_gib	reserve_gib	logged_blocks	source
+Qwen/Qwen2.5-0.5B-Instruct	rtx5070	fits	pool		2.5	1.38	30349	measured: 5070 run 2026-12-17
+Qwen/Qwen2.5-1.5B-Instruct	rtx5070	fits	pool		4.6	1.02	8947	measured: 5070 run 2026-12-17
+Qwen/Qwen2.5-3B-Instruct	rtx5070	fits	-					no run of ours gives the runtime's inputs for this cell
+Qwen/Qwen2.5-7B-Instruct	rtx5070	refuse	refuse		14.19	0.00		lower bound: the resident weights alone (checkpoint headers), no start-up state and no reserves
+Qwen/Qwen3-0.6B	rtx5070	fits	pool		2.8	0.61	3515	measured: 5070 run 2026-12-17
+Qwen/Qwen3-4B	rtx5070	fits	pool		9.3	0.76		measured: 5070 run 2026-12-17: this start logged the pool at its floor of 512 blocks, the defect the 12 GB rule fixed
+Qwen/Qwen3-4B	rtx5070	fits	pool	11.59	8.4	1.67	693	measured: 5070 run 2026-12-21, with the 12 GB rule
+Qwen/Qwen3-8B	rtx5070	refuse	refuse		15.26	0.00		lower bound: the resident weights alone (checkpoint headers), no start-up state and no reserves
+Qwen/Qwen3-14B	rtx5070	refuse	refuse		27.51	0.00		lower bound: the resident weights alone (checkpoint headers), no start-up state and no reserves
+TinyLlama/TinyLlama-1.1B-Chat-v1.0	rtx5070	fits	pool		3.7	0.84	14713	measured: 5070 run 2026-12-17
+unsloth/Llama-3.2-1B-Instruct	rtx5070	fits	pool		3.9	1.02	9281	measured: 5070 run 2026-12-17
+unsloth/Llama-3.2-3B-Instruct	rtx5070	fits	pool		7.7	0.79	560	measured: 5070 run 2026-12-17
+unsloth/Meta-Llama-3.1-8B-Instruct	rtx5070	refuse	refuse		14.96	0.00		lower bound: the resident weights alone (checkpoint headers), no start-up state and no reserves
+unsloth/mistral-7b-instruct-v0.3	rtx5070	refuse	refuse		13.50	0.00		lower bound: the resident weights alone (checkpoint headers), no start-up state and no reserves
+Qwen/Qwen2.5-0.5B-Instruct	rtx5070ti	fits	pool		2.6	3.55	37111	measured: 5070 Ti run 2026-12-19
+Qwen/Qwen2.5-1.5B-Instruct	rtx5070ti	fits	pool		4.7	1.16		carried: used and reserves of the 5080 run 2026-12-17, on the host that read 15.47 GiB; not measured on this card
+Qwen/Qwen2.5-3B-Instruct	rtx5070ti	fits	-					no run of ours gives the runtime's inputs for this cell
+Qwen/Qwen2.5-7B-Instruct	rtx5070ti	refuse	-					the launcher refuses this start before any load; the weights alone leave room for the floor, so a lower bound decides nothing
+Qwen/Qwen3-0.6B	rtx5070ti	fits	pool		3.0	0.63		carried: used and reserves of the 5080 run 2026-12-18; not measured on this card
+Qwen/Qwen3-4B	rtx5070ti	fits	pool		9.4	0.85	1252	measured: 5070 Ti run 2026-12-19
+Qwen/Qwen3-8B	rtx5070ti	refuse	refuse		15.26	0.00		lower bound: the resident weights alone (checkpoint headers), no start-up state and no reserves
+Qwen/Qwen3-14B	rtx5070ti	refuse	refuse		27.51	0.00		lower bound: the resident weights alone (checkpoint headers), no start-up state and no reserves
+TinyLlama/TinyLlama-1.1B-Chat-v1.0	rtx5070ti	fits	pool		3.8	0.86		carried: used and reserves of the 5080 run 2026-12-18; not measured on this card
+unsloth/Llama-3.2-1B-Instruct	rtx5070ti	fits	pool		4.0	1.15		carried: used and reserves of the 5080 run 2026-12-18; not measured on this card
+unsloth/Llama-3.2-3B-Instruct	rtx5070ti	fits	pool		7.8	0.92	2478	measured: 5070 Ti run 2026-12-19
+unsloth/Meta-Llama-3.1-8B-Instruct	rtx5070ti	refuse	refuse		14.96	0.00		lower bound: the resident weights alone (checkpoint headers), no start-up state and no reserves
+unsloth/mistral-7b-instruct-v0.3	rtx5070ti	refuse	-					the launcher refuses this start before any load; the weights alone leave room for the floor, so a lower bound decides nothing
+Qwen/Qwen2.5-0.5B-Instruct	rtx5080	fits	pool		2.7	1.67	47449	measured: 5080 run 2026-12-18
+Qwen/Qwen2.5-1.5B-Instruct	rtx5080	fits	pool	15.47	4.7	1.16	16490	measured: 5080 run 2026-12-17, on the host that read 15.47 GiB
+Qwen/Qwen2.5-3B-Instruct	rtx5080	fits	-					no run of ours gives the runtime's inputs for this cell
+Qwen/Qwen2.5-7B-Instruct	rtx5080	refuse	-					the launcher refuses this start before any load; the weights alone leave room for the floor, so a lower bound decides nothing
+Qwen/Qwen3-0.6B	rtx5080	fits	pool		3.0	0.63	5504	measured: 5080 run 2026-12-18
+Qwen/Qwen3-4B	rtx5080	fits	pool		9.4	0.78	1291	measured: 5080 run 2026-12-18
+Qwen/Qwen3-8B	rtx5080	refuse	refuse		15.26	0.00		lower bound: the resident weights alone (checkpoint headers), no start-up state and no reserves
+Qwen/Qwen3-14B	rtx5080	refuse	refuse		27.51	0.00		lower bound: the resident weights alone (checkpoint headers), no start-up state and no reserves
+TinyLlama/TinyLlama-1.1B-Chat-v1.0	rtx5080	fits	pool		3.8	0.86	24815	measured: 5080 run 2026-12-18
+unsloth/Llama-3.2-1B-Instruct	rtx5080	fits	pool		4.0	1.15	16021	measured: 5080 run 2026-12-18
+unsloth/Llama-3.2-3B-Instruct	rtx5080	fits	pool		7.8	0.83	2542	measured: 5080 run 2026-12-18
+unsloth/Meta-Llama-3.1-8B-Instruct	rtx5080	refuse	refuse		14.96	0.00		lower bound: the resident weights alone (checkpoint headers), no start-up state and no reserves
+unsloth/mistral-7b-instruct-v0.3	rtx5080	refuse	-					the launcher refuses this start before any load; the weights alone leave room for the floor, so a lower bound decides nothing
+Qwen/Qwen2.5-0.5B-Instruct	rtx5090	fits	pool		3.3	2.08	118849	measured: 5090 run 2026-12-16
+Qwen/Qwen2.5-1.5B-Instruct	rtx5090	fits	pool		5.4	2.00	46213	measured: 5090 run 2026-12-16
+Qwen/Qwen2.5-3B-Instruct	rtx5090	fits	-					no run of ours gives the runtime's inputs for this cell
+Qwen/Qwen2.5-7B-Instruct	rtx5090	fits	pool		17.1	1.99	9425	measured: 5090 run 2026-12-16
+Qwen/Qwen3-0.6B	rtx5090	fits	pool		2.1	1.01	13503	measured: 5090 run 2026-12-16
+Qwen/Qwen3-4B	rtx5090	fits	pool		10.1	1.22	7201	measured: 5090 run 2026-12-16
+Qwen/Qwen3-8B	rtx5090	fits	pool		17.8	1.28	3637	measured: 5090 run 2026-12-16
+Qwen/Qwen3-14B	rtx5090	wrongly-fits	refuse		30.19	0.00		lower bound: the device memory the 5090 run 2026-12-16 logged in use after the graph captures (30.19 of 31.40 GiB), no probe reserves. That start ran out of memory; the start-up refusal did not exist yet
+TinyLlama/TinyLlama-1.1B-Chat-v1.0	rtx5090	fits	pool		4.4	1.27	63855	measured: 5090 run 2026-12-16
+unsloth/Llama-3.2-1B-Instruct	rtx5090	fits	pool		5.4	2.26	39865	measured: 5090 run 2026-12-16
+unsloth/Llama-3.2-3B-Instruct	rtx5090	fits	pool		8.5	1.34	10068	measured: 5090 run 2026-12-16
+unsloth/Meta-Llama-3.1-8B-Instruct	rtx5090	fits	pool		17.6	1.36	4170	measured: 5090 run 2026-12-16
+unsloth/mistral-7b-instruct-v0.3	rtx5090	fits	pool		16.1	1.35	4968	measured: 5090 run 2026-12-16
+Qwen/Qwen2.5-0.5B-Instruct	rtx4090	fits	pool		3.3	2.08		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+Qwen/Qwen2.5-1.5B-Instruct	rtx4090	fits	pool		5.0	1.57	31636	measured: 4090 run 2026-12-22
+Qwen/Qwen2.5-3B-Instruct	rtx4090	fits	-					no run of ours gives the runtime's inputs for this cell
+Qwen/Qwen2.5-7B-Instruct	rtx4090	fits	pool		17.1	1.99		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+Qwen/Qwen3-0.6B	rtx4090	fits	pool		2.1	1.01		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+Qwen/Qwen3-4B	rtx4090	fits	pool		10.1	1.22		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+Qwen/Qwen3-8B	rtx4090	fits	pool		17.8	1.28		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+Qwen/Qwen3-14B	rtx4090	refuse	refuse		27.51	0.00		lower bound: the resident weights alone (checkpoint headers), no start-up state and no reserves
+TinyLlama/TinyLlama-1.1B-Chat-v1.0	rtx4090	fits	pool		4.4	1.27		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+unsloth/Llama-3.2-1B-Instruct	rtx4090	fits	pool		5.4	2.26		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+unsloth/Llama-3.2-3B-Instruct	rtx4090	fits	pool		8.5	1.34		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+unsloth/Meta-Llama-3.1-8B-Instruct	rtx4090	fits	pool		17.6	1.36		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+unsloth/mistral-7b-instruct-v0.3	rtx4090	fits	pool		16.1	1.35		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+Qwen/Qwen2.5-0.5B-Instruct	l4	fits	pool		3.3	2.08		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+Qwen/Qwen2.5-1.5B-Instruct	l4	fits	pool		5.4	2.00		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+Qwen/Qwen2.5-3B-Instruct	l4	fits	-					no run of ours gives the runtime's inputs for this cell
+Qwen/Qwen2.5-7B-Instruct	l4	fits	pool		17.1	1.99		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+Qwen/Qwen3-0.6B	l4	fits	pool		2.1	1.01		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+Qwen/Qwen3-4B	l4	fits	pool		10.1	1.22		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+Qwen/Qwen3-8B	l4	fits	pool		17.8	1.28		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+Qwen/Qwen3-14B	l4	refuse	refuse		27.51	0.00		lower bound: the resident weights alone (checkpoint headers), no start-up state and no reserves
+TinyLlama/TinyLlama-1.1B-Chat-v1.0	l4	fits	pool		4.4	1.27		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+unsloth/Llama-3.2-1B-Instruct	l4	fits	pool		5.4	2.26		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+unsloth/Llama-3.2-3B-Instruct	l4	fits	pool		8.5	1.34		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+unsloth/Meta-Llama-3.1-8B-Instruct	l4	fits	pool		17.6	1.36		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+unsloth/mistral-7b-instruct-v0.3	l4	fits	pool		16.1	1.35		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+Qwen/Qwen2.5-0.5B-Instruct	a100-40	fits	pool		3.3	2.08		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+Qwen/Qwen2.5-1.5B-Instruct	a100-40	fits	pool		5.4	2.00		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+Qwen/Qwen2.5-3B-Instruct	a100-40	fits	-					no run of ours gives the runtime's inputs for this cell
+Qwen/Qwen2.5-7B-Instruct	a100-40	fits	pool		17.1	1.99		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+Qwen/Qwen3-0.6B	a100-40	fits	pool		2.1	1.01		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+Qwen/Qwen3-4B	a100-40	fits	pool		10.1	1.22		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+Qwen/Qwen3-8B	a100-40	fits	pool		17.8	1.28		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+Qwen/Qwen3-14B	a100-40	fits	-					no run of ours gives the runtime's inputs for this cell
+TinyLlama/TinyLlama-1.1B-Chat-v1.0	a100-40	fits	pool		4.4	1.27		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+unsloth/Llama-3.2-1B-Instruct	a100-40	fits	pool		5.4	2.26		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+unsloth/Llama-3.2-3B-Instruct	a100-40	fits	pool		8.5	1.34		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+unsloth/Meta-Llama-3.1-8B-Instruct	a100-40	fits	pool		17.6	1.36		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card
+unsloth/mistral-7b-instruct-v0.3	a100-40	fits	pool		16.1	1.35		carried: used and reserves of the 5090 run 2026-12-16; not measured on this card

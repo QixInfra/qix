@@ -16,7 +16,7 @@ Type=oneshot
 RemainAfterExit=yes
 Environment=QIX_HOST=127.0.0.1
 Environment=QIX_PORT=8000
-Environment=QIX_IMAGE=ghcr.io/iturintel/qix:latest
+Environment=QIX_IMAGE=ghcr.io/iturainfra/qix:latest
 EnvironmentFile=/etc/qix/image.env
 EnvironmentFile=/run/qix/qix.env
 ExecStartPre=-/usr/bin/docker rm -f qix

@@ -5,6 +5,18 @@
 
 namespace tnd {
 
+void cache_key_from_salt(const char* salt, size_t n, uint8_t out_key[16]) {
+  // The seed separates a salt digest from every other XXH3 use in the engine.
+  static constexpr uint64_t kSaltSeed = 0x544C41532E444E54ull; // "TND.SALT"
+  const XXH128_hash_t h = XXH3_128bits_withSeed(salt, n, kSaltSeed);
+  uint64_t lo = h.low64, hi = h.high64;
+  if (lo == 0 && hi == 0) lo = 1; // zero means "no key" (request.h)
+  for (int b = 0; b < 8; ++b) {
+    out_key[b] = static_cast<uint8_t>(lo >> (8 * b));
+    out_key[8 + b] = static_cast<uint8_t>(hi >> (8 * b));
+  }
+}
+
 BlockHasher::BlockHasher(int32_t block_size, uint64_t extra_key_lo,
                          uint64_t extra_key_hi)
     : block_size_(block_size), tokens_in_current_block_(0), prev_hash_lo_(0),

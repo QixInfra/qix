@@ -4,12 +4,12 @@ The qix container image runs the server with one command on any x86_64 Linux mac
 driver and the NVIDIA Container Toolkit. The image is `linux/amd64` only. Nothing else is installed on the machine:
 the image holds Python, torch, the CUDA libraries and qix.
 
-The image is public on GitHub Container Registry as `ghcr.io/iturintel/qix:0.1.3-cu12`; pulling it needs no login. The
-download is about 10.1 GB compressed (4 min 14 s on one test machine). Pin the version tag: `latest` currently points
-at an older build of 0.1.3 (2026-12-08) than `0.1.3-cu12` (2026-12-10) ([Tags](#tags)).
+The image is on GitHub Container Registry as `ghcr.io/iturainfra/qix:<version>-cu12`; pulling it needs no login. `0.1.4-cu12` is not published yet: use `0.1.3-cu12` until it is. The
+download is about 10.1 GB compressed (4 min 14 s on one test machine). Pin the version tag rather than `latest`
+([Tags](#tags)).
 
 ```bash
-docker run --gpus all -p 8000:8000 -v qix:/cache ghcr.io/iturintel/qix:0.1.3-cu12 Qwen/Qwen2.5-7B-Instruct
+docker run --gpus all -p 8000:8000 -v qix:/cache ghcr.io/iturainfra/qix:0.1.3-cu12 Qwen/Qwen2.5-7B-Instruct
 ```
 
 - `--gpus all` gives the container every GPU. `--gpus '"device=0,1"'` gives it two.
@@ -62,7 +62,7 @@ Any `qix-serve` flag can also follow the model on the command line
 
 ```bash
 docker run --gpus all -p 127.0.0.1:8000:8000 -v qix:/cache -e HF_TOKEN \
-  ghcr.io/iturintel/qix:0.1.3-cu12 meta-llama/Llama-3.1-8B-Instruct --max-num-seqs 64
+  ghcr.io/iturainfra/qix:0.1.3-cu12 meta-llama/Llama-3.1-8B-Instruct --max-num-seqs 64
 ```
 
 ## What happens at start
@@ -99,7 +99,7 @@ Measured start times, `0.1.3-cu12` with Qwen/Qwen2.5-0.5B-Instruct on one NVIDIA
 
 A larger model takes longer; no other model was timed. `docker stop -t 30` took 2 s on that machine.
 
-A command found on the image's `PATH` runs instead of the server: `docker run --rm -it ghcr.io/iturintel/qix:0.1.3-cu12 bash`.
+A command found on the image's `PATH` runs instead of the server: `docker run --rm -it ghcr.io/iturainfra/qix:0.1.3-cu12 bash`.
 
 ## Local models
 
@@ -107,7 +107,7 @@ Mount the folder and pass its path inside the container:
 
 ```bash
 docker run --gpus all -p 127.0.0.1:8000:8000 -v qix:/cache -v /srv/models:/models:ro \
-  ghcr.io/iturintel/qix:0.1.3-cu12 /models/Qwen2.5-7B-Instruct
+  ghcr.io/iturainfra/qix:0.1.3-cu12 /models/Qwen2.5-7B-Instruct
 ```
 
 ## Shared memory
@@ -125,7 +125,7 @@ port published on `127.0.0.1`:
 QIX_MODEL=Qwen/Qwen2.5-7B-Instruct docker compose -f deploy/docker/compose.yaml up -d
 ```
 
-The file uses `ghcr.io/iturintel/qix:0.1.3-cu12`. Compose reads `QIX_MODEL` for every command, so `docker compose ps`
+The file uses `ghcr.io/iturainfra/qix:0.1.4-cu12`. Compose reads `QIX_MODEL` for every command, so `docker compose ps`
 and `docker compose down` stop with an interpolation error unless `QIX_MODEL` is set too.
 
 ## The cache volume and file owners
@@ -138,15 +138,15 @@ directory (`-v /srv/qix-cache:/cache`) must be writable by uid `1000`, or run th
 
 | Tag | What it holds |
 |---|---|
-| `ghcr.io/iturintel/qix:<version>-cu12` | one release, for example `0.1.3-cu12`, on CUDA 12.9: `iturai-qix==<version>` from PyPI |
-| `ghcr.io/iturintel/qix:latest` | meant to be the newest release |
+| `ghcr.io/iturainfra/qix:<version>-cu12` | one release, for example `0.1.4-cu12`, on CUDA 12.9: `iturai-qix==<version>` from PyPI |
+| `ghcr.io/iturainfra/qix:latest` | meant to be the newest release |
 
-Published today: `0.1.3-cu12` (built 2026-12-10) and `latest` (built 2026-12-08). Both hold iturai-qix 0.1.3 from the
-same commit, but they are different builds: `latest` points at the older one and has not been moved. Pin
-`0.1.3-cu12`. There is no image for 0.1.0 or 0.1.2.
+Every image is at `ghcr.io/iturainfra/qix`, 0.1.3 included. An address with another owner is from one of the
+repository's earlier names and does not pull. There is no image for 0.1.0 or 0.1.2.
 
-Each image carries a signed build provenance attestation:
-`gh attestation verify oci://ghcr.io/iturintel/qix:<tag> --owner iturintel`.
+Each image from 0.1.4 on carries a signed build provenance attestation:
+`gh attestation verify oci://ghcr.io/iturainfra/qix:<tag> --owner Iturainfra`. The command refuses the 0.1.3 image,
+which was built under an earlier name.
 
 ## Build the image yourself
 

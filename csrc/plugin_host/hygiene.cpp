@@ -1,7 +1,7 @@
 // hygiene.cpp -- what the loader checks about a plugin's path before dlopen.
 //
 // Loading hygiene, not security (D39 line 44; plugin-seams §3.13 options A+B;
-// Hillel's decision 2026-11-24). The checks refuse a path that a typo, a relative
+// decided 2026-11-24). The checks refuse a path that a typo, a relative
 // search, or a directory other users can write could change. They prove nothing
 // about what the library does: there is no hash and no signature here.
 #if defined(__linux__)

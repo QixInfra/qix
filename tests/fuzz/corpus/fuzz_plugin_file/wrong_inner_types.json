@@ -1,0 +1,1 @@
+{"version": 1, "plugins": [{"name": "", "path": 7, "enabled": "yes", "kinds": [3, null], "config": {"k": 1}}], "prefer": {"nokind": "x", "allocator": 3}}

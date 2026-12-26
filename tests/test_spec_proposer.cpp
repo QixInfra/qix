@@ -752,13 +752,25 @@ TEST(SpecProposerTest, ServeLoopFeedsGovernorAcceptsAndStepTime) {
   auto sink = std::make_shared<server::CollectingSink>();
   server::ServerSamplingParams sp;
   sp.temperature = 0.0f;  // greedy admission (Track C PR 1)
+  // Qwen2.5-0.5B-Instruct's generation_config.json sets repetition_penalty 1.1
+  // as the server default. The served forward applies it, so a
+  // request that keeps it takes K = 0; one that sends 1.0 drafts, and the
+  // /metrics pair below counts its drafts (with the penalty ignored
+  // and K = 0, /metrics read 0).
+  sp.repetition_penalty = 1.0f;
   sp.max_new_tokens = 12;
   std::vector<int32_t> prompt = {10, 20, 30, 31, 32, 33, 34, 10, 20};
   auto sub = loop.submit(prompt, sp, sink);
   ASSERT_TRUE(sub.accepted);
 
   loop.run_until_drained_for_test(/*max_steps=*/16);
+  EXPECT_EQ(loop.spec_no_draft(), 0u);
   EXPECT_GE(saw_verify_steps, 1);
+  // The /metrics pair (vllm:spec_decode_num_drafts_total and
+  // vllm:spec_decode_num_accepted_tokens_total) reads these counters.
+  const server::LoopCounters counters = loop.loop_counters();
+  EXPECT_GE(counters.spec_drafts, 1u);
+  EXPECT_GE(counters.spec_accepted_tokens, 1u);
 
   const auto pstats = loop.spec_proposer_stats();
   EXPECT_GE(pstats.slot_hits, 1);
@@ -769,6 +781,90 @@ TEST(SpecProposerTest, ServeLoopFeedsGovernorAcceptsAndStepTime) {
   // Acceptance on position 0 was 100%, so alpha[0] moved above init_alpha (0.50).
   ASSERT_FALSE(gstats.alpha.empty());
   EXPECT_GT(gstats.alpha[0], 0.50);
+}
+
+// The admission flag in both states. The production value (the forward
+// applies penalties) gives a penalised request K = 0, and only that request:
+// an unpenalised one still drafts. With the flag false, the penalised request
+// drafts too.
+TEST(SpecProposerTest, ServeLoopPenaltyRefusalFollowsForwardHistoryFlag) {
+  EXPECT_TRUE(server::ServeLoop::kForwardAppliesPenalties);
+  for (const bool history : {false, true}) {
+    SCOPED_TRACE(history ? "forward applies penalties" : "admission as if it did not");
+    server::ServeConfig cfg;
+    cfg.num_blocks = 64;
+    cfg.block_size = 16;
+    cfg.max_num_seqs = 4;
+    cfg.max_num_tokens = 256;
+    cfg.max_blocks_per_seq = 8;
+    cfg.enable_caching = false;
+    cfg.num_spec_tokens = 4;
+    std::vector<uint64_t> drafted_ids;
+    server::ForwardSampleFn fwd = [&](const BatchAssembler::AssembledBatch& b,
+                                      const server::ServerSamplingParams&,
+                                      const std::vector<std::vector<int32_t>>*,
+                                      const server::RowSampling*,
+                                      uint64_t* out_ids, int32_t* out_toks,
+                                      bool* out_fin, int32_t* out_acc,
+                                      int32_t* out_new_ids,
+                                      int32_t* out_new_off) -> int32_t {
+      int32_t cursor = 0;
+      if (out_new_off) out_new_off[0] = 0;
+      for (int32_t i = 0; i < b.num_reqs; ++i) {
+        out_ids[i] = b.req_ids[i];
+        out_fin[i] = false;
+        const int32_t k = b.spec_k ? b.spec_k[i] : 0;
+        const int32_t lo = b.query_start_loc[i];
+        if (k > 0) {
+          drafted_ids.push_back(b.req_ids[i]);
+          for (int32_t j = 0; j < k; ++j)
+            out_new_ids[cursor++] = b.token_ids[lo + 1 + j];
+          out_new_ids[cursor++] = 35;
+          out_acc[i] = k + 1;
+          out_toks[i] = b.token_ids[lo + 1];
+        } else {
+          out_new_ids[cursor++] = 30;
+          out_acc[i] = 1;
+          out_toks[i] = 30;
+        }
+        if (out_new_off) out_new_off[i + 1] = cursor;
+      }
+      return b.num_reqs;
+    };
+    server::DecodeFn dec = [](const std::vector<int32_t>& ids) {
+      return std::string(ids.size(), 'x');
+    };
+    server::ServeLoop loop(cfg, fwd, dec);
+    loop.set_forward_applies_penalties_for_test(history);
+    loop.enable_ngram_proposer(/*min_ngram=*/2, /*max_ngram=*/4,
+                               /*max_spec_tokens=*/4);
+    loop.open_for_test();
+
+    server::ServerSamplingParams penalised;
+    penalised.temperature = 0.0f;
+    penalised.repetition_penalty = 1.1f;
+    penalised.max_new_tokens = 12;
+    server::ServerSamplingParams plain = penalised;
+    plain.repetition_penalty = 1.0f;
+    const std::vector<int32_t> prompt = {10, 20, 30, 31, 32, 33, 34, 10, 20};
+    auto pen_sub = loop.submit(prompt, penalised,
+                               std::make_shared<server::CollectingSink>());
+    auto plain_sub = loop.submit(prompt, plain,
+                                 std::make_shared<server::CollectingSink>());
+    ASSERT_TRUE(pen_sub.accepted);
+    ASSERT_TRUE(plain_sub.accepted);
+    loop.run_until_drained_for_test(/*max_steps=*/16);
+
+    EXPECT_EQ(loop.spec_admitted(), 2u);
+    EXPECT_EQ(loop.spec_no_draft(), history ? 1u : 0u);
+    const auto drafted = [&](uint64_t id) {
+      return std::find(drafted_ids.begin(), drafted_ids.end(), id) !=
+             drafted_ids.end();
+    };
+    EXPECT_TRUE(drafted(plain_sub.id));
+    EXPECT_EQ(drafted(pen_sub.id), !history);
+    EXPECT_GE(loop.loop_counters().spec_drafts, 1u);
+  }
 }
 
 // =========================================================================

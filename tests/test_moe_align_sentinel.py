@@ -65,6 +65,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 PY_DIR = REPO / "python"
@@ -653,7 +654,7 @@ class Fp8TwinTest(unittest.TestCase):
             fmt = _fmt()
             saved = (fmt.check_fp8_operands, fmt.get_fp8_config)
             fmt.check_fp8_operands = lambda *a, **k: None
-            fmt.get_fp8_config = fmt.get_default_config
+            fmt.get_fp8_config = lambda *a, **_: fmt.get_default_config(*a)
             try:
                 with _Rig(fmt) as rec:
                     fmt.fused_experts_fp8(
@@ -673,7 +674,7 @@ class Fp8TwinTest(unittest.TestCase):
             fmt = _fmt()
             saved = (fmt.check_fp8_operands, fmt.get_fp8_config)
             fmt.check_fp8_operands = lambda *a, **k: None
-            fmt.get_fp8_config = fmt.get_default_config
+            fmt.get_fp8_config = lambda *a, **_: fmt.get_default_config(*a)
             try:
                 with _Rig(fmt) as rec:
                     fmt.fused_experts_fp8(x, w1, w2, wts, ids,
@@ -841,6 +842,24 @@ class ConfigFilenameDtypeTest(unittest.TestCase):
             rows = fmt._filtered_tuned_configs_fp8(128, 768, "NVIDIA_H200")
             self.assertTrue(rows)
             self.assertTrue(all(fmt.fp8_config_eligible(c) for c in rows.values()))
+
+    def test_w8a8_reads_its_own_table_and_the_w8a16_arm_never_does(self):
+        with _sandbox():
+            fmt = _fmt()
+            row = {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128,
+                   "GROUP_SIZE_M": 32, "num_warps": 4, "num_stages": 3}
+            load = fmt._load_tuned_configs
+            own = lambda E, N, dev, dtype=None: (
+                {8192: row} if (dev, dtype) == ("NVIDIA_H200", "fp8_w8a8") else load(E, N, dev, dtype))
+            with mock.patch.object(fmt, "_load_tuned_configs", own), \
+                    mock.patch.object(fmt, "_device_name", lambda: "NVIDIA_H200"), \
+                    mock.patch.object(fmt, "_device_capability", lambda: (9, 0)):
+                fmt._resolve_tile_table.cache_clear()
+                w8a8 = fmt.get_fp8_config(8192, 128, 768, 2048, 8, act_fp8=True)
+                w8a16 = fmt.get_fp8_config(8192, 128, 768, 2048, 8, act_fp8=False)
+                fmt._resolve_tile_table.cache_clear()
+            self.assertEqual(w8a8, row)
+            self.assertNotEqual(w8a16, row)
 
 
 if __name__ == "__main__":

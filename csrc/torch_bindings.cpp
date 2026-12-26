@@ -23,6 +23,7 @@
 
 #include "csrc/core/cuda_graph_buffers.h"
 #include "csrc/norm/rmsnorm.h" // tnd::norm::launch_rmsnorm, launch_fused_add_rmsnorm
+#include "csrc/moe/moe_align.h" // tnd::moe::launch_moe_align
 #include "csrc/sampling/spec_verify.cuh" // tnd::launch_spec_verify_T
 #ifdef TND_ENABLE_FLASHINFER
 #include "csrc/attention/flashinfer_decode.h" // tnd::flashinfer_paged_decode (torch-free kernel)
@@ -1868,11 +1869,14 @@ torch::Tensor fp8_w8a8_linear_sm90_torch(torch::Tensor x, torch::Tensor w_fp8,
 //
 //   x        [R, Kx]                bf16, rows sorted by expert; Kx <= K is the
 //                                   model's real width (TMA zero-fills the rest)
-//   w_packed [E, N, K/2]            uint8, two e2m1 values per byte, low nibble
-//                                   first; N and K zero-padded to multiples of 128
+//   w_packed [E, w_rows, w_k/2]     uint8, two e2m1 values per byte in the kernel's
+//                                   word order; the weight's own rows and K, each a
+//                                   whole word block (16 rows, 64 values). Not padded
+//                                   to the tile: TMA zero-fills past both
 //   w_scale  [E, N/64, K/128, 256]  uint8, the checkpoint's raw E8M0 bytes in the
 //                                   collective's fold-block order (not converted:
-//                                   tnd.kernels.moe_gemm.prepare_mxfp4_for_sm90)
+//                                   tnd.kernels.moe_gemm.prepare_mxfp4_for_sm90), at
+//                                   the kernel's N and K (multiples of the tile)
 //   offsets  [E + 1]                int64 on the device; expert e owns rows
 //                                   offsets[e] .. offsets[e+1]; offsets[E] must be R
 // Returns out [R, N] bf16 (padded N; the Python wrapper slices it). offsets are never read on the host, so the op has no
@@ -1886,9 +1890,9 @@ int moe_w4a16_mxfp4_sm90_token_tile(int64_t rows, int num_experts);
 size_t moe_w4a16_mxfp4_sm90_scratch_bytes(int num_experts, int token_tile);
 void launch_moe_w4a16_mxfp4_sm90(const __nv_bfloat16 *x, const uint8_t *w,
                                  const uint8_t *w_scale, const int64_t *offsets,
-                                 __nv_bfloat16 *out, int num_experts, int N, int K, int x_row,
-                                 int token_tile, void *scratch, size_t scratch_bytes,
-                                 cudaStream_t stream);
+                                 __nv_bfloat16 *out, int num_experts, int N, int K, int w_rows,
+                                 int w_k, int x_row, int token_tile, void *scratch,
+                                 size_t scratch_bytes, cudaStream_t stream);
 
 torch::Tensor moe_grouped_gemm_w4a16_sm90_torch(torch::Tensor x, torch::Tensor w_packed,
                                                 torch::Tensor w_scale,
@@ -1902,7 +1906,7 @@ torch::Tensor moe_grouped_gemm_w4a16_sm90_torch(torch::Tensor x, torch::Tensor w
               ": x must be contiguous bf16 [R, Kx]");
   TORCH_CHECK(w_packed.scalar_type() == at::kByte && w_packed.dim() == 3 &&
                   w_packed.is_contiguous(),
-              op, ": w_packed must be contiguous uint8 [E, N, K/2], N and K padded to 128");
+              op, ": w_packed must be contiguous uint8 [E, w_rows, w_k/2] in the kernel's word order");
   TORCH_CHECK(w_scale.scalar_type() == at::kByte && w_scale.dim() == 4 &&
                   w_scale.is_contiguous(),
               op, ": w_scale must be contiguous uint8 E8M0 fold blocks [E, N/64, K/128, 256] "
@@ -1910,14 +1914,24 @@ torch::Tensor moe_grouped_gemm_w4a16_sm90_torch(torch::Tensor x, torch::Tensor w
   TORCH_CHECK(offsets.scalar_type() == at::kLong && offsets.dim() == 1 && offsets.is_contiguous(),
               op, ": offsets must be contiguous int64 [E + 1]");
   const int64_t R = x.size(0), Kx = x.size(1);
-  const int64_t E = w_packed.size(0), N = w_packed.size(1), K = w_packed.size(2) * 2;
-  TORCH_CHECK(N % 128 == 0 && K % 128 == 0, op,
-              ": the weight's N and K must be multiples of 128 (pad at load)");
+  // The kernel's N and K are the padded extents the scale fold blocks were stored at. The
+  // weights keep their own rows and K: TMA reads zeros past them, so a tile edge costs no
+  // stored bytes. A weight stored at the padded N and K (the layout before 2026-12-24) is the
+  // case w_rows == N and w_k == K.
+  const int64_t E = w_packed.size(0), Nw = w_packed.size(1), Kw = w_packed.size(2) * 2;
+  TORCH_CHECK(w_scale.size(0) == E && w_scale.size(3) == 256, op,
+              ": w_scale must be [E, N/64, K/128, 256]");
+  const int64_t N = w_scale.size(1) * 64, K = w_scale.size(2) * 128;
+  TORCH_CHECK(N > 0 && K > 0 && N % 128 == 0, op,
+              ": the scales' N must be a multiple of 128 (two 64-row fold blocks per tile)");
+  // 16 rows x 64 values is one block of the kernel's weight word order
+  // (tnd.kernels.moe_gemm.interleave_mxfp4_for_sm90); a stored extent ends on a whole block.
+  TORCH_CHECK(Nw > 0 && Nw <= N && Nw % 16 == 0 && N - Nw < 256, op,
+              ": the weight's rows must be a multiple of 16 and within one tile below the scales' N");
+  TORCH_CHECK(Kw > 0 && Kw <= K && Kw % 64 == 0 && K - Kw < 128, op,
+              ": the weight's K must be a multiple of 64 and within one tile below the scales' K");
   TORCH_CHECK(Kx > 0 && Kx <= K && Kx % 8 == 0, op,
               ": x.size(1) must be in (0, K] and a multiple of 8 (TMA rows are 16-byte aligned)");
-  TORCH_CHECK(w_scale.size(0) == E && w_scale.size(1) == N / 64 && w_scale.size(2) == K / 128 &&
-                  w_scale.size(3) == 256,
-              op, ": w_scale must be [E, N/64, K/128, 256]");
   TORCH_CHECK(offsets.size(0) == E + 1, op, ": offsets must have E + 1 entries");
   TORCH_CHECK(E <= INT32_MAX && N <= INT32_MAX && K <= INT32_MAX, op, ": extents exceed int32");
 
@@ -1935,8 +1949,9 @@ torch::Tensor moe_grouped_gemm_w4a16_sm90_torch(torch::Tensor x, torch::Tensor w
       reinterpret_cast<const __nv_bfloat16 *>(x.data_ptr()), w_packed.data_ptr<uint8_t>(),
       w_scale.data_ptr<uint8_t>(), offsets.data_ptr<int64_t>(),
       reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()), static_cast<int>(E),
-      static_cast<int>(N), static_cast<int>(K), static_cast<int>(Kx), token_tile,
-      scratch.data_ptr(), scratch_bytes, at::cuda::getCurrentCUDAStream());
+      static_cast<int>(N), static_cast<int>(K), static_cast<int>(Nw), static_cast<int>(Kw),
+      static_cast<int>(Kx), token_tile, scratch.data_ptr(), scratch_bytes,
+      at::cuda::getCurrentCUDAStream());
   return out;
 }
 #endif // TND_ENABLE_FP8_SM90
@@ -2379,6 +2394,46 @@ std::vector<torch::Tensor> fused_add_rmsnorm_torch(torch::Tensor x,
   return {out, new_residual};
 }
 
+// {sorted_ids, expert_ids, num_post}: routed slots sorted by expert and padded
+// to block_size rows per expert, in one launch (csrc/moe/moe_align.h has the
+// contract). topk_ids is contiguous int32 with at most 1,024 entries.
+std::vector<torch::Tensor> moe_align_torch(torch::Tensor topk_ids,
+                                           int64_t block_size,
+                                           int64_t num_experts) {
+  TORCH_CHECK(topk_ids.is_cuda() && topk_ids.is_contiguous(),
+              "moe_align: topk_ids must be a contiguous CUDA tensor");
+  TORCH_CHECK(topk_ids.scalar_type() == torch::kInt32,
+              "moe_align: topk_ids must be int32, got ",
+              topk_ids.scalar_type());
+  const int64_t numel = topk_ids.numel();
+  TORCH_CHECK(numel <= tnd::moe::kMoeAlignMaxSlots, "moe_align: ", numel,
+              " routed slots, the limit is ", tnd::moe::kMoeAlignMaxSlots);
+  TORCH_CHECK(num_experts >= 1 && num_experts <= tnd::moe::kMoeAlignMaxExperts,
+              "moe_align: num_experts must be in [1, ",
+              tnd::moe::kMoeAlignMaxExperts, "], got ", num_experts);
+  TORCH_CHECK(block_size >= 1 && block_size <= INT32_MAX,
+              "moe_align: block_size must be in [1, 2^31), got ", block_size);
+  const int64_t max_padded =
+      tnd::moe::moe_align_max_padded(numel, num_experts, block_size);
+  TORCH_CHECK(max_padded <= INT32_MAX, "moe_align: ", max_padded,
+              " rows do not fit int32");
+  const int64_t max_blocks =
+      tnd::moe::moe_align_max_blocks(numel, num_experts, block_size);
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(topk_ids));
+  const auto opts = topk_ids.options();
+  torch::Tensor sorted_ids = torch::empty({max_padded}, opts);
+  torch::Tensor expert_ids = torch::empty({max_blocks}, opts);
+  torch::Tensor num_post = torch::empty({1}, opts);
+  const cudaError_t err = tnd::moe::launch_moe_align(
+      topk_ids.data_ptr<int32_t>(), sorted_ids.data_ptr<int32_t>(),
+      expert_ids.data_ptr<int32_t>(), num_post.data_ptr<int32_t>(),
+      static_cast<int>(numel), static_cast<int>(num_experts),
+      static_cast<int>(block_size), at::cuda::getCurrentCUDAStream());
+  TORCH_CHECK(err == cudaSuccess, "moe_align: launch failed: ",
+              cudaGetErrorString(err));
+  return {sorted_ids, expert_ids, num_post};
+}
+
 // ============================================================================
 // Torch library registration
 // ============================================================================
@@ -2501,11 +2556,15 @@ TORCH_LIBRARY(tnd_paged, m) {
   m.def("rmsnorm(Tensor x, Tensor weight, float eps) -> Tensor");
   m.def("fused_add_rmsnorm(Tensor x, Tensor residual, Tensor weight, float eps) "
         "-> Tensor[]");
+  // MoE aligner, one launch (csrc/moe/moe_align.cu).
+  m.def("moe_align(Tensor topk_ids, int block_size, int num_experts) "
+        "-> Tensor[]");
 }
 
 TORCH_LIBRARY_IMPL(tnd_paged, CUDA, m) {
   m.impl("rmsnorm", &rmsnorm_torch);
   m.impl("fused_add_rmsnorm", &fused_add_rmsnorm_torch);
+  m.impl("moe_align", &moe_align_torch);
   m.impl("fused_penalties", &fused_penalties_torch);
   m.impl("batched_sampling", &batched_sampling_torch);
   m.impl("paged_attention_v1", &paged_attention_v1_torch);

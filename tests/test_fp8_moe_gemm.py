@@ -814,7 +814,7 @@ class TestKernelModuleSurface(unittest.TestCase):
             ["hidden_states", "w1", "w2", "topk_weights", "topk_ids"],
         )
         self.assertTrue(all(
-            p.default is None for p in params[5:]
+            p.default is None or p.default is False for p in params[5:]
             if p.default is not inspect.Parameter.empty
         ))
         slot_params = list(

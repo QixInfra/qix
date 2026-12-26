@@ -236,7 +236,13 @@ class Embedder:
                 raise ValueError(
                     "PoolingConfig.embed_dim is required when projection_path is set."
                 )
-            state = torch.load(pool_cfg.projection_path, map_location="cpu")
+            # weights_only: the file is a tensor dict. A pickle that names any
+            # other object is refused by torch instead of being run.
+            state = torch.load(pool_cfg.projection_path, map_location="cpu",
+                               weights_only=True)
+            from tnd import load_policy
+            load_policy.note_read(pool_cfg.projection_path,
+                                  "torch tensor file, read with weights_only (no code runs)")
             weight = state["weight"]
             projection = torch.nn.Linear(
                 hidden_size, pool_cfg.embed_dim, bias=False,

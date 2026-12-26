@@ -8,8 +8,8 @@ FlashInfer's prebuilt kernels. Nothing else on the machine needs a Python or a t
 Each release has five packages per format, because one would be too big for a release file
 ([below](#why-several-files)). Install all five together.
 
-The packages are files attached to each GitHub release from v0.1.3 on. Earlier releases (0.1.0, 0.1.2) have none;
-install those from PyPI ([installation.md](installation.md)). There is no apt or dnf repository
+The packages are files attached to a GitHub release. **v0.1.3 is the newest release that has them** (checked
+2026-12-25). 0.1.0, 0.1.2 and 0.1.4 have none; install those from PyPI ([installation.md](installation.md)). There is no apt or dnf repository
 ([below](#a-signed-apt-and-dnf-repository)).
 
 **Verified 2026-12-16:** v0.1.3 on Ubuntu 24.04, a GCP g2-standard-8 with one NVIDIA L4 (driver 580.196.07), model
@@ -40,7 +40,7 @@ driver package at all. Install the driver first:
 ## Install
 
 Download the five packages for your system from the release page, then install them with the package manager in
-one command, so it can check the dependencies. Replace `0.1.3` with the release you want (0.1.3 or newer; older
+one command, so it can check the dependencies. Replace `0.1.3` with a release that has packages (0.1.3 or newer, not 0.1.4; older
 releases have no package files). The download is 4.2 GB (`.deb`) or 4.8 GB (`.rpm`); `apt-get install` took 1 min
 45 s on the test machine above.
 
@@ -48,14 +48,14 @@ releases have no package files). The download is 4.2 GB (`.deb`) or 4.8 GB (`.rp
 # Ubuntu, Debian
 v=0.1.3
 for p in qix qix-runtime-cu12-torch qix-runtime-cu12-dnn qix-runtime-cu12-libs qix-flashinfer-cu12; do
-  curl -fLO "https://github.com/Iturintel/qix/releases/download/v$v/${p}_$v-1_amd64.deb"
+  curl -fLO "https://github.com/Iturainfra/qix/releases/download/v$v/${p}_$v-1_amd64.deb"
 done
 sudo apt install ./qix*_"$v"-1_amd64.deb
 
 # RHEL, Rocky, Alma, Fedora
 v=0.1.3
 for p in qix qix-runtime-cu12-torch qix-runtime-cu12-dnn qix-runtime-cu12-libs qix-flashinfer-cu12; do
-  curl -fLO "https://github.com/Iturintel/qix/releases/download/v$v/$p-$v-1.x86_64.rpm"
+  curl -fLO "https://github.com/Iturainfra/qix/releases/download/v$v/$p-$v-1.x86_64.rpm"
 done
 sudo dnf install ./qix*-"$v"-1.x86_64.rpm
 ```

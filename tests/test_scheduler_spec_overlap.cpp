@@ -861,6 +861,61 @@ TEST(SpecOverlapT17, ALargerReservationThatFailsWaitsAndPreemptsNobody) {
   EXPECT_EQ(rig.blocks_of(idx), 3);
 }
 
+// ---- A step that preempts and runs out of rows ------------------------------
+
+// Two rows per step at most, yet four requests run: rows that wait for the GPU
+// use up no row of a step, so two more requests are admitted beside them. Then
+// all four can run again and the pool is full. Request 1 needs a block and
+// preempts request 2, and requests 1 and 3 fill the step before the pass reaches
+// request 4. Request 4 must stay in the running list.
+// The serve loop has at most one step not folded; the third launch here is only
+// the shortest way to get more running requests than rows.
+TEST(SpecOverlapPreempt, ARowThePassDidNotReachStaysRunningAfterAPreemption) {
+  constexpr int32_t kB = 16;
+  BlockManager mgr(/*num_blocks=*/18, kB, 256, false); // 5 + 5 + 4 + 4
+  SchedulerCore sched(mgr, 256, /*max_num_seqs=*/2, kB, false);
+  sched.set_overlap_mode(true);
+  const std::vector<int32_t> prompt(78, 7);
+  const auto launch = [&] {
+    const ScheduleResult &r = sched.schedule();
+    std::vector<uint64_t> ids(r.req_ids.begin(), r.req_ids.begin() + r.num_scheduled);
+    sched.mark_scheduled_ahead();
+    sched.commit_scheduled();
+    return ids;
+  };
+  const auto fold = [&](std::vector<uint64_t> ids, bool finish) {
+    const std::vector<int32_t> toks(ids.size(), 9);
+    bool fin[4] = {finish, finish, finish, finish};
+    sched.update_from_output(ModelOutput{static_cast<int32_t>(ids.size()), ids.data(),
+                                         nullptr, toks.data(), fin});
+  };
+  using Ids = std::vector<uint64_t>;
+
+  sched.add_request(1, prompt.data(), 78, 20);
+  sched.add_request(2, prompt.data(), 78, 20);
+  ASSERT_EQ(launch(), (Ids{1, 2}));
+  fold({1, 2}, false);
+  ASSERT_EQ(launch(), (Ids{1, 2}));
+  ASSERT_EQ(launch(), (Ids{1, 2})); // two frames in flight: both wait now
+  sched.add_request(3, prompt.data(), 64, 20);
+  sched.add_request(4, prompt.data(), 64, 20);
+  ASSERT_EQ(launch(), (Ids{3, 4}));
+  ASSERT_EQ(sched.num_running(), 4);
+  ASSERT_EQ(mgr.num_free_blocks(), 0);
+  fold({1, 2}, false);
+  fold({1, 2}, false);
+  fold({3, 4}, false);
+
+  ASSERT_EQ(launch(), (Ids{1, 3}));
+  ASSERT_EQ(sched.get_request(2).status, RequestState::WAITING);
+  EXPECT_EQ(sched.num_running(), 3);
+  EXPECT_EQ(sched.num_waiting(), 1);
+  fold({1, 3}, true);
+  const Ids next = launch();
+  EXPECT_NE(std::find(next.begin(), next.end(), 4u), next.end())
+      << "request 4 never runs again";
+}
+
 // ---- T11: the capacity cap -------------------------------------------------
 
 // Prompt 1,000, max_output 24, capacity 1,024 (8 blocks of 128). With 22

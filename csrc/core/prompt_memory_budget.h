@@ -77,7 +77,10 @@ public:
     // `reserve` the bytes a growth leaves above the floor rung (0: the growth
     // may take the room down to the floor rung exactly). The rung a step takes
     // still reads the whole room: the reserve is for later allocations, and a
-    // step may use it until they come.
+    // step may use it until they come. `headroom` already leaves out the bytes
+    // kept free for kernels that load while serving
+    // (`kv_growth.Grower.measured_kernel_loads`): neither a step nor a growth
+    // may take those.
     void set_room(int64_t headroom, int64_t block_bytes, int64_t grow_room,
                   int64_t grow_chunk, int64_t reserve = 0) {
         headroom_ = std::max<int64_t>(0, headroom);

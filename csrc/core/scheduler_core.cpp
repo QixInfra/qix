@@ -25,7 +25,7 @@ namespace {
 // preemption policy under ordinary (non-pathological) contention.
 constexpr int32_t kPreemptGraceSteps = 2;
 
-// `cut`: the largest bucket <= n
+// `cut`: the largest bucket <= n,
 // or 0 when every bucket is larger. buckets is sorted ascending.
 int32_t largest_bucket_at_most(const std::vector<int32_t> &buckets,
                                int32_t n) {
@@ -448,6 +448,8 @@ void SchedulerCore::release_slot_(RequestState &req) {
   req.ckpt_restore_plane = -1;
   req.ckpt_restore_tokens = 0;
   req.ckpt_save_due = 0;
+  req.ring_snap_slot = -1;
+  req.ring_snap_save_due = false;
   if (req.slot < 0)
     return;
   free_slots_.push_back(req.slot);
@@ -468,12 +470,21 @@ RequestView SchedulerCore::make_view(const RequestState &req) const {
   };
 }
 
+bool SchedulerCore::grammar_row_runs_ahead_(const RequestState &req) const {
+  if (req.num_output_placeholders != 1)
+    return false;
+  if (req.grammar_state->stays_free_for_one_token())
+    return true;
+  return grammar_late_mask_ok_ && req.grammar_late_mask;
+}
+
 void SchedulerCore::add_request(uint64_t req_id, const int32_t *tokens,
                                 int32_t n, int32_t max_output, TaskType task,
                                 std::shared_ptr<GrammarState> grammar,
                                 int32_t num_spec_tokens, uint64_t extra_key_lo,
                                 uint64_t extra_key_hi, int32_t eos_floor,
-                                int64_t deadline_ms, int32_t priority) {
+                                int64_t deadline_ms, int32_t priority,
+                                bool grammar_late_mask) {
   int32_t idx;
   if (!free_indices_.empty()) {
     idx = free_indices_.back();
@@ -504,6 +515,12 @@ void SchedulerCore::add_request(uint64_t req_id, const int32_t *tokens,
   req.ckpt_restore_tokens = 0;
   req.ckpt_restore_missed = false;
   req.ckpt_save_due = 0;
+  // Ring snapshots: the index may be reused. A miss left set by the request
+  // before would keep every later one at this index on the back-off.
+  req.ring_snap_tokens = 0;
+  req.ring_snap_slot = -1;
+  req.ring_snap_missed = false;
+  req.ring_snap_save_due = false;
   req.task = task;
   req.token_ids.reserve(n + max_output);
   req.token_ids.assign(tokens, tokens + n);
@@ -515,6 +532,7 @@ void SchedulerCore::add_request(uint64_t req_id, const int32_t *tokens,
   req.grammar_state = std::move(grammar);
   if (req.grammar_state)
     ++num_grammar_requests_; // turns the look-ahead hold on (schedule())
+  req.grammar_late_mask = grammar_late_mask && req.grammar_state != nullptr;
 
   // Compute block hashes from prompt tokens for prefix cache lookup
   req.extra_key_lo = extra_key_lo;
@@ -585,12 +603,15 @@ void SchedulerCore::add_request(uint64_t req_id, const int32_t *tokens,
 
   req_id_to_idx_[req_id] = idx;
   req.queued_step = block_mgr_.clock();
+  req.cohort_first_defer_step = -1;
   req.due_step = -1;
   req.deadline_ms = deadline_ms > 0 ? deadline_ms : 0;
   // Request priority: the class of the waiting order; 0 leaves the
   // queue unclassed, so the order is today's.
   req.client_priority = priority;
   waiting_.push(req.priority, idx, priority);
+  if (cohort_coadmission_enabled_) [[unlikely]]
+    cohort_on_add_waiting_(idx, req);
 }
 
 // turn_tail_tokens(): how many tokens at the end of a prompt the
@@ -663,7 +684,10 @@ int64_t SchedulerCore::kv_need_blocks() const {
   const int64_t held = static_cast<int64_t>(block_mgr_.num_total_blocks()) -
                        block_mgr_.num_free_blocks();
   const int64_t demand = (demand_last_.tokens + block_size_ - 1) / block_size_;
-  return std::max(held, demand);
+  // A request the fit cap refused still waits: the pool is short by what its
+  // admission needed (fit_wait_need_). An empty queue needs nothing more.
+  const int64_t waiting = waiting_.empty() ? 0 : fit_wait_need_;
+  return std::max({held, demand, waiting});
 }
 
 void SchedulerCore::demand_check_() {
@@ -750,7 +774,7 @@ void SchedulerCore::spill_gate_update_() {
   // 345-523 us/block in the cells that spill steadily and 24,515 us/block after
   // one stalled step in j8_2, which put p* at 1.5-4.9, closed the gate and
   // dropped 1,418 evicted blocks (hits 89.0 % against 99.9 %;
-  // §6.5). The spill's own cost is its copy
+  // §6.5). The spill's own cost is its copy,
   // the same bytes the timed restores move the other way.
   g.spill_host_us = block_mgr_.host_spill_cost();
   g.evicted_returned = demand_.evicted_returned();
@@ -840,6 +864,8 @@ void SchedulerCore::abort_request(uint64_t req_id) {
   } else if (req.status == RequestState::RUNNING) {
     running_.erase(std::remove(running_.begin(), running_.end(), idx),
                    running_.end());
+    if (cohort_coadmission_enabled_) [[unlikely]]
+      cohort_on_remove_running_(idx);
     fit_release_(req);
     // Stay set: a member whose running turn is aborted holds no pin and
     // leaves the set.
@@ -850,6 +876,8 @@ void SchedulerCore::abort_request(uint64_t req_id) {
     }
   } else if (req.status == RequestState::WAITING) {
     waiting_.remove(idx);
+    if (cohort_coadmission_enabled_) [[unlikely]]
+      cohort_on_remove_waiting_(idx);
     if (req.lpm_hold)
       release_hold_(idx); // free_request below would drop the blocks too
     // Stay set: the member's pin may expire again once no turn of it waits.
@@ -997,27 +1025,298 @@ void SchedulerCore::disable_ngram_proposer() {
   result_.spec_draft_tokens.clear();
 }
 
+// --- PrefixCohortIndex & bounded cohort co-admission (Track A PR 2) ---
+
+void PrefixCohortIndex::add_waiting(int32_t req_idx, Key key) {
+  if (req_idx < 0)
+    return;
+  ensure_node_(req_idx);
+  assert(!nodes_[req_idx].in_running &&
+         "PrefixCohortIndex::add_waiting: req_idx is already running");
+  if (nodes_[req_idx].in_waiting)
+    remove_waiting(req_idx);
+  Bucket &b = buckets_[key];
+  Node &n = nodes_[req_idx];
+  n.key = key;
+  n.prev = b.wait_tail;
+  n.next = -1;
+  n.in_waiting = true;
+  if (b.wait_tail >= 0)
+    nodes_[b.wait_tail].next = req_idx;
+  else
+    b.wait_head = req_idx;
+  b.wait_tail = req_idx;
+  ++b.waiting_count;
+  ++total_waiting_;
+  sync_active_(key, b);
+}
+
+void PrefixCohortIndex::remove_waiting(int32_t req_idx) {
+  if (req_idx < 0 || static_cast<size_t>(req_idx) >= nodes_.size() ||
+      !nodes_[req_idx].in_waiting)
+    return;
+  Node &n = nodes_[req_idx];
+  const Key key = n.key;
+  const int32_t prev = n.prev;
+  const int32_t next = n.next;
+  n.prev = -1;
+  n.next = -1;
+  n.in_waiting = false;
+  --total_waiting_;
+  auto it = buckets_.find(key);
+  if (it == buckets_.end())
+    return;
+  Bucket &b = it->second;
+  if (prev >= 0)
+    nodes_[prev].next = next;
+  else
+    b.wait_head = next;
+  if (next >= 0)
+    nodes_[next].prev = prev;
+  else
+    b.wait_tail = prev;
+  if (b.waiting_count > 0)
+    --b.waiting_count;
+  sync_active_(key, b);
+  if (b.running_count == 0 && b.waiting_count == 0)
+    buckets_.erase(it);
+}
+
+void PrefixCohortIndex::add_running(int32_t req_idx, Key key) {
+  if (req_idx < 0)
+    return;
+  ensure_node_(req_idx);
+  assert(!nodes_[req_idx].in_waiting &&
+         "PrefixCohortIndex::add_running: req_idx is already waiting");
+  if (nodes_[req_idx].in_running)
+    remove_running(req_idx);
+  Node &n = nodes_[req_idx];
+  n.key = key;
+  n.in_running = true;
+  ++total_running_;
+  Bucket &b = buckets_[key];
+  ++b.running_count;
+  sync_active_(key, b);
+}
+
+void PrefixCohortIndex::remove_running(int32_t req_idx) {
+  if (req_idx < 0 || static_cast<size_t>(req_idx) >= nodes_.size() ||
+      !nodes_[req_idx].in_running)
+    return;
+  Node &n = nodes_[req_idx];
+  const Key key = n.key;
+  n.in_running = false;
+  --total_running_;
+  auto it = buckets_.find(key);
+  if (it == buckets_.end())
+    return;
+  Bucket &b = it->second;
+  if (b.running_count > 0)
+    --b.running_count;
+  sync_active_(key, b);
+  if (b.running_count == 0 && b.waiting_count == 0)
+    buckets_.erase(it);
+}
+
+bool PrefixCohortIndex::is_waiting_in_active_cohort(int32_t req_idx) const {
+  if (req_idx < 0 || static_cast<size_t>(req_idx) >= nodes_.size() ||
+      !nodes_[req_idx].in_waiting)
+    return false;
+  auto it = buckets_.find(nodes_[req_idx].key);
+  return it != buckets_.end() && it->second.running_count > 0;
+}
+
+bool SchedulerCore::cohort_key_for_(const RequestState &req,
+                                    PrefixCohortIndex::Key &out) const {
+  if (!enable_caching_ || req.task != TaskType::GENERATE)
+    return false;
+  const size_t idx = static_cast<size_t>(cohort_depth_blocks_ - 1);
+  if (req.block_hash_lo.size() <= idx || req.block_hash_hi.size() <= idx)
+    return false;
+  out = PrefixCohortIndex::Key{req.block_hash_lo[idx], req.block_hash_hi[idx]};
+  return true;
+}
+
+void SchedulerCore::rebuild_cohort_index_() {
+  cohort_index_.clear();
+  cohort_reopen_pass_();
+  if (!cohort_coadmission_enabled_)
+    return;
+  PrefixCohortIndex::Key key;
+  for (int32_t req_idx : running_) {
+    if (cohort_key_for_(requests_[req_idx], key))
+      cohort_index_.add_running(req_idx, key);
+  }
+  for (const auto &entry : waiting_.entries()) {
+    if (cohort_key_for_(requests_[entry.second], key))
+      cohort_index_.add_waiting(entry.second, key);
+  }
+}
+
+void SchedulerCore::set_cohort_coadmission(bool enabled, int32_t depth_blocks,
+                                           int32_t max_defer_steps) {
+  const int32_t eff_depth = std::max<int32_t>(1, depth_blocks);
+  const int32_t eff_defer = std::max<int32_t>(0, max_defer_steps);
+  const bool need_rebuild =
+      (enabled != cohort_coadmission_enabled_) ||
+      (enabled && eff_depth != cohort_depth_blocks_);
+  cohort_coadmission_enabled_ = enabled;
+  cohort_depth_blocks_ = eff_depth;
+  cohort_max_defer_steps_ = eff_defer;
+  if (need_rebuild)
+    rebuild_cohort_index_();
+}
+
+void SchedulerCore::cohort_on_add_waiting_(int32_t req_idx,
+                                           const RequestState &req) {
+  PrefixCohortIndex::Key key;
+  if (cohort_key_for_(req, key))
+    cohort_index_.add_waiting(req_idx, key);
+}
+
+void SchedulerCore::cohort_on_remove_waiting_(int32_t req_idx) {
+  requests_[req_idx].cohort_first_defer_step = -1;
+  cohort_index_.remove_waiting(req_idx);
+}
+
+void SchedulerCore::cohort_on_add_running_(int32_t req_idx,
+                                           const RequestState &req) {
+  PrefixCohortIndex::Key key;
+  if (cohort_key_for_(req, key))
+    cohort_index_.add_running(req_idx, key);
+}
+
+void SchedulerCore::cohort_on_remove_running_(int32_t req_idx) {
+  cohort_index_.remove_running(req_idx);
+}
+
+void SchedulerCore::cohort_on_admit_(int32_t req_idx, RequestState &req) {
+  req.cohort_first_defer_step = -1;
+  PrefixCohortIndex::Key key;
+  if (cohort_key_for_(req, key))
+    cohort_index_.on_admit(req_idx, key);
+  else
+    cohort_index_.remove_waiting(req_idx);
+}
+
+// A cohort candidate failed (no KV room, a hold it would have to evict, a
+// restore cap, a spec-frame wait). Later candidates would pay the same scan and
+// most fail the same way, so the cohort pass ends for this step: each waiter is
+// visited at most once, and the step costs O(W) instead of O(W^2).
+void SchedulerCore::cohort_close_pass_() { cohort_pass_closed_ = true; }
+
+void SchedulerCore::cohort_reopen_pass_() { cohort_pass_closed_ = false; }
+
+// A cohort candidate was admitted ahead of `head_idx`. The head's defer cap
+// counts from the first such step, not from when it was queued.
+void SchedulerCore::cohort_note_deferral_(int32_t head_idx) {
+  if (head_idx < 0)
+    return;
+  RequestState &head = requests_[head_idx];
+  if (head.cohort_first_defer_step < 0)
+    head.cohort_first_defer_step = block_mgr_.clock();
+}
+
 int32_t SchedulerCore::fit_output_reserve(int32_t max_output_tokens) const {
-  const double est = std::max(double(kFitOutFloorTokens),
-                              kFitOutMultiple * fit_output_estimate());
-  const int64_t r = static_cast<int64_t>(std::ceil(est));
+  return fit_output_reserve_at_(max_output_tokens, fit_rows_ + 1);
+}
+
+int32_t SchedulerCore::fit_output_reserve_at_(int32_t max_output_tokens,
+                                              int32_t rows) const {
+  const int64_t r = fit_reserve_.reserve(rows);
   if (max_output_tokens > 0)
     return static_cast<int32_t>(std::min<int64_t>(max_output_tokens, r));
   return static_cast<int32_t>(std::min<int64_t>(r, 1LL << 30));
 }
 
 int32_t SchedulerCore::need_blocks_(const RequestState &req) const {
+  return need_blocks_at_(req, fit_rows_ + 1);
+}
+
+int32_t SchedulerCore::need_blocks_at_(const RequestState &req, int32_t rows) const {
   int64_t tokens = req.num_prompt_tokens;
   if (req.task == TaskType::GENERATE) {
     if (!fit_observed_output_) {
       if (req.max_output_tokens > 0)
         tokens += req.max_output_tokens;
     } else {
-      tokens += std::max<int64_t>(fit_output_reserve(req.max_output_tokens),
+      tokens += std::max<int64_t>(fit_output_reserve_at_(req.max_output_tokens, rows),
                                   req.num_output_tokens);
     }
   }
   return static_cast<int32_t>((tokens + block_size_ - 1) / block_size_);
+}
+
+void SchedulerCore::fit_peak_load_() const {
+  fit_peak_scratch_.clear();
+  for (int32_t j = 0; j < static_cast<int32_t>(running_.size()); ++j) {
+    const RequestState &r = requests_[running_[j]];
+    if (r.fit_need_blocks <= 0)
+      continue;
+    const int64_t tokens = int64_t{r.num_prompt_tokens} + r.num_output_tokens;
+    const int64_t left = int64_t{r.fit_need_blocks} * block_size_ - tokens;
+    // Less than one block left: fit_grow_ raised the need to the blocks held,
+    // so the row is at or past its reserve and its end is unknown.
+    fit_peak_scratch_.push_back({left < block_size_ ? kFitStays : left, tokens, j});
+  }
+  std::sort(fit_peak_scratch_.begin(), fit_peak_scratch_.end(),
+            [](const FitPeakRow &a, const FitPeakRow &b) {
+              return a.left != b.left ? a.left > b.left : a.pos < b.pos;
+            });
+  fit_skip_scratch_.assign(running_.size(), 0);
+}
+
+int64_t SchedulerCore::fit_peak_walk_(const RequestState *cand, int64_t need) const {
+  // The candidate is one more row: it holds its prompt (and the output it has,
+  // when it resumes) and grows to `need`.
+  const int64_t cand_tokens =
+      cand != nullptr
+          ? std::min<int64_t>(int64_t{cand->num_prompt_tokens} + cand->num_output_tokens,
+                              need * block_size_)
+          : need * block_size_;
+  const int64_t cand_left = need * block_size_ - cand_tokens;
+  // Blocks of `rows` rows with `tokens` tokens together, each rounded up.
+  auto blocks = [&](int64_t tokens, int64_t rows) {
+    return (tokens + rows * (block_size_ - 1)) / block_size_;
+  };
+  int64_t tokens = 0, rows = 0, peak = 0;
+  bool cand_in = false;
+  // At the moment a row leaves, the rows still there are the ones listed up to
+  // it, and each has grown by that row's `left`. The largest of those totals is
+  // the peak: between two exits the total only grows.
+  auto at = [&](int64_t grown) {
+    peak = std::max(peak, blocks(tokens + rows * grown, rows));
+  };
+  auto take_cand = [&]() {
+    cand_in = true;
+    tokens += cand_tokens;
+    ++rows;
+    at(cand_left);
+  };
+  for (const FitPeakRow &r : fit_peak_scratch_) {
+    if (fit_skip_scratch_[r.pos])
+      continue;
+    if (!cand_in && cand_left >= r.left)
+      take_cand();
+    tokens += r.tokens;
+    ++rows;
+    if (r.left != kFitStays)
+      at(r.left);
+  }
+  if (!cand_in)
+    take_cand();
+  at(0);
+  const int64_t held = blocks(tokens - cand_tokens, rows - 1);
+  return std::max(held, peak - need);
+}
+
+int64_t SchedulerCore::fit_others_(const RequestState *cand, int64_t need,
+                                   int64_t extra) const {
+  if (!fit_observed_output_ ||
+      !fit_cap_over_(running_need_blocks_ + extra, need, block_mgr_.num_total_blocks()))
+    return running_need_blocks_;
+  fit_peak_load_();
+  return std::min(running_need_blocks_, fit_peak_walk_(cand, need));
 }
 
 // Pins a wake-up probe must charge for this head. PROBE ONLY: Phase 2 charges every
@@ -1080,12 +1379,14 @@ bool SchedulerCore::waiting_head_admissible() const {
   // will not admit.
   const int64_t need =
       waiting_.size() == 1 ? need_blocks_(requests_[waiting_.peek().second]) : 1;
-  const int64_t pins =
-      waiting_.empty() ? 0
-                       : head_pins_counted_(requests_[waiting_.peek().second],
-                                            running_need_blocks_, need);
-  return !fit_cap_over_(running_need_blocks_, need + pins,
-                        block_mgr_.num_total_blocks());
+  const RequestState *head =
+      waiting_.empty() ? nullptr : &requests_[waiting_.peek().second];
+  // The same `others` as Phase 2, with every pin counted against the sum: the
+  // pins the probe ends up charging are at most those.
+  const int64_t others = fit_others_(waiting_.size() == 1 ? head : nullptr, need,
+                                     stay_active_() ? stay_pinned_blocks_ : 0);
+  const int64_t pins = head == nullptr ? 0 : head_pins_counted_(*head, others, need);
+  return !fit_cap_over_(others, need + pins, block_mgr_.num_total_blocks());
 }
 
 void SchedulerCore::release_hold_(int32_t req_idx) {
@@ -1749,6 +2050,22 @@ int32_t SchedulerCore::cut_to_save_edge(int32_t start, int32_t num_new,
   return edge - start;
 }
 
+int32_t SchedulerCore::state_chunk(int32_t start, int32_t num_new, int32_t owed,
+                                   int32_t block_size, bool checkpoints_on,
+                                   int32_t tail, int32_t edge_chunk) {
+  if (num_new == owed && checkpoints_on && edge_chunk > 0 && block_size > 0 &&
+      start % block_size == 0)
+    return num_new;
+  if (num_new == owed)
+    return cut_to_save_edge(start, num_new, block_size, checkpoints_on, tail);
+  if (!checkpoints_on || block_size <= 0 || num_new <= 1)
+    return num_new;
+  const int32_t to_edge = (start + num_new) / block_size * block_size - start;
+  // Under 2 tokens to the edge: keep the chunk (a 1-token row is labelled a
+  // decode row). The next chunk is cut from wherever this one ends.
+  return to_edge < 2 ? num_new : to_edge;
+}
+
 // After every row of the step is final (apply_decode_hold_ may drop rows), so
 // a plane reaches exactly one returned row: the first row of its request that
 // leaves schedule(). A row dropped before that keeps the plane pending on the
@@ -1785,28 +2102,54 @@ int32_t SchedulerCore::cut_to_save_edge(int32_t start, int32_t num_new,
 // (1x H200, Qwen3.6-35B-A3B, c64): without this mark the node
 // ended with cached_end=0 and 9,028 planes evicted; the returning-turn hit
 // rate fell from 99% (c32) to 35%.
-void SchedulerCore::hand_restore_planes_() {
+void SchedulerCore::hand_restore_planes_(bool edge_rows) {
   if (!block_mgr_.state_checkpoints_enabled())
     return;
   save_rows_.clear();
+  const int32_t chunk = edge_rows ? block_mgr_.state_edge_chunk_tokens() : 0;
   for (int32_t i = 0; i < result_.num_scheduled; ++i) {
     const int32_t req_idx = result_.req_indices[i];
     RequestState &r = requests_[req_idx];
     result_.restore_plane[i] = r.ckpt_restore_plane;
     r.ckpt_restore_plane = -1;
     const int32_t start = result_.num_computed_tokens[i];
+    const int32_t n = result_.num_scheduled_tokens[i];
+    // Edge saves: a prompt row that finishes its prompt from a block edge
+    // (state_chunk did not cut it). edge = E, the deepest save it reaches.
+    const bool edge_row = chunk > 0 && result_.is_prefill[i] && result_.emits_token[i] &&
+                          start % block_size_ == 0;
+    const int32_t edge = edge_row ? edge_save_tokens_(start, n, r.turn_tail, chunk) : 0;
     int32_t plane = -1;
     if (r.ckpt_save_due > 0 && start == r.ckpt_save_due) {
+      // With no edge inside the row, the save at its start is the deepest one
+      // the next turn can reach: the turn end.
       const bool turn_end =
-          r.resume_target == 0 && start == turn_end_edge_(r.num_prompt_tokens, r.turn_tail);
+          r.resume_target == 0 &&
+          (start == turn_end_edge_(r.num_prompt_tokens, r.turn_tail) ||
+           (edge_row && edge <= start));
       plane = block_mgr_.checkpoint_block(req_idx, start, turn_end);
     }
     r.ckpt_save_due = 0;
     result_.save_plane[i] = plane;
     if (plane >= 0)
       save_rows_.push_back(i);
+    // The edge plane. An edge at the row's end is left to ckpt_save_due below:
+    // the next row saves there.
+    int32_t eplane = -1;
+    if (edge_row && edge > start && edge < start + n)
+      eplane = block_mgr_.reserve_edge_plane(req_idx, edge, r.resume_target == 0);
+    result_.edge_plane[i] = eplane;
+    result_.edge_tokens[i] = eplane >= 0 ? edge - start : 0;
+    if (eplane >= 0) {
+      // reserve_edge_plane may take the LRU's oldest plane, which can be one
+      // an earlier row of this loop attached as its save plane. The plane is
+      // this row's now: the earlier row saves nothing.
+      for (int32_t a : save_rows_)
+        if (result_.save_plane[a] == eplane)
+          result_.save_plane[a] = -1;
+    }
     if (result_.is_prefill[i]) {
-      const int32_t end = start + result_.num_scheduled_tokens[i];
+      const int32_t end = start + n;
       if (end > 0 && end % block_size_ == 0)
         r.ckpt_save_due = end;
     }
@@ -1823,9 +2166,83 @@ void SchedulerCore::hand_restore_planes_() {
       }
 }
 
+// Ring snapshots, hand-out (BlockManager::enable_ring_snapshots). After every
+// row is final, like hand_restore_planes_; the two never run together
+// (enable_ring_snapshots refuses planes), so they share result_.restore_plane
+// and result_.save_plane.
+//
+// Restore: admission pinned the slot (attach_ring_snapshot_); the request's
+// first row names it and the runner copies it into the row's ring before the
+// forward.
+//
+// Save: the last prompt row (start + n == num_prompt_tokens) sets
+// ring_snap_save_due. The request's next row starts at the prompt end P; until
+// that row's forward runs, the ring holds the state right after the prompt.
+// Its block ending at floor(P / B) * B is hashed by then (as for a state
+// checkpoint save, see hand_restore_planes_), so ring_snapshot_save names a
+// slot keyed by it and the runner copies the ring out before the forward,
+// before the decode row writes it. A preempted request (resume_target > 0)
+// saves nothing: its prompt end is not where its next turn's hit ends.
+// Restores come first in each row and every slot this schedule named stays
+// pinned until the next schedule, so no save of the step takes a slot a
+// restore of the step reads.
+void SchedulerCore::hand_ring_snapshots_() {
+  if (!block_mgr_.ring_snapshots_enabled())
+    return;
+  for (int32_t i = 0; i < result_.num_scheduled; ++i) {
+    const int32_t req_idx = result_.req_indices[i];
+    RequestState &r = requests_[req_idx];
+    result_.restore_plane[i] = r.ring_snap_slot;
+    r.ring_snap_slot = -1;
+    const int32_t start = result_.num_computed_tokens[i];
+    int32_t slot = -1;
+    if (r.ring_snap_save_due && start == r.num_prompt_tokens && r.resume_target == 0 &&
+        r.task == TaskType::GENERATE)
+      slot = block_mgr_.ring_snapshot_save(req_idx, start);
+    r.ring_snap_save_due = false;
+    result_.save_plane[i] = slot;
+    if (start < r.num_prompt_tokens &&
+        start + result_.num_scheduled_tokens[i] == r.num_prompt_tokens)
+      r.ring_snap_save_due = true;
+  }
+}
+
+bool SchedulerCore::attach_ring_snapshot_(int32_t req_idx, RequestState &req) {
+  req.ring_snap_slot = -1;
+  if (!block_mgr_.ring_snapshots_enabled()) {
+    req.ring_snap_tokens = 0;
+    return true;
+  }
+  const int32_t want = req.ring_snap_tokens;
+  req.ring_snap_tokens = 0;
+  if (req.num_computed_tokens <= 0)
+    return true;
+  if (want <= 0) {
+    // A hit that took the back-off: its refill rows rebuild the ring.
+    block_mgr_.note_ring_snapshot_fallback();
+    return true;
+  }
+  // A start that moved after the snapshot was chosen has neither a snapshot
+  // nor refill rows, so its ring would hold nothing: a miss as well.
+  const int32_t slot = want == req.num_computed_tokens
+                           ? block_mgr_.ring_snapshot_restore(req_idx, want)
+                           : -1;
+  if (slot < 0) {
+    req.ring_snap_missed = true;
+    return false;
+  }
+  req.ring_snap_slot = slot;
+  req.ring_snap_missed = false;
+  return true;
+}
+
 // schedule(); kTrackFrames is frames_on_() (row_ahead, waits_for_room).
 template <bool kTrackFrames>
 const ScheduleResult &SchedulerCore::schedule_impl_() {
+  // Ring snapshots: the slots the previous schedule named are enqueued ahead
+  // of this schedule's copies on the forward stream; they may be reused now.
+  if (block_mgr_.ring_snapshots_enabled())
+    block_mgr_.unpin_ring_snapshots();
   // Spill gate: the costs move every step (the step-time fit, timed copies);
   // the decision is O(1).
   if (spill_gate_on_)
@@ -1849,6 +2266,12 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
       fair_last_finish_step_ = -1; // idle: the next finish starts a new gap
   }
   const size_t restore_jobs_before = pending_restores_.size();
+  // Edge saves: the planes the previous step's rows wrote go on their blocks,
+  // which that step's fold (or commit_scheduled in overlap mode) hashed. Its
+  // forward has run, or its failure was undone before this schedule
+  // (undo_failed_rows names the last schedule's rows only), so no plane here
+  // can belong to a failed step. First, so this schedule's admissions can hit it.
+  block_mgr_.attach_edge_planes();
   result_.clear();
   // One scheduler step: the time unit of LRFU eviction (BlockManager::tick).
   block_mgr_.tick();
@@ -2105,8 +2528,8 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
   // lack of rows or blocks preempts running requests of a larger class. Off
   // while the queue is unclassed (every request at the default priority 0).
   // Before Phase 1, so a victim is never a row of this step's batch.
-  const int32_t arrival_preempted =
-      waiting_.classed() && admit_prefill && !hold_admission_ ? arrival_preempt_() : 0;
+  if (waiting_.classed() && admit_prefill && !hold_admission_)
+    arrival_preempt_();
 
   // --- Phase 1: Schedule running requests ---
   // S2: rows that have
@@ -2118,13 +2541,16 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
                         });
   still_running_scratch_.clear();
 
-  // GRAMMAR ROWS STAY OUT OF LOOK-AHEAD. The assembler fills a
-  // grammar row's token mask from the grammar's state when the step is
-  // assembled; update_from_output advances that state when the step's token
-  // is folded. A row scheduled again before the fold would carry the mask of
-  // the token before. So, in overlap mode, a request that holds a grammar and
-  // has a token in flight waits one step. False whenever no live request
-  // holds a grammar: then the loop below does what it did before.
+  // GRAMMAR ROWS AND LOOK-AHEAD. The assembler fills a grammar
+  // row's token mask from the grammar's state when the step is assembled;
+  // update_from_output advances that state when the step's token is folded. A
+  // row scheduled again before the fold would carry the mask of the token
+  // before. So, in overlap mode, a request that holds a grammar and has a token
+  // in flight waits one step, unless grammar_row_runs_ahead_ says its mask
+  // cannot be stale: the token in flight cannot change it (the free part of a
+  // gpt-oss reply), or the serve loop fills it after the fold
+  // (set_grammar_late_mask). False whenever no live request holds a grammar:
+  // then the loop below does what it did before.
   const bool hold_grammar = overlap_mode_ && num_grammar_requests_ > 0;
 
   // C++ speculative proposer (Track C PR 1): when attached, pick one step-wide
@@ -2163,7 +2589,8 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
     int32_t req_idx = running_[i];
     RequestState &req = requests_[req_idx];
 
-    if (hold_grammar && req.grammar_state && req.num_output_placeholders > 0) {
+    if (hold_grammar && req.grammar_state && req.num_output_placeholders > 0 &&
+        !grammar_row_runs_ahead_(req)) {
       still_running_scratch_.push_back(req_idx);
       continue;
     }
@@ -2334,14 +2761,14 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
       if (b > 0 || !(depth_cut || time_cut))
         num_new = b;
     }
-    // State checkpoints: a chunk that finishes the prompt ends on its last
-    // block edge, so the next row saves the state there (cut_to_save_edge).
+    // State checkpoints: a chunk ends on a block edge, so the next row saves
+    // the state there (state_chunk).
     // Not under chunk buckets (the tail would match no bucket) or atomic
     // prefill (it refuses a partial row).
-    if (prefill_class && num_new == owed && !cut_chunks && !atomic_prefill_)
-      num_new = cut_to_save_edge(req.num_computed_tokens, num_new, block_size_,
-                                 block_mgr_.state_checkpoints_enabled(),
-                                 req.turn_tail);
+    if (prefill_class && !cut_chunks && !atomic_prefill_)
+      num_new = state_chunk(req.num_computed_tokens, num_new, owed, block_size_,
+                            block_mgr_.state_checkpoints_enabled(),
+                            req.turn_tail, block_mgr_.state_edge_chunk_tokens());
     // A row cut to nothing waits. So does a row behind a frame that the token
     // budget or chunk_fn cut below its 1 + K tokens, and one row_ahead told
     // to wait (min_row = kRowWaits): it runs after the fold. Under
@@ -2538,10 +2965,11 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
     result_.total_tokens += num_new;
   }
 
-  // Any remaining in running_ just get appended
-  // (Arrival preemptions ran before Phase 1 and are not Phase 1's.)
-  for (int32_t i = still_running_scratch_.size() + result_.num_preempted -
-                   arrival_preempted;
+  // The rows the pass did not reach (seq_budget ran out) stay in running_
+  // order. Every row it passed was pushed once, and a preempted row left
+  // running_ at or behind the pass's own position, so the rows not reached
+  // start at the number of rows pushed. A preempted row does not count.
+  for (int32_t i = static_cast<int32_t>(still_running_scratch_.size());
        i < static_cast<int32_t>(running_.size()); ++i) {
     still_running_scratch_.push_back(running_[i]);
   }
@@ -2694,6 +3122,8 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
     }
 
     // --- Phase 2: Schedule waiting requests ---
+    // This pass decides again what the fit cap refuses (kv_need_blocks).
+    fit_wait_need_ = 0;
     // Prefill-admission cap: how many running requests are still in their
     // prompt phase (chunked continuations and preempt-resume re-prefills
     // included). With the cap on, Phase 2 admits only up to the cap; the
@@ -2765,11 +3195,11 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
       // prompt ends on its last block edge, so the next row saves the state
       // there. Without the cut a restored turn left no checkpoint at its end,
       // and the conversation's next turn hit the prompt's earlier edge.
-      if (!cut_chunks && !atomic_prefill_ &&
-          num_new == req.num_prompt_tokens - req.num_computed_tokens)
-        num_new = cut_to_save_edge(req.num_computed_tokens, num_new, block_size_,
-                                   block_mgr_.state_checkpoints_enabled(),
-                                   req.turn_tail);
+      if (!cut_chunks && !atomic_prefill_)
+        num_new = state_chunk(req.num_computed_tokens, num_new,
+                              req.num_prompt_tokens - req.num_computed_tokens,
+                              block_size_, block_mgr_.state_checkpoints_enabled(),
+                              req.turn_tail, block_mgr_.state_edge_chunk_tokens());
       if (num_new <= 0)
         break;
       if (atomic_prefill_ &&
@@ -2822,6 +3252,8 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
         req.num_computed_tokens = 0;
         req.status = RequestState::WAITING;
         waiting_.push(req.priority, req_idx, req.client_priority);
+        if (cohort_coadmission_enabled_) [[unlikely]]
+          cohort_on_add_waiting_(req_idx, req);
         break;
       }
       // State checkpoints: the request resumes past token 0, so it needs the
@@ -2845,10 +3277,24 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
           req.ckpt_restore_missed = true;
           req.status = RequestState::WAITING;
           waiting_.push(req.priority, req_idx, req.client_priority);
+          if (cohort_coadmission_enabled_) [[unlikely]]
+            cohort_on_add_waiting_(req_idx, req);
           break;
         }
         req.ckpt_restore_plane = plane;
         req.ckpt_restore_tokens = req.num_computed_tokens;
+      }
+      // Ring snapshots: as at a synchronous admission below; a miss undoes
+      // the promotion as above and the retry takes the back-off.
+      if (!attach_ring_snapshot_(req_idx, req)) {
+        restored_ready_.pop_front();
+        restoring_blocks_ -= ready_ent.reserved_blocks;
+        fit_release_(req);
+        block_mgr_.free_request(req_idx);
+        req.num_computed_tokens = 0;
+        req.status = RequestState::WAITING;
+        waiting_.push(req.priority, req_idx, req.client_priority);
+        break;
       }
       block_mgr_.retire_end_groups(req_idx);
 
@@ -2864,6 +3310,8 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
         free_slots_.pop_back();
       }
       running_.push_back(req_idx);
+      if (cohort_coadmission_enabled_) [[unlikely]]
+        cohort_on_add_running_(req_idx, req);
       fit_grow_(req_idx, req);
       if (overlap_mode_)
         req.preempt_grace = kPreemptGraceSteps;
@@ -2931,6 +3379,8 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
       auto cls = [&](int32_t idx) {
         return classed ? requests_[idx].client_priority : 0;
       };
+      bool is_cohort_override = false;
+      int32_t cohort_deferred_head = -1; // the head a cohort candidate passes
       if (pin_pass) {
         // Pin pass: the next request of a conversation that holds a pin, in
         // queue order (pin_pass_list_, built once at the refusal).
@@ -2982,13 +3432,57 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
             }
           }
         }
+      } else if (cohort_coadmission_enabled_ && !cohort_pass_closed_ &&
+                 cohort_index_.has_active_waiter() &&
+                 !cohort_index_.is_waiting_in_active_cohort(req_idx)) {
+        // Opt-in bounded cohort co-admission: pull the oldest waiter from the
+        // first eligible active running prefix cohort (swap-pop active_keys_
+        // order, FIFO within that bucket) ahead of a non-cohort head without
+        // rewriting waiting_ heap keys (preserves F6). Hard cap W_cohort
+        // (cohort_max_defer_steps_) plus age/stay/due guards prevent starvation.
+        const int32_t head_cls = cls(req_idx);
+        const int32_t cand = cohort_index_.pick_active_waiter([&](int32_t idx) {
+          if (requests_[idx].status != RequestState::WAITING)
+            return false;
+          return !classed || requests_[idx].client_priority <= head_cls;
+        });
+        if (cand >= 0) {
+          const int64_t now_cohort = block_mgr_.clock();
+          const RequestState &head_req = requests_[req_idx];
+          const int64_t head_waited = now_cohort - head_req.queued_step;
+          // The defer cap counts from the step a cohort candidate first passed
+          // this head, so a head queued long ago still gets its full W_cohort.
+          const int64_t head_deferred_for =
+              head_req.cohort_first_defer_step < 0
+                  ? 0
+                  : now_cohort - head_req.cohort_first_defer_step;
+          const bool head_protected =
+              (lpm_age_steps_ > 0 && head_waited >= lpm_age_steps_) ||
+              (stay && stay_bound > 0 && head_waited >= stay_bound) ||
+              (head_req.due_step >= 0 && now_cohort >= head_req.due_step) ||
+              (head_deferred_for >= cohort_max_defer_steps_);
+          if (head_protected) {
+            if (cohort_max_defer_steps_ > 0)
+              ++cohort_defer_cap_hits_;
+          } else {
+            cohort_deferred_head = req_idx;
+            req_idx = cand;
+            priority = waiting_.priority_of(cand);
+            is_cohort_override = true;
+          }
+        }
       }
       RequestState &req = requests_[req_idx];
       // A preempted drafting request whose rows are still in flight, with a
       // full list: re-admitting it could push a fourth entry. Stop admitting
       // until a fold makes room; the head of waiting_ keeps its place.
-      if (waits_for_room(kTrackFrames, req))
+      if (waits_for_room(kTrackFrames, req)) {
+        if (is_cohort_override) {
+          cohort_close_pass_();
+          continue;
+        }
         break;
+      }
       bool was_due = false;
 
       // A1 fit cap (see set_fit_cap): admit only while the running set's
@@ -3010,7 +3504,6 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
               cache_probe_scratch_.data());
           linger -= linger_match_(cache_probe_scratch_.data(), hit, /*dry_run=*/true);
         }
-        const int64_t others = running_need_blocks_ + linger;
         // Stay set: a request whose conversation holds no pin also counts
         // every pin, so it never takes part of a pinned conversation. The
         // rotation below is what makes room; the probe in
@@ -3019,6 +3512,7 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
             stay && req.demand_conv >= 0 ? stay_find_(req.demand_conv) : nullptr;
         const bool own_pin = own != nullptr && !own->blocks.empty();
         const int64_t pins = stay && !own_pin ? stay_pinned_blocks_ : 0;
+        const int64_t others = fit_others_(&req, need, linger + pins) + linger;
         // Due: waited the bound, or past the budget its client stated.
         const int64_t waited = block_mgr_.clock() - req.queued_step;
         was_due = (stay_bound > 0 && waited >= stay_bound) ||
@@ -3028,6 +3522,12 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
         if (pin_pass && !own_pin)
           continue;
         if (fit_cap_over_(others + pins, need, pool)) {
+          if (is_cohort_override) {
+            // Do not mutate stay pins, pin_pass, or fit_cap_refusals for a
+            // speculative cohort candidate; fall back to the real queue head.
+            cohort_close_pass_();
+            continue;
+          }
           bool fits = false;
           // Service order: the most turns served by a conversation that holds
           // room now, against this one's. Read only for a head that is
@@ -3083,6 +3583,7 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
           }
           if (!fits) {
             ++fit_cap_refusals_;
+            fit_wait_need_ = std::max(fit_wait_need_, others + pins + need);
             // A2 no head-of-line stop: a refused head that is not due lets
             // later requests that fit go first. A due head keeps its place,
             // so the queue behind it stops as before; so does a head that
@@ -3127,7 +3628,7 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
                   pin_pass_list_.emplace_back(e.first, e.second);
               }
               if (!pin_pass_list_.empty()) {
-                // Queue order: class first, then key, then index
+                // Queue order: class first, then key, then index;
                 // unclassed every class is 0 and this is the plain key order.
                 std::sort(pin_pass_list_.begin(), pin_pass_list_.end(),
                           [&](const std::pair<double, int32_t> &a,
@@ -3147,10 +3648,21 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
         // first, until running need + reservations + held blocks + its need
         // fit (its own hold is part of its need). others == 0 is the request
         // too big for the pool alone: every other hold goes.
-        while (!lpm_holders_.empty() &&
-               others + held_blocks_total_ - (req.lpm_hold ? req.held_blocks : 0) +
-                       need > pool &&
-               release_worst_hold_(req_idx)) {
+        if (is_cohort_override) {
+          // A speculative cohort override must never evict another waiter's
+          // LPM hold; skip cleanly and fall back to the real queue head.
+          if (!lpm_holders_.empty() &&
+              others + held_blocks_total_ - (req.lpm_hold ? req.held_blocks : 0) +
+                      need > pool) {
+            cohort_close_pass_();
+            continue;
+          }
+        } else {
+          while (!lpm_holders_.empty() &&
+                 others + held_blocks_total_ - (req.lpm_hold ? req.held_blocks : 0) +
+                         need > pool &&
+                 release_worst_hold_(req_idx)) {
+          }
         }
       }
 
@@ -3227,7 +3739,17 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
           // Window ring: start the refill blocks earlier, so the re-run
           // writes the window layers' ring; the request still attaches the
           // whole hit and the full layers read it (BlockManager hit back-off).
-          advance = block_mgr_.window_ring_resume(advance);
+          // Ring snapshots: resume at the deepest saved ring inside the
+          // back-off span instead (BlockManager::ring_snapshot_resume); a
+          // restore that missed once takes the back-off.
+          req.ring_snap_tokens = 0;
+          if (block_mgr_.ring_snapshots_enabled() && !req.ring_snap_missed)
+            advance = block_mgr_.ring_snapshot_resume(
+                req.block_hash_lo.data(), req.block_hash_hi.data(),
+                static_cast<int32_t>(req.block_hash_lo.size()), advance,
+                &req.ring_snap_tokens);
+          else
+            advance = block_mgr_.window_ring_resume(advance);
           req.num_computed_tokens = advance;
         }
       } else if (req.num_computed_tokens > 0 &&
@@ -3245,6 +3767,21 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
             static_cast<int32_t>(req.block_hash_lo.size()),
             req.num_computed_tokens);
       }
+      // Window ring: a start chosen at an earlier step that did not admit the
+      // request. The host may have dropped the end of its hit since, and the
+      // back-off counts from the end of what is still cached: start earlier.
+      // A ring snapshot needs no back-off.
+      if (req.num_computed_tokens > 0 && req.ring_snap_tokens == 0 &&
+          block_mgr_.window_ring_enabled() && block_mgr_.host_tier_enabled() &&
+          !req.block_hash_lo.empty())
+        req.num_computed_tokens = std::min(
+            req.num_computed_tokens,
+            block_mgr_.window_ring_resume(
+                block_size_ *
+                block_mgr_.resume_hold_blocks(
+                    req.num_computed_tokens, req.block_hash_lo.data(),
+                    req.block_hash_hi.data(),
+                    static_cast<int32_t>(req.block_hash_lo.size()))));
 
       int32_t num_new = req.num_prompt_tokens - req.num_computed_tokens;
 
@@ -3261,7 +3798,10 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
                 req.block_hash_hi.data(),
                 static_cast<int32_t>(req.block_hash_lo.size()),
                 &need_host_blocks, &need_host_planes)) {
-          const int32_t want_blocks = req.num_computed_tokens / block_size_;
+          const int32_t want_blocks = block_mgr_.resume_hold_blocks(
+              req.num_computed_tokens, req.block_hash_lo.data(),
+              req.block_hash_hi.data(),
+              static_cast<int32_t>(req.block_hash_lo.size()));
           const int32_t eff_max_reqs = max_restoring_reqs();
           const int32_t eff_max_blocks = max_restoring_blocks();
           const bool over_req_cap = num_restoring() >= eff_max_reqs;
@@ -3269,9 +3809,20 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
               restoring_blocks_ > 0 &&
               restoring_blocks_ + want_blocks > eff_max_blocks;
           if (over_req_cap || over_blk_cap) {
-            block_mgr_.note_restore_ahead_cap_wait();
+            if (!is_cohort_override)
+              block_mgr_.note_restore_ahead_cap_wait();
             req.num_computed_tokens = 0;
+            if (is_cohort_override) {
+              cohort_close_pass_();
+              continue;
+            }
             break;
+          }
+          if (is_cohort_override && req.lpm_hold) {
+            // Do not drop the candidate's own LPM hold before knowing restore succeeds.
+            req.num_computed_tokens = 0;
+            cohort_close_pass_();
+            continue;
           }
           if (req.lpm_hold)
             release_hold_(req_idx);
@@ -3280,14 +3831,14 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
               req_idx, req.req_id, req.num_computed_tokens,
               req.block_hash_lo.data(), req.block_hash_hi.data(),
               static_cast<int32_t>(req.block_hash_lo.size()), job);
-          while (!ok && !lpm_holders_.empty() &&
+          while (!is_cohort_override && !ok && !lpm_holders_.empty() &&
                  release_worst_hold_(req_idx)) {
             ok = block_mgr_.prepare_async_restore(
                 req_idx, req.req_id, req.num_computed_tokens,
                 req.block_hash_lo.data(), req.block_hash_hi.data(),
                 static_cast<int32_t>(req.block_hash_lo.size()), job);
           }
-          while (!ok && stay_pinned_ > 0 &&
+          while (!is_cohort_override && !ok && stay_pinned_ > 0 &&
                  stay_drop_victim_(req.demand_conv)) {
             ++stay_pressure_;
             ok = block_mgr_.prepare_async_restore(
@@ -3297,9 +3848,20 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
           }
           if (!ok) {
             req.num_computed_tokens = 0;
+            if (is_cohort_override) {
+              cohort_close_pass_();
+              continue;
+            }
             break;
           }
           waiting_.remove(req_idx);
+          if (cohort_coadmission_enabled_) [[unlikely]] {
+            cohort_on_remove_waiting_(req_idx);
+            if (is_cohort_override) {
+              ++cohort_coadmitted_;
+              cohort_note_deferral_(cohort_deferred_head);
+            }
+          }
           req.status = RequestState::RESTORING;
           const int32_t reserved = block_mgr_.num_request_blocks(req_idx);
           restoring_blocks_ += reserved;
@@ -3378,14 +3940,21 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
       }
       // State checkpoints (see Phase 1): a whole-prompt admission chunk ends
       // on the prompt's last block edge, so the next row saves the state there.
-      if (!cut_chunks && !atomic_prefill_ &&
-          num_new == req.num_prompt_tokens - req.num_computed_tokens)
-        num_new = cut_to_save_edge(req.num_computed_tokens, num_new, block_size_,
-                                   block_mgr_.state_checkpoints_enabled(),
-                                   req.turn_tail);
+      if (!cut_chunks && !atomic_prefill_)
+        num_new = state_chunk(req.num_computed_tokens, num_new,
+                              req.num_prompt_tokens - req.num_computed_tokens,
+                              block_size_, block_mgr_.state_checkpoints_enabled(),
+                              req.turn_tail, block_mgr_.state_edge_chunk_tokens());
       if (num_new <= 0) {
-        if (req.lpm_hold)
+        int32_t held = 0;
+        if (is_cohort_override)
+          block_mgr_.get_request_blocks(req_idx, &held);
+        if (req.lpm_hold || (is_cohort_override && held == 0))
           req.num_computed_tokens = 0; // keeps its hold; fast-forward redone
+        if (is_cohort_override) {
+          cohort_close_pass_();
+          continue;
+        }
         break;
       }
 
@@ -3395,8 +3964,15 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
       // its place and takes a step whose budget can hold it in one piece.
       if (atomic_prefill_ &&
           num_new < req.num_prompt_tokens - req.num_computed_tokens) {
-        if (req.lpm_hold)
+        int32_t held = 0;
+        if (is_cohort_override)
+          block_mgr_.get_request_blocks(req_idx, &held);
+        if (req.lpm_hold || (is_cohort_override && held == 0))
           req.num_computed_tokens = 0;
+        if (is_cohort_override) {
+          cohort_close_pass_();
+          continue;
+        }
         break;
       }
 
@@ -3446,6 +4022,13 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
         block_scratch_.resize(needed_scratch * 2);
       }
 
+      // Do not drop a speculative cohort override's own LPM hold before
+      // knowing allocate_slots succeeds.
+      if (is_cohort_override && req.lpm_hold) {
+        req.num_computed_tokens = 0;
+        cohort_close_pass_();
+        continue;
+      }
       // LPM hold: give the held blocks back just before the allocation; it
       // finds and takes the same hit again, since nothing ran in between.
       if (req.lpm_hold)
@@ -3468,8 +4051,9 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
           static_cast<int32_t>(req.block_hash_lo.size()),
           block_scratch_.data(), max_cached);
       // Too few free blocks: holds of requests ranked behind this one give
-      // way, one at a time (see set_lpm_hold).
-      while (!alloc.success && !lpm_holders_.empty() &&
+      // way, one at a time (see set_lpm_hold). Speculative cohort overrides
+      // never evict holds or stay pins; they skip and fall back to head.
+      while (!is_cohort_override && !alloc.success && !lpm_holders_.empty() &&
              release_worst_hold_(req_idx)) {
         alloc = block_mgr_.allocate_slots(
             req_idx, req.num_computed_tokens, num_new,
@@ -3479,7 +4063,7 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
       }
       // Stay set: too few free blocks for a request the fit cap passed: pins
       // of other conversations give way, one conversation at a time.
-      while (!alloc.success && stay_pinned_ > 0 &&
+      while (!is_cohort_override && !alloc.success && stay_pinned_ > 0 &&
              stay_drop_victim_(req.demand_conv)) {
         ++stay_pressure_;
         alloc = block_mgr_.allocate_slots(
@@ -3490,6 +4074,14 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
       }
 
       if (!alloc.success) {
+        if (is_cohort_override) {
+          // Roll back any cached blocks/planes allocate_slots pinned before
+          // failing so no block leaks and waiting_has_partial is not poisoned.
+          block_mgr_.free_request(req_idx);
+          req.num_computed_tokens = 0;
+          cohort_close_pass_();
+          continue;
+        }
         // Host tier: the fast-forward counted host blocks that allocate_slots
         // did not restore (no room). Keep only what the request holds. With
         // the tier off the request holds its whole fast-forward already.
@@ -3507,6 +4099,10 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
         // admission so the next attempt redoes the fast-forward from scratch.
         block_mgr_.free_request(req_idx);
         req.num_computed_tokens = 0;
+        if (is_cohort_override) {
+          cohort_close_pass_();
+          continue;
+        }
         break;
       }
       // State checkpoints: a request that skips tokens (a prefix hit) needs
@@ -3526,10 +4122,22 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
           block_mgr_.free_request(req_idx);
           req.num_computed_tokens = 0;
           req.ckpt_restore_missed = true;
+          if (is_cohort_override) {
+            cohort_close_pass_();
+            continue;
+          }
           break;
         }
         req.ckpt_restore_plane = plane;
         req.ckpt_restore_tokens = req.num_computed_tokens;
+      }
+      // Ring snapshots: pin the snapshot the fast-forward chose. Gone since
+      // (a save took its slot): undo the admission as above; the retry takes
+      // the back-off, never a ring that holds nothing.
+      if (!attach_ring_snapshot_(req_idx, req)) {
+        block_mgr_.free_request(req_idx);
+        req.num_computed_tokens = 0;
+        break;
       }
       // The end groups of this conversation's earlier turns that this
       // admission passes are superseded (BlockManager::retire_end_groups).
@@ -3537,6 +4145,13 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
 
       waiting_.remove(req_idx);
       req.status = RequestState::RUNNING;
+      if (cohort_coadmission_enabled_) [[unlikely]] {
+        cohort_on_admit_(req_idx, req);
+        if (is_cohort_override) {
+          ++cohort_coadmitted_;
+          cohort_note_deferral_(cohort_deferred_head);
+        }
+      }
       take_spec_slot_(req);
       if (pin_pass)
         ++stay_pin_passes_;
@@ -3629,6 +4244,8 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
       ++prefill_seqs; // this admission occupies a prompt-phase slot
       result_.total_tokens += num_new;
     }
+    if (cohort_pass_closed_) [[unlikely]]
+      cohort_reopen_pass_();
 
   } // end if (admit_prefill && !hold_admission_)
 
@@ -3643,11 +4260,13 @@ const ScheduleResult &SchedulerCore::schedule_impl_() {
   // State checkpoints: the rows are final. Hand each its restore plane and
   // attach the save planes before the copy lists below are taken (see
   // hand_restore_planes_).
-  hand_restore_planes_();
+  hand_restore_planes_(!cut_chunks && !atomic_prefill_);
+  // Ring snapshots: the same hand-out for the window ring's host snapshots.
+  hand_ring_snapshots_();
 
   // Host tier: hand this step's copy lists to the batch. Only a step that
   // runs a forward carries them; otherwise they wait for the next one. The
-  // KV-tracking list rides the same test: step_lists is one byte
+  // KV-tracking list rides the same test: step_lists() is one byte
   // with a bit per list, so a step with both off pays the one test it paid before.
   if (block_mgr_.step_lists() != 0) {
     const bool forward = result_.num_scheduled > 0;
@@ -3741,7 +4360,9 @@ void SchedulerCore::apply_decode_hold_() {
       const int32_t n = result_.num_scheduled_tokens[i];
       const int32_t owed =
           r.num_prompt_tokens + r.num_output_tokens - r.num_computed_tokens;
-      if (n == 1 || (owed == 1 && n > 1) || result_.spec_k[i] > 0) {
+      // A row with a pinned ring snapshot goes now: the next schedule unpins it.
+      if (r.ring_snap_slot < 0 &&
+          (n == 1 || (owed == 1 && n > 1) || result_.spec_k[i] > 0)) {
         result_.total_tokens -= n;
         continue;
       }
@@ -3844,6 +4465,8 @@ bool SchedulerCore::retire_finished_embeds_(int64_t now_ns) {
         req.num_computed_tokens != req.num_prompt_tokens)
       continue;
     req.status = RequestState::FINISHED;
+    if (cohort_coadmission_enabled_) [[unlikely]]
+      cohort_on_remove_running_(req_idx);
     fit_release_(req);
     block_mgr_.free_request(req_idx);
     // EMBED never generates → first_token_ns stays 0 (sentinel), num_gen=0.
@@ -4114,11 +4737,15 @@ bool SchedulerCore::fold_rows_(const ModelOutput &output, int64_t now_ns) {
       // flight for this request before this fold saw it finish — its blocks
       // are still being written. Defer the free to the drain path above.
       if (overlap_mode_ && req.num_output_placeholders > 0) {
+        if (cohort_coadmission_enabled_) [[unlikely]]
+          cohort_on_remove_running_(req_idx);
         req.status = RequestState::FINISHING;
         ++num_finishing_;
         any_finished = true; // compaction must drop it from running_
         continue;
       }
+      if (cohort_coadmission_enabled_) [[unlikely]]
+        cohort_on_remove_running_(req_idx);
       req.status = RequestState::FINISHED;
       req.num_output_placeholders = 0;
       req.in_flight.clear();
@@ -4385,11 +5012,31 @@ void SchedulerCore::undo_failed_rows(const uint64_t *req_ids,
           bad_restore_plane = result_.restore_plane[j];
           result_.restore_plane[j] = -1;
         }
+        // An edge plane of the failed step was never written: free it. The
+        // retry's row reserves again.
+        if (result_.edge_plane[j] >= 0) {
+          block_mgr_.cancel_edge_plane(idx);
+          result_.edge_plane[j] = -1;
+          result_.edge_tokens[j] = 0;
+        }
         if (result_.save_plane[j] < 0)
           continue;
         block_mgr_.drop_checkpoint_plane(result_.save_plane[j]);
         result_.save_plane[j] = -1;
         req.ckpt_save_due = result_.num_computed_tokens[j];
+      }
+    }
+    // Ring snapshots: a save slot the failed step named may never have been
+    // copied into, so no hit may find it; the retry row starts at the same
+    // prompt end and saves again. A restore the step named was enqueued before
+    // its forward on the forward stream, so the ring keeps it for the retry.
+    if (block_mgr_.ring_snapshots_enabled()) {
+      for (int32_t j = 0; j < result_.num_scheduled; ++j) {
+        if (result_.req_indices[j] != idx || result_.save_plane[j] < 0)
+          continue;
+        block_mgr_.drop_ring_snapshot(result_.save_plane[j]);
+        result_.save_plane[j] = -1;
+        req.ring_snap_save_due = true;
       }
     }
     req.num_cached_blocks =
@@ -4445,6 +5092,10 @@ void SchedulerCore::undo_failed_rows(const uint64_t *req_ids,
                      running_.end());
       req.queued_step = block_mgr_.clock();
       waiting_.push(req.priority, idx, req.client_priority);
+      if (cohort_coadmission_enabled_) [[unlikely]] {
+        cohort_on_remove_running_(idx);
+        cohort_on_add_waiting_(idx, req);
+      }
     } else {
       abort_request(req_ids[i]);
     }
@@ -4471,6 +5122,8 @@ void SchedulerCore::undo_failed_rows(const uint64_t *req_ids,
       result_.req_slot[w] = result_.req_slot[j];
       result_.restore_plane[w] = result_.restore_plane[j];
       result_.save_plane[w] = result_.save_plane[j];
+      result_.edge_plane[w] = result_.edge_plane[j];
+      result_.edge_tokens[w] = result_.edge_tokens[j];
       result_.is_prefill[w] = result_.is_prefill[j];
       result_.emits_token[w] = result_.emits_token[j];
       result_.spec_k[w] = result_.spec_k[j];
@@ -4647,6 +5300,10 @@ void SchedulerCore::preempt_running_at_(int32_t worst_run_idx) {
       stay_mark_queued_(it->second, block_mgr_.clock());
   }
   waiting_.push(req.priority, worst_req_idx, req.client_priority);
+  if (cohort_coadmission_enabled_) [[unlikely]] {
+    cohort_on_remove_running_(worst_req_idx);
+    cohort_on_add_waiting_(worst_req_idx, req);
+  }
 
   // Record preemption
   result_.preempted_req_ids[result_.num_preempted++] = req.req_id;
@@ -4691,6 +5348,9 @@ bool SchedulerCore::arrival_preempt_can_admit_(int32_t head_idx, int32_t head_cl
   const RequestState &head = requests_[head_idx];
   int32_t gpu_run = 0;
   const int64_t chunk_need = head_chunk_need_(head, &gpu_run);
+  // The head's need with today's rows: the smallest it can be, since the reserve
+  // rises as rows leave. Good for the upper bound below; the walk asks again
+  // for the rows each victim leaves.
   const int64_t head_fit_need = fit_cap_ ? need_blocks_(head) : 0;
   const int32_t pool = block_mgr_.num_total_blocks();
   // Victims in arrival_preempt_'s order: the largest class first, then the
@@ -4742,8 +5402,15 @@ bool SchedulerCore::arrival_preempt_can_admit_(int32_t head_idx, int32_t head_cl
     const int32_t all = static_cast<int32_t>(preempt_order_scratch_.size());
     const bool rows_all = static_cast<int32_t>(running_.size()) - all < max_num_seqs_ &&
                           (!request_slots_ || static_cast<int32_t>(free_slots_.size()) + all > 0);
-    const bool fit_all_ok = !fit_cap_ || !fit_cap_over_(running_need_blocks_ - fit_all,
-                                                        head_fit_need, pool);
+    bool fit_all_ok = !fit_cap_ || !fit_cap_over_(running_need_blocks_ - fit_all,
+                                                  head_fit_need, pool);
+    // The sum of the rows that stay refuses: ask for their peak (fit_others_).
+    if (!fit_all_ok && fit_observed_output_) {
+      fit_peak_load_();
+      for (const int32_t j : preempt_order_scratch_)
+        fit_skip_scratch_[j] = 1;
+      fit_all_ok = !fit_cap_over_(fit_peak_walk_(&head, head_fit_need), head_fit_need, pool);
+    }
     if (all == 0 || !rows_all || !fit_all_ok || chunk_need > bound)
       return false;
   }
@@ -4781,15 +5448,23 @@ bool SchedulerCore::arrival_preempt_can_admit_(int32_t head_idx, int32_t head_cl
   }
   const int32_t free_slots = static_cast<int32_t>(free_slots_.size());
   int64_t fit_released = 0;
+  int32_t fit_rows_released = 0;
   bool admits = false;
   int32_t taken = 0;
+  const bool peak_walk = fit_cap_ && fit_observed_output_;
+  if (peak_walk)
+    fit_peak_load_();
   for (const int32_t j : preempt_order_scratch_) {
     const int32_t req_idx = running_[j];
+    if (peak_walk)
+      fit_skip_scratch_[j] = 1;
     int32_t n = 0;
     const int32_t *blocks = block_mgr_.get_request_blocks(req_idx, &n);
     if (blocks != nullptr)
       release(blocks, n);
     fit_released += requests_[req_idx].fit_need_blocks;
+    if (requests_[req_idx].fit_need_blocks > 0)
+      ++fit_rows_released;
     ++taken;
     int64_t held_freed = 0; // head hit blocks this release frees: no room
     for (int32_t k = 0; k < gpu_run; ++k) {
@@ -4801,12 +5476,17 @@ bool SchedulerCore::arrival_preempt_can_admit_(int32_t head_idx, int32_t head_cl
     const bool rows_ok =
         static_cast<int32_t>(running_.size()) - taken < max_num_seqs_ &&
         (!request_slots_ || free_slots + taken > 0);
-    const bool fit_ok =
-        !fit_cap_ || !fit_cap_over_(running_need_blocks_ - fit_released,
-                                    head_fit_need, pool);
     const bool blocks_ok =
         chunk_need <= int64_t{block_mgr_.num_free_blocks()} + freed - held_freed;
-    if (rows_ok && fit_ok && blocks_ok) {
+    if (!rows_ok || !blocks_ok)
+      continue;
+    bool fit_ok = true;
+    if (fit_cap_) {
+      const int64_t need = need_blocks_at_(head, fit_rows_ - fit_rows_released + 1);
+      fit_ok = !fit_cap_over_(running_need_blocks_ - fit_released, need, pool) ||
+               (peak_walk && !fit_cap_over_(fit_peak_walk_(&head, need), need, pool));
+    }
+    if (fit_ok) {
       admits = true;
       break;
     }
@@ -4835,7 +5515,7 @@ int32_t SchedulerCore::arrival_preempt_() {
     // freed by a preemption.
     const bool fit_short =
         !rows_short && fit_cap_ &&
-        fit_cap_over_(running_need_blocks_, need_blocks_(head),
+        fit_cap_over_(fit_others_(&head, need_blocks_(head), 0), need_blocks_(head),
                       block_mgr_.num_total_blocks());
     bool blocks_short = false;
     if (!rows_short && !fit_short) {

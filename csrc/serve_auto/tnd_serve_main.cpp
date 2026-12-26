@@ -311,6 +311,11 @@ int main(int argc, char **argv) {
     }
     for (const auto &line : qix_settings_lines(qs, getenv_fn)) say(line);
     fwd = qs.argv;
+    // The offline switch (model_config.h), after QIX_ARGS is merged so `--offline` there counts,
+    // and before the first config read below. Off, this prints nothing and sets nothing.
+    if (apply_offline_flag(fwd))
+      say("settings: offline = on (--offline, HF_HUB_OFFLINE or TRANSFORMERS_OFFLINE); model "
+          "files come from the local folder or the Hugging Face cache only");
     settings_env = qs.env;
     if (!dry_run) {
       std::error_code ec;

@@ -111,8 +111,8 @@ def mixed_step_shape(walked: int, rows: int, max_rows: int, token_cap: int, pool
     * The prompt part: ``rows`` prompt rows (the budget) as a later chunk ending at the
       deepest walked position, or lower when the pool must also hold the decode rows'
       blocks and the chunk's own (``prompt end`` >= ``rows``).
-    * The decode rows: the most one step can carry beside the chunk (``max_rows - 1``,
-      within ``token_cap`` tokens), each reading the same ``decode context`` tokens of the
+    * The decode rows: the most one step can carry beside a chunk (``max_rows - 1``,
+      within ``token_cap`` tokens less one block of prompt rows), each reading the same ``decode context`` tokens of the
       walked prefix. What a decode row adds to a merged step grows with its context: V4's
       ragged road gathers every compressed entry of every row into FlashMLA's workspace
       (1 KB a ratio-4 entry, `kernels.v4_flashmla_prefill.gather_workspace`). The rows'
@@ -121,10 +121,13 @@ def mixed_step_shape(walked: int, rows: int, max_rows: int, token_cap: int, pool
     * ``decode_tokens``: the tokens of one decode row, 2 when the server runs MTP pairs
       (`mixed_batch` ``pairs``); the token cap then holds half as many decode rows.
 
+    The decode-row count does not depend on ``rows``: the step shrinks its prompt part to
+    make room (`mixed_prompt_rows`).
+
     1x B200, V4-Flash: 28 decode rows at 883,584 tokens each beside 16,384 prompt rows held
     11.58 GiB live against 5.74 GiB with one (measured 2026-11-23)."""
     bs = int(block_size)
-    d = min(int(max_rows) - 1, (int(token_cap) - int(rows)) // max(1, int(decode_tokens)))
+    d = min(int(max_rows) - 1, (int(token_cap) - bs) // max(1, int(decode_tokens)))
     if d < 1 or rows <= 0 or rows % bs:
         return None
     room = (int(pool_blocks) - d - int(rows) // bs) * bs
@@ -133,6 +136,18 @@ def mixed_step_shape(walked: int, rows: int, max_rows: int, token_cap: int, pool
         return None
     c_dec = max(bs, min(c, int(pool_tokens) // d) // bs * bs)
     return c, d, c_dec
+
+
+def mixed_prompt_rows(rows: int, decodes: int, token_cap: int, block_size: int,
+                      decode_tokens: int = 1) -> int:
+    """The prompt rows of a mixed step beside ``decodes`` decode rows: ``rows``, or fewer
+    (whole blocks) when ``token_cap`` must also hold the decode rows' tokens. A served step
+    never carries more than the cap, and buffers such as the MoE warm-up's are sized to it
+    (`ModelRunner._moe_warm_m_max`), so the probe's step stays inside it too. Qwen2.5-7B
+    with an 8,192-token cap and 930 decode rows: 7,248 prompt rows."""
+    bs = int(block_size)
+    room = int(token_cap) - int(decodes) * max(1, int(decode_tokens))
+    return min(int(rows), room // bs * bs)
 
 
 def mixed_batch(rows: int, prompt_end: int, decodes: int, decode_ctx: int, block_size: int,
@@ -286,6 +301,52 @@ def serve_margin(probe_margin: int, costs) -> tuple[int, int, int]:
     return max(transient, int(probe_margin)) + persistent, transient, persistent
 
 
+#: fp32 copies of the ``[rows, vocab]`` logits that the sampling chain holds at once, with
+#: the default request's sampling (temperature 1, no top-k/top-p): the fp32 cast, the
+#: softmax and the renormalised probabilities. `Sampler.sample` (eager) and
+#: `CUDAGraphRunner._forward_and_sample_with_temp` (the lazily captured sampling graph) run
+#: the same chain. Read from the code, and checked on 1x RTX 5060 Ti (2026-12-17, the eager
+#: transient over rows x vocab x 4 B: 3.55 at 328 rows of Qwen2.5-1.5B, 3.53 at 302 rows of
+#: Llama-3.2-1B, 3.59 at 128 rows of Qwen2.5-0.5B; that is these 3 plus the bf16 input, 0.5).
+#: Measured on that one GPU (sm_120, 16 GB) and those three small models only. UNMEASURED on
+#: any other GPU or model (Hopper, Blackwell sm_100/sm_103, a large-vocabulary MoE); a
+#: different sampler chain there would change the count.
+SAMPLER_FP32_COPIES = 3
+
+
+def sampler_bytes(rows: int, vocab: int, logits_bytes: int = 2, graph: bool = True) -> int:
+    """Device bytes the default request's sampling takes at ``rows`` rows, before anything
+    is measured (auto-config's row count, `tnd.serve`): the eager sampler's transient (the
+    logits in the model dtype, ``logits_bytes`` per element, plus `SAMPLER_FP32_COPIES` fp32
+    copies), and, with ``graph``, the same again for the sampling graph a decode step
+    captures lazily, whose pool keeps its tensors for good. 1x RTX 5060 Ti, 2026-12-17: the
+    first serving thread kept 0.61 GiB (Qwen2.5-1.5B, 328 rows) and 1.57 GiB (Qwen2.5-0.5B,
+    905 rows) after it captured that graph, against eager transients of 0.66 and about
+    1.8 GiB."""
+    per = int(rows) * int(vocab) * (int(logits_bytes) + 4 * SAMPLER_FP32_COPIES)
+    if per <= 0:
+        return 0
+    # The factor 2 (eager transient + the graph's kept copy) is read from the 1x RTX 5060 Ti
+    # starts in the docstring (graph kept 0.90-1.0x the eager transient). UNMEASURED on any
+    # other GPU, and on a model whose runner captures the sampling graph differently.
+    return per * (2 if graph else 1)
+
+
+def sampler_reserve(prefill: int, eager: int, graph: int) -> int:
+    """Bytes the start pool keeps free for sampling at the row cap, beyond the measured
+    prefill reserve (`GenerationModelRunner._measure_memory`).
+
+    The probe's steps sample greedily, so ``prefill`` holds no fp32 sampling tensor. A
+    served step with the default request's sampling runs the eager sampler after its
+    forward: its peak (``eager``, measured from the logits onward) is a transient like the
+    prefill one, so only the part above ``prefill`` is added. The first non-greedy decode
+    step at a bucket captures a sampling graph whose pool keeps the same tensors for good
+    (``graph``); that is added whole. 1x RTX 5080, Qwen2.5-0.5B, 905 rows, 2026-12-17: the
+    pool was priced with a 0.60 GiB prefill reserve, the graph then kept 1.57 GiB and the
+    next eager sample (526 MiB request) found 0.33 GiB free."""
+    return max(0, int(eager) - int(prefill)) + max(0, int(graph))
+
+
 def _row_batch(rows: list, decodes: int, block_size: int, max_blocks_per_seq: int,
                vocab_size: int, *, pairs: bool = False, first_req_id: int = 1) -> dict:
     """One step's dict, as the C++ BatchAssembler publishes it, from
@@ -342,6 +403,16 @@ def _row_batch(rows: list, decodes: int, block_size: int, max_blocks_per_seq: in
         out["num_spec_rows"] = int(decodes)
         out["num_decode_tokens"] = int(qsl[decodes])
     return out
+
+
+def serve_step_blocks(rows: int, decodes: int, block_size: int, pairs: bool = False) -> int:
+    """Blocks `serve_steps` needs for its prompt of ``rows`` tokens and all ``decodes``
+    one-token rows (the deep walk is cut to what is left, so it adds none). Fewer
+    blocks than the prompt alone and `serve_steps` raises, and the KV growth reserve
+    falls back to the probe's margin; fewer than this and it measures fewer rows."""
+    bs = int(block_size)
+    k = -(-(2 + (2 if pairs else 1)) // bs)
+    return -(-int(rows) // bs) + max(0, int(decodes)) * k
 
 
 def serve_steps(rows: int, decodes: int, block_size: int, max_blocks_per_seq: int,
@@ -501,6 +572,7 @@ class MemoryProbe:
     # allocation)]; empty when they were not run
     mixed: list = field(default_factory=list)
     allowance: int = 0                  # the largest allocation of the mixed step, reserved on top
+    sampler_bytes: int = 0              # sampling at the row cap, kept free beyond the reserve
 
     def line(self) -> str:
         b0, b1, miss = fit_line(self.fit_points)
@@ -518,7 +590,10 @@ class MemoryProbe:
                 f"{self.footprint / GIB:.2f} GiB; line "
                 f"{b0 / GIB:.2f} GiB + {b1 / 2**20:.3f} MiB/row, off by <= {miss / GIB:.3f} "
                 f"GiB{deep}; allocator cache grew {self.reserved_growth / GIB:.2f} GiB), "
-                f"graphs and buffers {self.setup_bytes / GIB:.2f} GiB -> "
+                f"graphs and buffers {self.setup_bytes / GIB:.2f} GiB"
+                + (f", sampling at the row cap {self.sampler_bytes / GIB:.2f} GiB"
+                   if self.sampler_bytes else "")
+                + " -> "
                 f"{self.blocks} KV blocks (budget {b.get('budget', 0) / GIB:.1f} GiB = "
                 f"{b.get('total', 0) / GIB:.1f} x {b.get('util', 0):.2f}, used "
                 f"{b.get('used', 0) / GIB:.1f} GiB)")

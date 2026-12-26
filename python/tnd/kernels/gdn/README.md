@@ -31,6 +31,7 @@ Every file keeps the upstream header and adds the commit and what changed.
 | `fused_recurrent.py` | `fla/ops/gated_delta_rule/fused_recurrent.py` | `fused_recurrent_gated_delta_rule`: the decode entry |
 | `l2norm.py` | `fla/modules/norm/l2norm.py` | `l2norm_fwd` |
 | `conv_decode.py` | none: written by qix | `conv_decode_update`: one decode step of the depthwise causal conv. It reads each row's window from slot `read` (a `fresh == 0` row reads nothing), appends the step's column, applies conv and SiLU, writes the window to slot `write`, and writes q, k and v as three contiguous blocks. A row whose slot already holds its position (`applied == pos`) keeps its window and is flagged `done`. vLLM's equivalent is `causal_conv1d_update` |
+| `conv_prompt.py` | none: written by qix (vLLM's `gdn_prefill_conv` does the same step in one kernel) | `conv_prompt_qkv`: the causal conv, SiLU and q/k L2 norm of packed prompt rows, written as contiguous q, k and v; a `fresh == 0` row does not read its slot. `conv_prompt_window`: each row's last `K` conv inputs, stored in slot `write` |
 | `fused_decode.py` | none: written by qix (the decode pair of SGLang's `gdn_backend.py` is the reference) | `fused_gdn_decode`: a decode step's gates, delta rule, state update, bf16 cast, gated RMSNorm and `applied` store in one kernel. It reads z, b and a in place from the merged projection |
 | `layernorm_gated.py` | `fla/modules/norm/layernorm_gated.py` | `layer_norm_fwd`, plus `rmsnorm_gated`, a thin entry with Qwen's order |
 | `index.py`, `op.py`, `softplus.py` | `fla/ops/utils/` | the helpers the kernels call |
@@ -70,7 +71,14 @@ capture, as qix's graph warm-up already does.
 
 ### Values to measure
 
-None of these values is measured by qix. Each is UNMEASURED. Measure each on sm_90 (H100/H200),
+`benchmarks/bench_gdn_prompt.py` times the prompt kernels below on one GPU, each against its
+config (and, for the conv and the gated norm, its code) from before 2026-12-24, at 1 x 8,192,
+4 x 2,048 and 1 x 512 tokens, with up to five other candidates a kernel:
+`python3 benchmarks/bench_gdn_prompt.py`. It ran on 1x H100 on 2026-12-24: `inter_solve`, `fwd_h`,
+`fwd_o`, `conv_prompt` and `layer_norm_group` hold the values it settled for H100, and their
+docstrings in `configs.py` carry the times.
+
+Every other value, and every value on another GPU, is UNMEASURED. Measure each on sm_90 (H100/H200),
 sm_100/sm_103 (B200/B300) and sm_120 at the Qwen3.6 shapes (16 key heads, 32 value heads, head dims
 128), against upstream's autotuned best for the same shape on the same GPU. Replace the value in
 `configs.py` with the measured best and name the run in the comment.
@@ -82,13 +90,27 @@ sm_100/sm_103 (B200/B300) and sm_120 at the Qwen3.6 shapes (16 key heads, 32 val
 | `chunk_local_cumsum_scalar_kernel`, `chunk_gate_cumsum_fwd_scalar_kernel` | `cumsum_scalar` | 1 warp |
 | `chunk_gated_delta_rule_fwd_kernel_intra_sub_chunk` | `intra_sub_chunk` | BK=64, 1 warp, 2 stages |
 | `chunk_gated_delta_rule_fwd_kernel_inter_solve` | `inter_solve` | BK=BV=64, 4 warps, 2 stages (>= A100 shared memory); BK=BV=32, 2 warps, 2 stages below |
-| `chunk_gated_delta_rule_fwd_kernel_h_blockdim64` | `fwd_h` | BV=32, 4 warps, 2 stages; 2 warps on Blackwell with Triton < 3.8 (upstream's race rule) |
-| `chunk_fwd_kernel_o` | `fwd_o` | BK=BV=64, 4 warps, 3 stages (>= Ada shared memory); BK=BV=32, 2 warps, 3 stages below |
+| `chunk_gated_delta_rule_fwd_kernel_h_blockdim64` | `fwd_h` | BV=32, 4 warps, 2 stages; 2 warps on Blackwell with Triton < 3.8 (upstream's race rule); `PREFETCH` on |
+| `chunk_fwd_kernel_o` | `fwd_o` | Hopper with V <= 128: BK=64, BV=128, 4 warps, 3 stages (reads q and k once a value head). Other GPUs: BK=BV=64, 4 warps, 3 stages (>= Ada shared memory); BK=BV=32, 2 warps, 3 stages below |
 | `fused_recurrent_gated_delta_rule_fwd_kernel` | `fused_recurrent` | upstream's rule, unchanged: BV=16 on Hopper, else 8; 1 warp, 3 stages |
 | `_fused_gdn_decode_kernel` | `fused_decode.launch_config` | BV = V (one program per row and value head); num_warps = min(8, K*V / 2,048): 8 at K = V = 128. UNMEASURED |
+| `_conv_prompt_kernel` | `conv_prompt` | BLOCK_T = 2048 // next_pow2(D) in [16, 64] (16 at D = 128), 4 warps; BLOCK_D = one head's channels (128) |
+| `layer_norm_fwd_kernel_group` | `layer_norm_group` | ROWS = 1024 // BD in [1, 8] rows a program (8 at BD = 128), 4 warps; upstream's warp rule at one row |
+| `_conv_prompt_window_kernel` | in `conv_prompt_window` | BLOCK_C = min(256, C). UNMEASURED |
 
 ## Other changes to upstream code
 
+- `chunk_delta_h.py`: `PREFETCH` (constexpr, from `configs.fwd_h`, default off in the kernel)
+  loads each chunk's u and g one chunk ahead. Upstream loads them where they are used, after a
+  `tl.dot` and a store, so on the one-program-a-row serial path each costs a memory round trip a
+  chunk. The values loaded and the arithmetic are unchanged.
+- `chunk_fwd_intra.py`: `STORE_A` (set from `A is not None`) and `store_A=True` on
+  `chunk_gated_delta_rule_fwd_intra`. The forward pipeline (`chunk.py`) passes `store_A=False`:
+  nothing in the forward reads the solved matrix, so its 33.5 MB bf16 buffer (8,192 tokens, 32
+  value heads) and its writes are skipped. `w` and `u` are unchanged.
+- `layernorm_gated.py` (2026-12-24): a program normalises `ROWS` rows of one group, from
+  `configs.layer_norm_group`. Upstream runs one row a program, which at a 128-wide group is one
+  warp a program.
 - `chunk_delta_h.py`: the chunk loop variable is cast with `tl.cast(i_t, tl.int64)` instead of
   `i_t.to(tl.int64)`. Compiled, the two are the same operation. Under `TRITON_INTERPRET=1` the loop
   variable is a Python int, which has no `.to`.
@@ -136,10 +158,26 @@ value): 257 at K = V = 128. A later replay applies only the accepted positions t
 | function | what it does |
 |---|---|
 | `fused_recurrent_verify_tuples(q, k, v, g, beta, scale, ssm, slots, u_out, k_out, g_out, ...)` | `q, k [N, T, H, K]`, `v [N, T, HV, V]`, `g, beta [N, T, HV]`. Row `i` starts from `ssm[slots[i]]` and `ssm` is never written. Returns `o [N, T, HV, V]`, the output of `fused_recurrent_gated_delta_rule` for the same rows. Writes `u_out [R, T, HV, V]`, `k_out [R, T, HV, K]` and `g_out [R, T, HV]` in fp32, tuple row `i` for row `i`. Every row has the same `T`: a caller pads shorter rows, and the replay stops at `steps[i]`. A slot below 0 or past the pool is a pad row: nothing is read or written. It takes the gate and beta sigmoid in kernel, as `fused_recurrent` does; beta is one per value head |
+| `flat_verify_conv(mixed, n, conv_state, conv_in, weight, slots, first, lens, steps, base, applied, fold, key_dim, out_dtype)` | The first launch of a decode-only draft step, grid `(entries, channel blocks)`. Entry `r` owns rows `first[r] .. first[r] + lens[r] - 1` of slot `slots[r]`. When `steps[r] >= 0` and `applied[slot] == base[r]`, it folds the conv inputs `conv_in[slot, 0 .. steps]` of the slot's last verify into its window and writes `fold[r] = steps[r]`, else `fold[r] = -1`. Then it runs the conv and SiLU of each row and stores each row's input at `conv_in[slot, t]`. Returns `qkv` laid out as `conv_decode_update` lays it out. It reads `applied` and never writes it |
+| `flat_verify_recurrent(qkv, proj, ssm, u, k, g, slots, first, lens, base, fold, applied, A_log, dt_bias, norm_weight, out, ...)` | The second launch, grid `(entries x value heads)`. It folds tuple positions `0 .. fold[r]` into `ssm[slot]` (one state read, one state write a request) and sets `applied = base + fold + 1`. Then it runs each row's gates, delta rule and gated RMSNorm from the folded state, as `fused_gdn_decode` does, storing the row's tuples at `[slot, t]` and its output at `out[row]` |
 | `replay_verify_tuples(ssm, u, k, g, slots, rows, steps, dest=None)` | For request `i`, applies positions `0..steps[i]` of tuple row `rows[i]` to `ssm[slots[i]]` and stores the result in `ssm[dest[i]]`, or in place without `dest`. A request with `steps[i] < 0`, or a slot, destination or row index out of range, is skipped (a `-1` pad). The requests run in no order: the caller keeps the slots distinct, and no `dest[i]` equal to another request's slot |
 
 `ssm` is one layer's view `[slots, HV, K, V]` of the store's `ssm [layers, slots + 1, HV, K, V]`:
-fp32, contiguous, K outer and V inner, the layout `fused_recurrent` uses with `state_v_first=False`.
+contiguous, K outer and V inner, the layout `fused_recurrent` uses with `state_v_first=False`. Its dtype is one
+of `STATE_DTYPES` (fp32, bf16, fp16); the served Qwen3.6 state is bf16. The arithmetic runs in fp32. Below
+fp32, every kernel rounds the state to its dtype after each position (`round_state`, the `ROUND_STATE`
+constexpr), as a plain decode step stores it, so a fold reproduces the state plain decode would hold.
+
+**The flat draft step.** `python/tnd/models/qwen3_x_moe.py:FlatVerify` runs a request's drafts as extra
+one-token decode rows. A decode-only step then costs two launches a layer, `flat_verify_conv` and
+`flat_verify_recurrent`, the count plain decode needs (`conv_decode_update`, `fused_gdn_decode`). The fold of
+the last verify's accepted positions happens at the head of the request's next step, guarded by
+`applied == base`, so a step run twice folds once. Pad rows of a graph bucket are entries of their own on the
+trash slot (`lens = 1`, `steps = -1`): they read the trash state, never store it, and write trash tuples that
+nothing reads. A mixed step runs the same work in torch ops (`Qwen3XGatedDeltaNet._flat_verify`,
+`flat_commit_rows`) on the same buffers. `flat_verify_recurrent` uses `mul.rn` and `fma` for the decay and the
+rank-1 update, as the replay does; `fused_gdn_decode` lets the compiler choose, so the two can differ in the last
+bits. UNMEASURED on a GPU: their time against `conv_decode_update` plus `fused_gdn_decode`.
 
 **Bit-identity contract.** Replaying positions `0..a` of the tuples gives the state the verify
 recurrence holds after `a + 1` tokens, bit for bit. Both apply one function to the same stored `u`,
@@ -171,9 +209,11 @@ against the same replay as `T` launches of `fused_recurrent`.
 `patches/sglang/0005-gdn-lossless-tuple-verify.patch` (https://github.com/tetherto/qvac-grid,
 Apache-2.0). qix reimplements them for the `[K, V]` layout; the patch uses V first.
 
-**Tests.** `tests/test_gdn_verify_tuples.py` has three tests: replay equals the recurrence prefix
-(`torch.equal`), verify leaves `ssm` unchanged and matches a float64 delta rule, and pad or
-out-of-range requests touch nothing. They run the reference on CPU tensors. Where Triton can run (a
+**Tests.** `tests/test_gdn_verify_tuples.py` has five tests: replay equals the recurrence prefix
+(`torch.equal`), verify leaves `ssm` unchanged and matches a float64 delta rule, pad or out-of-range
+requests touch nothing, bf16-state verify and replay equal plain decode steps, and a fused flat step equals
+plain decode steps with folds, pad entries and a repeated step. `tests/test_qwen3_x_spec_verify.py` runs the
+CPU model with drafts, on the fused and the eager route, and checks its greedy tokens against plain decode. They run the reference on CPU tensors. Where Triton can run (a
 CUDA GPU, or CPU tensors under `TRITON_INTERPRET=1`) they also run the kernels and compare them with
 the reference.
 

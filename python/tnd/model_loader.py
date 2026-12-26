@@ -6,11 +6,13 @@ import dataclasses
 import gc
 import logging
 import os
+import re
 from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
 
+from tnd import load_policy as _load_policy
 from tnd.models import get_model_class, get_text_tower_unwrap
 from tnd.config import (
     TpShard,
@@ -1623,6 +1625,9 @@ class _Fp8BlockQuant:
         # The load's `(on, reason)` for FP8-resident experts. Set once by the
         # loader, read by `_log_fp8_block_plan` so the log states the real decision.
         self.expert_residency: tuple[bool, str] | None = None
+        # The model's `(on, reason)` for FP8 dense layers (`_dense_fp8_residency`), or None
+        # when the model has no such route. Read by `_log_fp8_block_plan`.
+        self.dense_residency: tuple[bool, str] | None = None
         self.modules_to_not_convert = tuple(modules_to_not_convert)
 
     def is_converted(self, hf_key: str) -> bool:
@@ -1953,6 +1958,21 @@ def _expert_fp8_residency_decision(model, fp8q) -> tuple[bool, str]:
     return True, reason
 
 
+def _dense_fp8_residency(model, device, fp8q):
+    """The model's sink for its dense block-FP8 tensors, or None.
+
+    A model class with a dense FP8 route (`TndQwen3XMoeForCausalLM.dense_fp8_residency`:
+    DeepGEMM W8A8 on sm_90) decides here, once per load, and its `(on, reason)` goes on
+    ``fp8q`` for the plan log. Every other model, and a checkpoint that is not block-FP8,
+    returns None, so both walks stay as they were."""
+    make = getattr(model, "dense_fp8_residency", None)
+    if fp8q is None or not callable(make):
+        return None
+    res, reason = make(device, fp8q)
+    fp8q.dense_residency = (res is not None, reason)
+    return res
+
+
 def _log_fp8_block_plan(fp8q) -> None:
     """Log what this load will ACTUALLY do with a block-FP8 checkpoint.
 
@@ -1969,12 +1989,25 @@ def _log_fp8_block_plan(fp8q) -> None:
     experts = (f"FP8-resident (e4m3 payload + fp32 block scales; {reason})"
                if on
                else f"dequantized on load (validation path, ~2x memory; {reason})")
-    dense = ("FP8-resident" if dense_fp8_resident()
-             else "dequantized on load (~2x memory)")
+    dense_decision = getattr(fp8q, "dense_residency", None)
+    if dense_decision is not None and dense_decision[0]:
+        dense = (f"FP8, DeepGEMM W8A8, where the model's route keeps them "
+                 f"({dense_decision[1]}); the rest dequantized on load")
+    elif dense_fp8_resident():
+        dense = "FP8-resident"
+    else:
+        dense = "dequantized on load (~2x memory)" + (
+            f"; {dense_decision[1]}" if dense_decision is not None else "")
     logger.info(
         "HF block FP8 checkpoint (block %dx%d): routed experts %s; dense linears %s",
         fp8q.block_rows, fp8q.block_cols, experts, dense,
     )
+    if on:
+        from tnd.config import expert_act_fp8_decision
+
+        act_on, act_reason = expert_act_fp8_decision()
+        logger.info("expert activations: %s (%s)", "FP8 (W8A8)" if act_on else "16-bit (W8A16)",
+                    act_reason)
 
 
 def _dsa_indexer_policy(config) -> str:
@@ -2247,11 +2280,14 @@ def _load_weights(
             tensor_prefix, drop_prefixes,
         )
     else:
-        # Fallback: use HuggingFace's from_pretrained to get state_dict
+        # Fallback: use HuggingFace's from_pretrained to get state_dict. Refused
+        # unless asked when it would read a pickle file (tnd.load_policy).
         _load_via_hf(
             model, model_name_or_path, dtype, device, trust_remote_code, config,
-            revision, tensor_prefix, drop_prefixes,
+            revision, tensor_prefix, drop_prefixes, model_path=model_path,
         )
+    # The name and format of every weight file this load opened.
+    logger.info("%s", _load_policy.read_line())
 
 
 # Files the weight loader reads from a checkpoint folder, before the shards.
@@ -2338,6 +2374,27 @@ def _missing_weights(folder: str) -> list[str]:
     return [s for s in shards if not os.path.isfile(os.path.join(folder, s))]
 
 
+def _offline_model_path(repo_id: str, revision: str | None) -> str:
+    """The cached snapshot folder for ``repo_id``, with the offline switch on.
+
+    Read off disk: no hub call, no retry. A cache without the revision's
+    config.json, or without a weight file the loader needs, stops here with an
+    error that names the file (`tnd.offline.OfflineFileMissing`)."""
+    from tnd import offline
+    folder = _cached_snapshot_folder(repo_id, revision)
+    if folder is None:
+        raise offline.missing(
+            os.path.join(_hub_storage_folder(repo_id), "snapshots",
+                         revision or "<commit of main>", "config.json"),
+            f"the config.json of {repo_id!r} at revision {revision or 'main'}")
+    missing = _missing_weights(folder)
+    if missing:
+        more = f" (and {len(missing) - 1} more)" if len(missing) > 1 else ""
+        raise offline.missing(os.path.join(folder, missing[0]),
+                              f"a weight file of {repo_id!r}{more}")
+    return folder
+
+
 def _resolve_model_path(
     model_name_or_path: str,
     revision: str | None = None,
@@ -2350,9 +2407,14 @@ def _resolve_model_path(
     with trust_remote_code), then for the exact shards the index names. When the
     hub is offline or a call fails, the cached snapshot folder for the revision
     is used if it holds config.json and every shard the index names; a folder
-    that lacks a shard fails here, naming the shard."""
+    that lacks a shard fails here, naming the shard. With the offline switch on
+    (`tnd.offline`) the hub is never asked: `_offline_model_path` reads the cache."""
     if os.path.isdir(model_name_or_path):
         return model_name_or_path
+
+    from tnd import offline
+    if offline.apply():
+        return _offline_model_path(model_name_or_path, revision)
 
     from huggingface_hub import snapshot_download
     patterns = list(_LOADER_META_PATTERNS)
@@ -2424,6 +2486,8 @@ def _load_sharded_safetensors(
     fp8_res_on, fp8_res_reason = _expert_fp8_residency_decision(model, fp8q)
     if fp8q is not None:
         fp8q.expert_residency = (fp8_res_on, fp8_res_reason)
+    dense_fp8 = _dense_fp8_residency(model, device, fp8q)
+    if fp8q is not None:
         _log_fp8_block_plan(fp8q)
 
     # EP Phase 0: with TND_EP_WORLD_SIZE > 1 this rank loads only its local
@@ -2502,6 +2566,7 @@ def _load_sharded_safetensors(
         shard_path = os.path.join(model_path, shard_file)
         logger.info(f"Loading shard: {shard_file}")
         shard = load_file(shard_path, device="cpu")
+        _load_policy.note_read(shard_path)
 
         for hf_key, tnd_key, fuse_role in key_pairs:
             if fuse_role == _GPT_OSS_MXFP4:
@@ -2531,6 +2596,10 @@ def _load_sharded_safetensors(
             # `kernels/fp8_linear_triton` was written to consume the checkpoint's
             # own bundle and was wired to nothing. This is the wiring, for the
             # DENSE half; the experts go through Fp8ExpertResidency above.
+            # The model's own dense FP8 route (Qwen3.5/3.6 on sm_90: `_dense_fp8_residency`).
+            if dense_fp8 is not None and dense_fp8.fill(tnd_key, fuse_role, shard, hf_key,
+                                                        shard_file):
+                continue
             if _dense_fp8_resident_active(fp8q, fuse_role, tnd_key):
                 if _install_blockfp8_linear(
                     model, tnd_key, shard, hf_key, shard_file, fp8q, tp, device
@@ -2609,6 +2678,8 @@ def _load_sharded_safetensors(
         gc.collect()
 
     fuse_buf.assert_drained()
+    if dense_fp8 is not None:
+        dense_fp8.finalize()
     if fp8_res is not None:
         fp8_res.finalize()
     if int4_res is not None:
@@ -2633,6 +2704,7 @@ def _load_single_safetensors(
 
     logger.info(f"Loading weights from {path}")
     state_dict = load_file(path, device="cpu")
+    _load_policy.note_read(path)
     tnd_state = dict(model.named_parameters())
     tnd_buffers = dict(model.named_buffers())
     tnd_keys = frozenset(tnd_state.keys()) | frozenset(tnd_buffers.keys())
@@ -2647,6 +2719,8 @@ def _load_single_safetensors(
     fp8_res_on, fp8_res_reason = _expert_fp8_residency_decision(model, fp8q)
     if fp8q is not None:
         fp8q.expert_residency = (fp8_res_on, fp8_res_reason)
+    dense_fp8 = _dense_fp8_residency(model, device, fp8q)
+    if fp8q is not None:
         _log_fp8_block_plan(fp8q)
 
     # EP Phase 0: same expert sharding as the sharded walk above.
@@ -2713,6 +2787,8 @@ def _load_single_safetensors(
             if slot is not None:
                 fp8_res.fill(slot, state_dict, hf_key, path, fp8q, dtype)
                 continue
+        if dense_fp8 is not None and dense_fp8.fill(tnd_key, fuse_role, state_dict, hf_key, path):
+            continue
         weight = _materialize_weight(state_dict, hf_key, path, fp8q, dtype,
                                      scale_suffix=scale_suffix)
         weight = shard_tensor(tnd_key, fuse_role, weight, tp)
@@ -2732,6 +2808,8 @@ def _load_single_safetensors(
     _assert_dsa_indexer_loaded(model, config, _dsa_loaded + _indexer_params_loaded)
 
     fuse_buf.assert_drained()
+    if dense_fp8 is not None:
+        dense_fp8.finalize()
     if fp8_res is not None:
         fp8_res.finalize()
     if int4_res is not None:
@@ -2741,6 +2819,17 @@ def _load_single_safetensors(
     _log_deliberate_skips(skipped)
     del state_dict
     gc.collect()
+
+
+_NO_SAFETENSORS = re.compile(
+    r"(no file named|does not appear to have (a file|files) named)[^.]*\.safetensors", re.S)
+
+
+def _is_no_safetensors_error(exc: BaseException) -> bool:
+    """True when ``exc`` is transformers saying the checkpoint has no safetensors weight
+    file (its two wordings: a local folder, and a hub repo). False for every other
+    OSError it raises: a gated or private repo, no connection, a missing cache file."""
+    return bool(_NO_SAFETENSORS.search(str(exc)))
 
 
 def _load_via_hf(
@@ -2753,8 +2842,27 @@ def _load_via_hf(
     revision: str | None = None,
     tensor_prefix: str | None = None,
     drop_prefixes: tuple[str, ...] = (),
+    model_path: str | None = None,
 ) -> None:
-    """Fallback: load via HuggingFace AutoModelForCausalLM, extract state_dict."""
+    """Fallback: load via HuggingFace AutoModelForCausalLM, extract state_dict.
+
+    This is the one path that can read `pytorch_model*.bin`, a pickle file that
+    can run code on load. Without `--allow-pickle-weights`
+    (`TND_ALLOW_PICKLE_WEIGHTS=1`) a pickle file in the folder is refused by
+    name, and Hugging Face is told to read safetensors only."""
+    from tnd import load_policy, offline
+
+    # Before transformers is imported or any file is opened.
+    pickle_ok = load_policy.pickle_allowed()
+    if not pickle_ok:
+        folder = model_path or (model_name_or_path if os.path.isdir(model_name_or_path) else None)
+        # Only when the folder holds no safetensors at all: with some, `use_safetensors=True`
+        # below already keeps every pickle file unread, and a stray `training_args.bin`
+        # beside safetensors weights is not a reason to refuse the folder.
+        if folder and not load_policy.has_safetensors(folder):
+            for path in load_policy.pickle_files(folder):
+                load_policy.refuse_pickle(path)
+
     from transformers import AutoModelForCausalLM
 
     if _gpt_oss_mxfp4_residency(model, device, config) is not None:
@@ -2764,13 +2872,37 @@ def _load_via_hf(
                            f"safetensors only (model.safetensors or its index); none was found")
 
     logger.info("Loading via HuggingFace AutoModelForCausalLM (fallback)")
-    hf_model = AutoModelForCausalLM.from_pretrained(
-        model_name_or_path,
-        torch_dtype=dtype,
-        trust_remote_code=trust_remote_code,
-        revision=revision,
-        device_map="cpu",
-    )
+    # Else transformers asks safetensors-convert.hf.space to convert a .bin repo, and loads that copy.
+    os.environ["DISABLE_SAFETENSORS_CONVERSION"] = "1"
+    hf_kwargs = dict(offline.hub_kwargs())
+    if not pickle_ok:
+        hf_kwargs["use_safetensors"] = True
+    try:
+        hf_model = AutoModelForCausalLM.from_pretrained(
+            model_name_or_path,
+            torch_dtype=dtype,
+            trust_remote_code=trust_remote_code,
+            revision=revision,
+            device_map="cpu",
+            **hf_kwargs,
+        )
+    except OSError as exc:
+        # Only "no safetensors file" becomes the pickle refusal. A gated repo, a failed
+        # connection or a missing cache file keeps its own error.
+        if pickle_ok or not _is_no_safetensors_error(exc):
+            raise
+        raise load_policy.UnsafeFormatRefused(
+            f"{model_name_or_path}: no safetensors weights were found, and Hugging Face "
+            f"was told to read safetensors only ({type(exc).__name__}: {exc}). The other "
+            f"weight format, pytorch_model*.bin, is a pickle file that can run code when "
+            f"it is loaded. Convert the checkpoint to safetensors, or, if you trust it, "
+            f"pass {load_policy.ALLOW_PICKLE_FLAG} (or set {load_policy.ALLOW_PICKLE_ENV}=1)."
+        ) from exc
+
+    # Hugging Face opened the files itself; record where and which formats it could read.
+    load_policy.note_read(model_path or model_name_or_path,
+                          "safetensors or pickle, read by Hugging Face" if pickle_ok
+                          else "safetensors, read by Hugging Face")
 
     hf_state = hf_model.state_dict()
     tnd_state = dict(model.named_parameters())

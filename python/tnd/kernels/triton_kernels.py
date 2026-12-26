@@ -915,3 +915,258 @@ def fused_rope(
         num_warps=warps, num_stages=stages,
     )
     return q_out, k_out
+
+
+# ----------------------------------------------------------------------
+# Gated full attention (Qwen3.5/3.6-MoE, `qwen3_5_moe`): split + per-head q/k RMSNorm +
+# partial RoPE + v copy in one launch, and the output gate in one more.
+#
+# Terms. The joint projection row is ``[q_0 g_0 q_1 g_1 ... | k | v]``: per query head its
+# query (head_dim values) then its output gate (head_dim values), then the key heads, then
+# the value heads. "Partial RoPE" turns only the first ``rotary_dim`` dims of a head (64 of
+# 256 on Qwen3.6); the other dims pass through after the norm.
+#
+# The eager chain this replaces (`Qwen3XGatedAttention._project_qkv` and
+# `_GatedOProj.forward`, `python/tnd/models/qwen3_x_moe.py`) is 32 launches per layer: the
+# gate copy, two reshape copies, two norms and their two fp32 casts, two slice copies, about
+# 18 RoPE elementwise launches, two `cat`s, the v copy, the sigmoid and the multiply. On 1x
+# H100 at one 8,192-token prompt step it measured 8.3 ms in 320 launches over the 10 layers.
+#
+# Why a new kernel beside `_fused_qkv_norm_rope_kernel` and not an extension of it: that
+# kernel's [HP, HALF] tile assumes RoPE turns the whole head and that q heads sit back to
+# back. Here a head is three segments (two rotary halves and a pass-through tail) and q
+# heads are 2 * head_dim apart. Branching that kernel would change the code the Qwen3 and
+# Qwen3-MoE callers compile; a separate kernel at the end of the file leaves their compiled
+# code, and their Triton cache entries (the key holds the start line), as they were.
+#
+# Rounding sites match the eager path: the norm is (x * rstd) * w in fp32 with the
+# multiplicative weight ``w`` (``1 + weight`` for the zero-centred norm), rounded once to
+# the storage dtype; RoPE reads that rounded value, computes in fp32 and rounds once on
+# store; the tail stores the rounded norm unchanged. Only the sum-of-squares order, the sqrt
+# and FMA contraction differ.
+# ----------------------------------------------------------------------
+
+@triton.jit
+def _fused_gated_qkv_norm_rope_kernel(
+    qkv_ptr,                  # [T, 2*Hq*D + 2*Hk*D] joint row (q/gate interleaved per head)
+    q_out, k_out, v_out,      # [T,Hq,D] / [T,Hk,D] / [T,Hk,D] contiguous
+    qw_ptr, kw_ptr,           # [D] multiplicative norm weights (any float dtype)
+    cos_ptr, sin_ptr,         # [max_pos, R2]
+    pos_ptr,                  # [T] integer positions
+    qkv_st,                   # token stride of qkv
+    num_q_heads, num_kv_heads,
+    q_head_st,                # row distance between q heads (2 * D: the gate sits between)
+    k_off, v_off,             # row offsets of the k and v regions
+    q_blocks, k_blocks,
+    q_eps, k_eps,
+    D: tl.constexpr,          # head_dim, a power of two
+    R2: tl.constexpr,         # rotary_dim // 2
+    HP: tl.constexpr,         # heads per program, a power of two
+):
+    tok_i = tl.program_id(0)
+    tok = tok_i.to(tl.int64)  # T * row width can pass 2**31 at long prompts
+    blk = tl.program_id(1)
+
+    offs_h = tl.arange(0, HP)
+    offs_d = tl.arange(0, D)
+
+    if blk < q_blocks:
+        h = blk * HP + offs_h
+        h_mask = h < num_q_heads
+        in_off = h * q_head_st
+        out_base = q_out + tok * num_q_heads * D + h * D
+        w_ptr = qw_ptr
+        eps = q_eps
+        do_norm = True
+    elif blk < q_blocks + k_blocks:
+        h = (blk - q_blocks) * HP + offs_h
+        h_mask = h < num_kv_heads
+        in_off = k_off + h * D
+        out_base = k_out + tok * num_kv_heads * D + h * D
+        w_ptr = kw_ptr
+        eps = k_eps
+        do_norm = True
+    else:
+        h = (blk - q_blocks - k_blocks) * HP + offs_h
+        h_mask = h < num_kv_heads
+        in_off = v_off + h * D
+        out_base = v_out + tok * num_kv_heads * D + h * D
+        w_ptr = qw_ptr                               # unused for v
+        eps = q_eps
+        do_norm = False
+
+    row = qkv_ptr + tok * qkv_st + in_off[:, None]
+    m = h_mask[:, None]
+    op = out_base[:, None] + offs_d[None, :]
+    xr = tl.load(row + offs_d[None, :], mask=m, other=0.0)
+
+    if do_norm:
+        x = xr.to(tl.float32)
+        rstd = 1.0 / tl.sqrt_rn(tl.sum(x * x, axis=1) / D + eps)
+        w = tl.load(w_ptr + offs_d).to(tl.float32)[None, :]
+        n = ((x * rstd[:, None]) * w).to(xr.dtype).to(tl.float32)
+
+        # Lane d < R2 pairs with d + R2; lane R2 <= d < 2*R2 pairs with d - R2; the tail
+        # pairs with itself and gets cos 1, sin 0, so it stores the rounded norm unchanged.
+        first = offs_d < R2
+        rot = offs_d < 2 * R2
+        partner = tl.where(first, offs_d + R2, tl.where(rot, offs_d - R2, offs_d))
+        xp = tl.load(row + partner[None, :], mask=m & rot[None, :], other=0.0).to(tl.float32)
+        wp = tl.load(w_ptr + partner).to(tl.float32)[None, :]
+        np_ = ((xp * rstd[:, None]) * wp).to(xr.dtype).to(tl.float32)
+
+        pos = tl.load(pos_ptr + tok_i).to(tl.int64)
+        ci = tl.where(first, offs_d, tl.where(rot, offs_d - R2, 0))
+        cos = tl.load(cos_ptr + pos * R2 + ci, mask=rot, other=1.0).to(tl.float32)[None, :]
+        sin = tl.load(sin_ptr + pos * R2 + ci, mask=rot, other=0.0).to(tl.float32)[None, :]
+        sgn = tl.where(first, -1.0, 1.0)[None, :]
+        tl.store(op, (n * cos + sgn * np_ * sin).to(xr.dtype), mask=m)
+    else:
+        tl.store(op, xr, mask=m)                     # v: a contiguous copy
+
+
+@functools.lru_cache(maxsize=16)
+def _gated_heads_config(head_dim: int, num_heads: int) -> tuple[int, int]:
+    """(heads per program, warps) for the two gated-attention kernels below.
+
+    The rule is the one `_qkv_rope_config` states: each thread moves 8 elements, a 16-byte
+    access in fp16/bf16, which is what the ATen elementwise kernels it replaces reach.
+    ``HP`` is the largest power of two <= ``min(8, num_heads)``, so a block of the smallest
+    region (2 KV heads on Qwen3.6) is not mostly masked off. UNMEASURED on any GPU: the H100
+    run of `benchmarks/bench_qkv_gate_rope.py` is the first measurement.
+    """
+    hp = 1 << (max(1, min(8, num_heads)).bit_length() - 1)
+    warps = max(1, min(8, (hp * head_dim) // (8 * 32)))
+    return hp, warps
+
+
+def fused_gated_qkv_norm_rope_split(
+    qkv: torch.Tensor,            # [T, 2*Hq*D + 2*Hk*D]
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    rotary_dim: int,
+    q_norm_weight: torch.Tensor,  # [D] multiplicative weight (``1 + w`` for a zero-centred norm)
+    k_norm_weight: torch.Tensor,  # [D]
+    q_eps: float,
+    k_eps: float,
+    cos_cached: torch.Tensor,     # [max_pos, rotary_dim // 2]
+    sin_cached: torch.Tensor,
+    positions: torch.Tensor,      # [T]
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Split a gated joint projection row into (q, k, v, gate) in one launch.
+
+    q and k are RMS-normalised per head with their weights, then NeoX RoPE turns their first
+    ``rotary_dim`` dims; v is copied. Returns fresh contiguous q ``[T, Hq, D]``, k and v
+    ``[T, Hk, D]`` in ``qkv``'s dtype, and the gate as a strided view of ``qkv``
+    (``[T, Hq, D]``, last dim contiguous): no copy is made, so ``qkv`` stays alive while the
+    gate is held.
+
+    Raises ``ValueError`` for a shape or dtype the kernel does not cover; the caller then
+    runs the eager path. Every launch argument is fixed by the model's geometry; the row
+    count only sets the grid, so a new row count compiles nothing.
+    """
+    if qkv.dim() != 2 or qkv.stride(1) != 1:
+        raise ValueError(f"expected a row-contiguous [T, qkv_dim], got {tuple(qkv.shape)}")
+    T, qkv_dim = qkv.shape
+    D, Hq, Hk = int(head_dim), int(num_q_heads), int(num_kv_heads)
+    if D < 2 or D & (D - 1):
+        raise ValueError(f"head_dim {D} is not a power of two")
+    rd = int(rotary_dim)
+    if rd < 2 or rd % 2 or rd > D:
+        raise ValueError(f"rotary_dim {rd} must be even and in [2, head_dim {D}]")
+    if qkv_dim != (2 * Hq + 2 * Hk) * D:
+        raise ValueError(f"qkv dim {qkv_dim} != (2*Hq + 2*Hk) * D")
+    if qkv.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(f"unsupported dtype {qkv.dtype}")
+    for w in (q_norm_weight, k_norm_weight):
+        if w.shape != (D,) or not w.is_floating_point() or w.device != qkv.device:
+            raise ValueError("q/k norm weight must be a float [head_dim] on qkv's device")
+    if q_norm_weight.dtype != k_norm_weight.dtype:
+        raise ValueError("q and k norm weights must share a dtype")
+    for c in (cos_cached, sin_cached):
+        if c.dim() != 2 or c.shape[-1] != rd // 2 or not c.is_contiguous() or c.device != qkv.device:
+            raise ValueError(f"cos/sin cache must be a contiguous [max_pos, {rd // 2}] on qkv's device")
+    if positions.shape != (T,) or positions.is_floating_point() or positions.device != qkv.device:
+        raise ValueError("positions must be an integer [T] on qkv's device")
+
+    q = torch.empty((T, Hq, D), dtype=qkv.dtype, device=qkv.device)
+    k = torch.empty((T, Hk, D), dtype=qkv.dtype, device=qkv.device)
+    v = torch.empty((T, Hk, D), dtype=qkv.dtype, device=qkv.device)
+    gate = qkv[:, : 2 * Hq * D].unflatten(-1, (Hq, 2, D))[:, :, 1]
+    if T == 0:
+        return q, k, v, gate
+
+    hp, warps = _gated_heads_config(D, min(Hq, Hk))
+    q_blocks = triton.cdiv(Hq, hp)
+    k_blocks = triton.cdiv(Hk, hp)
+    _fused_gated_qkv_norm_rope_kernel[(T, q_blocks + 2 * k_blocks)](
+        qkv, q, k, v,
+        q_norm_weight.contiguous(), k_norm_weight.contiguous(),
+        cos_cached, sin_cached, positions,
+        qkv.stride(0),
+        Hq, Hk,
+        2 * D,
+        2 * Hq * D, 2 * Hq * D + Hk * D,
+        q_blocks, k_blocks,
+        float(q_eps), float(k_eps),
+        D=D, R2=rd // 2, HP=hp,
+        num_warps=warps,
+    )
+    return q, k, v, gate
+
+
+@triton.jit
+def _sigmoid_gate_mul_kernel(
+    x_ptr,                    # [T, H*D] attention output, rows contiguous
+    g_ptr,                    # [T, H, D] gate, last dim contiguous (may be a strided view)
+    out_ptr,                  # [T, H*D] contiguous
+    x_st, g_st, g_head_st,    # token strides of x and the gate; head stride of the gate
+    num_heads,
+    D: tl.constexpr,
+    HP: tl.constexpr,
+):
+    tok = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1) * HP + tl.arange(0, HP)
+    offs_d = tl.arange(0, D)
+    m = (h < num_heads)[:, None]
+    col = h[:, None] * D + offs_d[None, :]
+
+    xr = tl.load(x_ptr + tok * x_st + col, mask=m, other=0.0)
+    g = tl.load(g_ptr + tok * g_st + h[:, None] * g_head_st + offs_d[None, :], mask=m, other=0.0)
+    # Two roundings, as eager ``x * torch.sigmoid(gate)``: the sigmoid, then the product.
+    s = tl.sigmoid(g.to(tl.float32)).to(g.dtype).to(tl.float32)
+    tl.store(out_ptr + tok * num_heads * D + col, (xr.to(tl.float32) * s).to(xr.dtype), mask=m)
+
+
+def sigmoid_gate_mul(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """``x * sigmoid(gate)`` in one launch: the output gate of a gated attention layer.
+
+    ``x``: ``[T, H*D]`` with contiguous rows. ``gate``: ``[T, H, D]`` in x's dtype with a
+    contiguous last dim, such as the view `fused_gated_qkv_norm_rope_split` returns. Returns a
+    fresh contiguous ``[T, H*D]``. Raises ``ValueError`` for anything else; the caller then
+    runs the eager ops.
+    """
+    if gate.dim() != 3 or gate.stride(2) != 1:
+        raise ValueError(f"gate must be [T, H, D] with a contiguous last dim, got {tuple(gate.shape)}")
+    T, H, D = gate.shape
+    if x.dim() != 2 or x.shape != (T, H * D) or x.stride(1) != 1:
+        raise ValueError(f"x {tuple(x.shape)} must be a row-contiguous [T, H*D] for gate {tuple(gate.shape)}")
+    if x.dtype != gate.dtype or x.device != gate.device:
+        raise ValueError("x and gate must share dtype and device")
+    if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(f"unsupported dtype {x.dtype}")
+    if D < 1 or D & (D - 1):
+        raise ValueError(f"head_dim {D} is not a power of two")
+    out = torch.empty((T, H * D), dtype=x.dtype, device=x.device)
+    if T == 0:
+        return out
+    hp, warps = _gated_heads_config(D, H)
+    _sigmoid_gate_mul_kernel[(T, triton.cdiv(H, hp))](
+        x, gate, out,
+        x.stride(0), gate.stride(0), gate.stride(1),
+        H,
+        D=D, HP=hp,
+        num_warps=warps,
+    )
+    return out

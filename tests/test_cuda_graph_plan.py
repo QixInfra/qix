@@ -153,20 +153,26 @@ def test_a_step_replays_the_smallest_captured_bucket_not_the_requested_one():
 
 
 
-def test_the_decode_ladder_keeps_small_rungs_first_and_never_splits_a_rung():
-    """`decode_graph_ladder_within_slots` fills the free recording slots with every rung at or
-    below 128 before any rung above it, even one that would remove more padding (256 here
-    has no recorded neighbour above, so its padding gain is unbounded). Inside a group the
-    rung that removes the most padding comes first, ties to the smaller."""
-    anchors = (1, 2, 4, 8, 128)
-    kept, dropped = decode_graph_ladder_within_slots((3, 5, 6, 7), (256,), anchors, 1)
-    assert (kept, dropped) == ((6,), (3, 5, 7, 256))
-    kept, dropped = decode_graph_ladder_within_slots((3, 5, 6, 7), (256,), anchors, 2)
-    assert (kept, dropped) == ((3, 6), (5, 7, 256))
-    kept, dropped = decode_graph_ladder_within_slots((3,), (256,), anchors, 1)
-    assert (kept, dropped) == ((3,), (256,))
+def test_the_decode_ladder_spreads_the_free_slots_over_the_whole_range():
+    """`decode_graph_ladder_within_slots` on gpt-oss-120b's sizes (1x H100: top
+    228, 21 recorded, 43 slots free). Small rungs still come early, and batches above 128
+    get rungs too: filling every size up to 128 first left 150 rows to replay 228."""
+    anchors = (1, 2, 4, 8, 12) + tuple(range(16, 129, 8)) + (228,)
+    below = tuple(r for r in range(1, 128) if r not in anchors)
+    above = tuple(range(129, 228))
+    kept, dropped = decode_graph_ladder_within_slots(below, above, anchors, 43)
+    ladder = sorted(anchors + kept)
+    assert len(kept) == 43 and sorted(kept + dropped) == sorted(below + above)
+    assert {3, 5, 6, 7} <= set(kept)
+    for rows in range(1, 229):
+        pad = min(b for b in ladder if b >= rows) - rows
+        assert pad <= max(1, 0.1 * rows), (rows, pad)
+    # the first slot goes into the widest gap, 128..228
+    assert decode_graph_ladder_within_slots(below, above, anchors, 1)[0] == (174,)
+    # a rung no recorded one covers comes first; the count never passes the free slots
+    small = (1, 2, 4, 8, 128)
+    assert decode_graph_ladder_within_slots((3,), (256,), small, 1) == ((256,), (3,))
     for free in (-1, 0, 2, 5, 99):
-        kept, dropped = decode_graph_ladder_within_slots((3, 5, 6, 7), (256,), anchors, free)
+        kept, dropped = decode_graph_ladder_within_slots((3, 5, 6, 7), (256,), small, free)
         assert sorted(kept + dropped) == [3, 5, 6, 7, 256], free
-        assert not set(kept) & set(dropped) and list(kept) == sorted(kept), free
-        assert len(kept) == min(max(free, 0), 5), free
+        assert list(kept) == sorted(kept) and len(kept) == min(max(free, 0), 5), free

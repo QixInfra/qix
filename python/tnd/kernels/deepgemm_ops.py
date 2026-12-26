@@ -47,6 +47,9 @@ scale builders refuse to run inside a capture for the same reason.
 from __future__ import annotations
 
 import functools
+import importlib.util
+import os
+import sys
 
 import torch
 
@@ -78,12 +81,112 @@ _PROBE_REL = 1e-2         # the probe's bound against the torch twin (bf16 outpu
 
 @functools.cache
 def _module():
-    """``(deep_gemm, None)`` or ``(None, reason)``. Cached: one import attempt."""
+    """``(deep_gemm, None)`` or ``(None, reason)``. Cached: one lookup.
+
+    An installed ``deep_gemm`` wins, even when its import fails: two copies in
+    one process would mix. With none installed, the DEB's unpacked copy is used
+    (`_packaged_copy`), so a host that ran only ``apt install`` has DeepGEMM."""
     try:
-        import deep_gemm
-    except Exception as e:  # noqa: BLE001 -- any import failure is a reason, not a crash
-        return None, f"import deep_gemm failed ({type(e).__name__}: {e})"
-    return deep_gemm, None
+        installed = importlib.util.find_spec("deep_gemm") is not None
+    except Exception:  # noqa: BLE001 -- a broken finder counts as nothing installed
+        installed = False
+    if installed:
+        try:
+            import deep_gemm
+        except Exception as e:  # noqa: BLE001 -- any import failure is a reason, not a crash
+            return None, f"import deep_gemm failed ({type(e).__name__}: {e})"
+        return deep_gemm, None
+    pkg, why = _packaged_copy()
+    if pkg is None:
+        return None, f"deep_gemm is not installed, and the DEB's copy cannot be used: {why}"
+    return _load_packaged(pkg)
+
+
+# THE DEB'S COPY.
+# debian/rules unpacks each prebuilt wheel to
+# /opt/tnd/abi/<abi>/deepgemm/<cpXY>/deep_gemm/, beside the wheel and a
+# deepgemm.txt that names the commit, torch and CUDA it was built against.
+# `TND_DEEPGEMM_WHEEL_ROOT` moves the root, as it does for tnd-setup.
+_WHEEL_ROOT_DEFAULT = "/opt/tnd/abi"
+
+
+def _manifest(path: str) -> dict:
+    """``key=value`` lines of a deepgemm.txt; ``{}`` when it cannot be read."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return {}
+    out = {}
+    for ln in lines:
+        k, sep, v = ln.partition("=")
+        if sep:
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _packaged_copy():
+    """``(package dir, None)`` for the DEB's copy that matches this process, else
+    ``(None, reason)``. A match is this Python's tag, this torch's version and
+    CUDA, and TND's pin, as deepgemm.txt records them."""
+    tv = torch.__version__.split("+")[0]
+    tcu = torch.version.cuda or ""
+    if not tcu:
+        return None, f"torch {torch.__version__} is not a CUDA build"
+    major, _, rest = tcu.partition(".")
+    minor = rest.partition(".")[0]
+    mm = ".".join(tv.split(".")[:2])
+    key = f"cu{major}{minor}-torch{mm}"
+    root = os.environ.get("TND_DEEPGEMM_WHEEL_ROOT") or _WHEEL_ROOT_DEFAULT
+    folder = os.path.join(root, key, "deepgemm")
+    man = _manifest(os.path.join(folder, "deepgemm.txt"))
+    if not man:
+        return None, f"no {os.path.join(folder, 'deepgemm.txt')}"
+    sha = man.get("commit", "")
+    if not sha or not (sha.startswith(DEEPGEMM_COMMIT) or DEEPGEMM_COMMIT.startswith(sha)):
+        return None, f"{folder} is DeepGEMM {sha or '(no commit)'}, TND's pin is {DEEPGEMM_COMMIT}"
+    if man.get("torch") != tv or man.get("cuda") != tcu:
+        return None, (f"{folder} is built for torch {man.get('torch')} / CUDA {man.get('cuda')}; "
+                      f"this torch is {tv} / CUDA {tcu}")
+    tag = "cp%d%d" % sys.version_info[:2]
+    pkg = os.path.join(folder, tag, "deep_gemm")
+    if not os.path.isfile(os.path.join(pkg, "__init__.py")):
+        return None, f"{folder} has no copy for {tag}"
+    return pkg, None
+
+
+def _jit_cache_dir() -> str:
+    """Where DeepGEMM writes its compiled kernels: the folder tnd-setup picks
+    (`TND_DEEPGEMM_JIT_CACHE`, else ``$XDG_CACHE_HOME`` or ``~/.cache`` +
+    ``tnd/deepgemm-jit``). Never the read-only package under /opt."""
+    explicit = os.environ.get("TND_DEEPGEMM_JIT_CACHE")
+    if explicit:
+        return explicit
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "tnd", "deepgemm-jit")
+
+
+def _load_packaged(pkg: str):
+    """Import the DEB's copy at ``pkg`` as ``deep_gemm``. sys.path is not
+    touched; the package's own ``__path__`` finds its submodules."""
+    if not os.environ.get("DG_JIT_CACHE_DIR"):
+        cache = _jit_cache_dir()
+        try:
+            os.makedirs(cache, exist_ok=True)
+        except OSError as e:
+            return None, f"the DeepGEMM JIT cache {cache} cannot be created ({e})"
+        os.environ["DG_JIT_CACHE_DIR"] = cache
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "deep_gemm", os.path.join(pkg, "__init__.py"), submodule_search_locations=[pkg])
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["deep_gemm"] = mod
+        spec.loader.exec_module(mod)
+    except Exception as e:  # noqa: BLE001 -- a failed import is a reason, not a crash
+        for name in [n for n in sys.modules if n == "deep_gemm" or n.startswith("deep_gemm.")]:
+            del sys.modules[name]
+        return None, f"import of the DEB's deep_gemm at {pkg} failed ({type(e).__name__}: {e})"
+    return mod, None
 
 
 def _device_index(device) -> int:
@@ -183,7 +286,12 @@ def fp8_weight_scales(scale: torch.Tensor, N: int, K: int) -> torch.Tensor:
     `fp8_block_linear_dg` takes. Built once per weight, on the weight's GPU.
 
     sm_90: the fp32 grid as is. Arch major 10: DeepGEMM's per-row packed UE8M0
-    layout. Either way `deep_gemm.transform_sf_into_required_layout` decides."""
+    layout. Either way `deep_gemm.transform_sf_into_required_layout` decides.
+
+    An fp32 grid (Hugging Face block-FP8, ``weight_scale_inv``: any value, not only
+    powers of two, Qwen3.6-35B-A3B-FP8) is taken on sm_90 only, where DeepGEMM reads
+    fp32 weight scales. The sm_100 family packs them to UE8M0, which would round
+    them, so it raises there."""
     if scale.shape != (-(-N // FP8_BLOCK), -(-K // FP8_BLOCK)):
         raise ValueError(f"scale grid {tuple(scale.shape)} does not cover a [{N}, {K}] weight "
                          f"in {FP8_BLOCK}x{FP8_BLOCK} blocks")
@@ -193,7 +301,14 @@ def fp8_weight_scales(scale: torch.Tensor, N: int, K: int) -> torch.Tensor:
     dg = _module()[0]
     if dg is None:
         raise RuntimeError(f"DeepGEMM is not usable here: {_module()[1]}")
-    sf = e8m0_to_fp32(scale).contiguous()
+    if scale.dtype == torch.float32:
+        index = scale.device.index if scale.device.index is not None else torch.cuda.current_device()
+        if _arch_major(index) != 9:
+            raise ValueError("an fp32 weight scale grid is read as is on sm_90 only; the sm_100 "
+                             "family would round it to UE8M0")
+        sf = scale.contiguous()
+    else:
+        sf = e8m0_to_fp32(scale).contiguous()
     return dg.transform_sf_into_required_layout(sf, N, K, (1, FP8_BLOCK, FP8_BLOCK),
                                                 is_sfa=False)
 

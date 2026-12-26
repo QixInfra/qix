@@ -1,5 +1,5 @@
 #!/bin/bash
-# Start qix on a Vast.ai instance that runs ghcr.io/iturintel/qix in SSH or Jupyter launch mode.
+# Start qix on a Vast.ai instance that runs ghcr.io/iturainfra/qix in SSH or Jupyter launch mode.
 #
 # In those modes Vast replaces the image's entry point with its own and runs this script once the instance is up.
 # It reads the same settings as the image (QIX_MODEL, QIX_HOST, QIX_PORT, QIX_ARGS, QIX_CACHE_DIR, HF_TOKEN,
@@ -48,7 +48,7 @@ for s in qix-serve tnd-serve; do
     if command -v "$s" >/dev/null 2>&1; then server=$(command -v "$s"); break; fi
 done
 if [ -z "$server" ]; then
-    echo "onstart.sh: neither qix-serve nor tnd-serve is on PATH ($PATH); is the image ghcr.io/iturintel/qix?" >&2
+    echo "onstart.sh: neither qix-serve nor tnd-serve is on PATH ($PATH); is the image ghcr.io/iturainfra/qix?" >&2
     exit 127
 fi
 

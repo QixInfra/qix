@@ -55,6 +55,15 @@ public:
   // request the scheduler placed. Feeds usage.prompt_tokens_details.cached_tokens.
   virtual void on_prompt_cache(uint64_t /*req_id*/, uint64_t /*cached_tokens*/) {}
   virtual bool cancelled() const { return false; }
+  // The request's X-Request-Id (csrc/server/request_id.h): the name the client
+  // knows it by. The HTTP layer writes it once, before submit, and nothing
+  // changes it afterwards, so the driver reads it without a lock. Empty for a
+  // caller with no HTTP layer. It rides on the sink, not on ServeLoop::Pending,
+  // so the admit queue's entry stays the size it was. This is the field a trace
+  // span and the per-request record will read: neither exists
+  // yet. Today the driver prints it beside the engine's request number in its
+  // REJECT and QUEUE TIMEOUT lines.
+  std::string request_id;
 };
 // Test/non-streaming accumulator.
 class CollectingSink : public RequestSink {

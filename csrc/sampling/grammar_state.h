@@ -10,6 +10,20 @@
 namespace tnd {
 
 /**
+ * @brief The token ids that open the answer of a Harmony (gpt-oss) reply.
+ *
+ * A Harmony reply is a list of messages: `<|channel|>analysis<|message|>...<|end|>`, then
+ * `<|channel|>final<|message|>` and the answer. A header may also name a type
+ * (`<|channel|>final <|constrain|>json<|message|>`). Only the text after the final header is the
+ * reply's `content`.
+ */
+struct HarmonyAnswerStart {
+    int32_t channel = -1;       // `<|channel|>`
+    int32_t final_channel = -1; // `final`, the first token after `<|channel|>`
+    int32_t message = -1;       // `<|message|>`, the end of the header
+};
+
+/**
  * @brief Manages the per-request state for grammar-constrained decoding using XGrammar.
  * 
  * This class wraps xgrammar::GrammarMatcher and provides a clean interface for
@@ -23,6 +37,34 @@ public:
      * @param compiled_grammar The pre-compiled grammar and tokenizer info from XGrammar.
      */
     explicit GrammarState(const xgrammar::CompiledGrammar& compiled_grammar);
+
+    /**
+     * @brief Leave the reply free until its answer starts, then constrain it.
+     *
+     * Until the tokens of `start` have passed, every token is allowed and none reaches the
+     * grammar: a gpt-oss reply writes its reasoning there. Call it before the first advance().
+     */
+    void constrain_answer_only(const HarmonyAnswerStart& start);
+
+    /**
+     * @brief Check if the grammar still waits for the answer to start.
+     */
+    bool is_waiting_for_answer() const { return phase_ != Phase::kActive; }
+
+    /**
+     * @brief Whether the mask after one more token allows every token, whatever that token is.
+     *
+     * The async serve loop schedules a row before the token in flight is folded, so the row's
+     * mask must not depend on that token. True before the answer of a Harmony reply while one
+     * token cannot open it: no header is open (kOutside), or the last token was `<|channel|>`
+     * (kChannelOpened; one more token reaches at most the final header, still free). False in
+     * the final header (`<|message|>` would start the answer) and in the answer itself. True
+     * once the grammar has ended: later tokens are ignored and the mask stays all ones.
+     */
+    bool stays_free_for_one_token() const {
+        if (phase_ == Phase::kOutside || phase_ == Phase::kChannelOpened) return true;
+        return phase_ == Phase::kActive && matcher_.IsTerminated();
+    }
 
     /**
      * @brief Advance the FSM state by accepting a generated token.
@@ -73,7 +115,17 @@ private:
      */
     explicit GrammarState(const xgrammar::GrammarMatcher& matcher);
 
+    // Where the reply is, for constrain_answer_only. Without that call: kActive from the start.
+    enum class Phase : uint8_t {
+        kActive,        // the grammar reads every token
+        kOutside,       // no channel header is open
+        kChannelOpened, // the last token was `<|channel|>`
+        kFinalHeader,   // inside the final channel's header, before its `<|message|>`
+    };
+
     xgrammar::GrammarMatcher matcher_;
+    HarmonyAnswerStart answer_start_;
+    Phase phase_ = Phase::kActive;
 };
 
 } // namespace tnd

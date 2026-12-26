@@ -98,3 +98,7 @@ tests/test_qix_settings.py
 tests/test_host_tier_restore_ahead.py
 tests/test_kv_agnostic_selector.py
 tests/test_v4_w6_s3_and_w5_decode.py
+tests/test_small_card_plan_table.py
+tests/test_unsafe_load_lint.py
+tests/test_load_policy_pickle_refused.py
+tests/test_offline_switch.py

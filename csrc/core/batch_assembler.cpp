@@ -73,6 +73,12 @@ BatchAssembler::BatchAssembler(int32_t max_num_seqs, int32_t max_blocks_per_seq,
     allocate_set(sets_[0]);
     reorder_indices_.resize(max_num_seqs, 0);  // real rows only
     slot_owner_.assign(static_cast<size_t>(max_num_seqs), -1);
+    size_t cap = 16;
+    const size_t min_cap = static_cast<size_t>(std::max(1, max_num_seqs_)) * 2;
+    while (cap < min_cap) cap <<= 1;
+    cohort_table_.assign(cap, CohortSlot{});
+    cohort_mask_ = cap - 1;
+    cohort_new_slots_.resize(static_cast<size_t>(std::max(1, max_num_seqs_)), 0);
 }
 
 void BatchAssembler::allocate_set(BufferSet& set) {
@@ -87,6 +93,8 @@ void BatchAssembler::allocate_set(BufferSet& set) {
     set.slot_owner.allocate(static_cast<size_t>(max_num_seqs_));
     set.ckpt_restore_plane.allocate(rows);
     set.ckpt_save_plane.allocate(rows);
+    set.ckpt_edge_plane.allocate(rows);
+    set.ckpt_edge_tokens.allocate(rows);
     set.common_block_table.allocate(cols);
     set.slot_mapping.allocate(max_num_tokens);
     set.seq_lens.allocate(rows);
@@ -111,6 +119,7 @@ void BatchAssembler::allocate_set(BufferSet& set) {
         std::memset(set.logit_bitmasks.data(), 0xFF,
                     static_cast<size_t>(rows) * bitmask_size_ * sizeof(uint32_t));
         set.mask_dirty.assign(rows, 0);
+        set.mask_deferred_rows.assign(rows, 0);
     }
     set.reordered_req_ids.resize(rows, 0);
     set.reordered_req_indices.resize(rows, 0);
@@ -163,6 +172,8 @@ BatchAssembler::AssembledBatch BatchAssembler::assemble(
     int32_t async_upper = 0;
 
     int32_t num_grammar_rows = 0;  // rows whose token mask a grammar wrote
+    int32_t num_deferred = 0;      // grammar rows whose mask comes after the launch
+    const bool late_mask = scheduler.grammar_late_mask();
     // Step 2: Build all tensors in reordered sequence
     int32_t token_offset = 0;
     S.query_start_loc[0] = 0;
@@ -190,9 +201,15 @@ BatchAssembler::AssembledBatch BatchAssembler::assemble(
         int32_t num_computed = sched.num_computed_tokens[sched_idx];
         int32_t total_seq_len = num_computed + num_sched_tokens;
         S.row_req_slot[out_idx] = sched.req_slot[sched_idx];
-        if (block_mgr.state_checkpoints_enabled()) {
+        // Ring snapshots carry their host slots in the same two fields
+        // (BlockManager::enable_ring_snapshots, "Batch transport").
+        if (block_mgr.state_checkpoints_enabled() || block_mgr.ring_snapshots_enabled()) {
             S.ckpt_restore_plane[out_idx] = sched.restore_plane[sched_idx];
             S.ckpt_save_plane[out_idx] = sched.save_plane[sched_idx];
+            // Edge saves ride with state checkpoints only; ring snapshots name none.
+            const bool edge = block_mgr.state_checkpoints_enabled();
+            S.ckpt_edge_plane[out_idx] = edge ? sched.edge_plane[sched_idx] : -1;
+            S.ckpt_edge_tokens[out_idx] = edge ? sched.edge_tokens[sched_idx] : 0;
         }
 
         // EMBED requests skip K/V writeback. We still allocate blocks (so
@@ -336,9 +353,19 @@ BatchAssembler::AssembledBatch BatchAssembler::assemble(
         if (bitmask_size_ > 0) {
             uint32_t* row_ptr = reinterpret_cast<uint32_t*>(S.logit_bitmasks.data()) + out_idx * bitmask_size_;
             if (req.grammar_state) {
-                req.grammar_state->fill_next_token_bitmask(row_ptr, vocab_size_);
+                // A row whose token is in flight runs only when the scheduler
+                // allowed it (grammar_row_runs_ahead_). Its grammar has not
+                // seen that token: unless the token cannot change the mask,
+                // the mask is deferred to after the fold.
+                if (late_mask && S.row_token_in_flight[out_idx] &&
+                    !req.grammar_state->stays_free_for_one_token()) {
+                    std::memset(row_ptr, 0xFF, bitmask_size_ * sizeof(uint32_t));
+                    S.mask_deferred_rows[num_deferred++] = out_idx;
+                } else {
+                    req.grammar_state->fill_next_token_bitmask(row_ptr, vocab_size_);
+                    ++num_grammar_rows;
+                }
                 S.mask_dirty[out_idx] = 1;
-                ++num_grammar_rows;
             } else if (S.mask_dirty[out_idx]) [[unlikely]] {
                 std::memset(row_ptr, 0xFF, bitmask_size_ * sizeof(uint32_t));
                 S.mask_dirty[out_idx] = 0;
@@ -432,6 +459,8 @@ BatchAssembler::AssembledBatch BatchAssembler::assemble(
             S.row_req_slot[row] = -1;
             S.ckpt_restore_plane[row] = -1;
             S.ckpt_save_plane[row] = -1;
+            S.ckpt_edge_plane[row] = -1;
+            S.ckpt_edge_tokens[row] = 0;
             S.row_token_in_flight[row] = 0;
             S.row_shift_from_carry[row] = 0;
             S.spec_k[row] = 0;
@@ -532,6 +561,15 @@ BatchAssembler::AssembledBatch BatchAssembler::assemble(
 
     const Cascade cascade = cascade_for(S, block_mgr, num_decodes, num_spec_rows,
                                         n_decode_pads + n_prefill_pads > 0);
+    // Cascade telemetry reads one hash and one request per scheduled row, so it
+    // runs only while cohort co-admission is on. Flag off: no per-row work.
+    if (scheduler.cohort_coadmission_enabled()) [[unlikely]] {
+        const int32_t depth = std::max(1, scheduler.cohort_depth_blocks());
+        record_cascade_telemetry(sched, scheduler, num_decodes, num_prefills,
+                                 num_spec_rows,
+                                 n_decode_pads + n_prefill_pads > 0,
+                                 static_cast<size_t>(depth - 1));
+    }
     // EP convoy: a padded decode-only batch whose rows match rank 0's plan
     // (wire v5, set_convoy_plan) carries that plan. token_offset ==
     // decode_n also keeps out a decode region with verify rows (spec_k > 0).
@@ -575,14 +613,18 @@ BatchAssembler::AssembledBatch BatchAssembler::assemble(
         result.slot_owner = S.slot_owner.data();
         result.slot_owner_len = max_num_seqs_;
     }
-    result.ckpt_restore_plane =
-        block_mgr.state_checkpoints_enabled() ? S.ckpt_restore_plane.data() : nullptr;
-    result.ckpt_save_plane =
-        block_mgr.state_checkpoints_enabled() ? S.ckpt_save_plane.data() : nullptr;
+    const bool ckpt_fields =
+        block_mgr.state_checkpoints_enabled() || block_mgr.ring_snapshots_enabled();
+    result.ckpt_restore_plane = ckpt_fields ? S.ckpt_restore_plane.data() : nullptr;
+    result.ckpt_save_plane = ckpt_fields ? S.ckpt_save_plane.data() : nullptr;
+    result.ckpt_edge_plane = ckpt_fields ? S.ckpt_edge_plane.data() : nullptr;
+    result.ckpt_edge_tokens = ckpt_fields ? S.ckpt_edge_tokens.data() : nullptr;
     result.row_token_in_flight = S.row_token_in_flight.data();
     result.row_shift_from_carry = async_spec ? S.row_shift_from_carry.data() : nullptr;
     result.logit_bitmasks = reinterpret_cast<uint32_t*>(S.logit_bitmasks.data());
     result.num_grammar_rows = num_grammar_rows;
+    result.mask_deferred_rows = num_deferred > 0 ? S.mask_deferred_rows.data() : nullptr;
+    result.num_mask_deferred_rows = num_deferred;
     result.num_reqs = total_rows;
     result.num_tokens = token_offset;
     result.num_decodes = num_decodes + n_decode_pads;
@@ -851,4 +893,95 @@ void BatchAssembler::place_slot_owner(BufferSet& S, int32_t n_rows, int32_t num_
                 slot_owner_.size() * sizeof(int32_t));
 }
 
+void BatchAssembler::record_cascade_telemetry(const ScheduleResult& sched,
+                                              const SchedulerCore& scheduler,
+                                              int32_t num_decodes,
+                                              int32_t num_prefills,
+                                              int32_t num_spec_rows,
+                                              bool padded,
+                                              size_t hash_idx) {
+    if (sched.num_scheduled <= 0)
+        return;
+    if (++cohort_gen_ == 0) {
+        for (CohortSlot& s : cohort_table_)
+            s.gen = 0;
+        cohort_gen_ = 1;
+    }
+    const uint32_t gen = cohort_gen_;
+    size_t new_count = 0;
+    bool any_decode_cohort = false;
+    const BufferSet& S = sets_[cur_];
+    for (int32_t out_idx = 0; out_idx < sched.num_scheduled; ++out_idx) {
+        const int32_t req_idx = S.reordered_req_indices[out_idx];
+        const RequestState& req = scheduler.get_request_by_index(req_idx);
+        if (req.task != TaskType::GENERATE ||
+            req.block_hash_lo.size() <= hash_idx ||
+            req.block_hash_hi.size() <= hash_idx) {
+            continue;
+        }
+        const uint64_t lo = req.block_hash_lo[hash_idx];
+        const uint64_t hi = req.block_hash_hi[hash_idx];
+        size_t pos = static_cast<size_t>(lo ^ (hi * 0x9e3779b97f4a7c15ULL)) & cohort_mask_;
+        while (true) {
+            CohortSlot& slot = cohort_table_[pos];
+            if (slot.gen != gen) {
+                slot.lo = lo;
+                slot.hi = hi;
+                slot.gen = gen;
+                slot.active_count = 0;
+                slot.decode_count = 0;
+                break;
+            }
+            if (slot.lo == lo && slot.hi == hi)
+                break;
+            pos = (pos + 1) & cohort_mask_;
+        }
+        CohortSlot& slot = cohort_table_[pos];
+        ++slot.active_count;
+        if (out_idx < num_decodes) {
+            if (++slot.decode_count >= 2)
+                any_decode_cohort = true;
+        }
+        const int32_t sched_idx = reorder_indices_[out_idx];
+        if (sched.is_new_request[sched_idx] && new_count < cohort_new_slots_.size()) {
+            cohort_new_slots_[new_count++] = static_cast<uint32_t>(pos);
+        }
+    }
+    for (size_t i = 0; i < new_count; ++i) {
+        if (cohort_table_[cohort_new_slots_[i]].active_count >= 2)
+            ++cascade_cohort_admits_;
+    }
+    if (num_prefills == 0 && !padded && num_spec_rows == 0 && num_decodes >= 2 &&
+        any_decode_cohort)
+        ++cascade_pure_decode_steps_;
+}
+
 } // namespace tnd
+
+namespace tnd {
+
+int32_t BatchAssembler::fill_deferred_masks(const AssembledBatch& b,
+                                            const SchedulerCore& scheduler,
+                                            uint32_t* out) const {
+    int32_t live = 0;
+    if (bitmask_size_ <= 0) return 0;
+    for (int32_t k = 0; k < b.num_mask_deferred_rows; ++k) {
+        const int32_t row = b.mask_deferred_rows[k];
+        if (row < 0 || row >= b.num_reqs)
+            throw std::logic_error("tnd deferred mask: row " + std::to_string(row) +
+                                   " is outside the batch of " + std::to_string(b.num_reqs));
+        uint32_t* dst = out != nullptr
+                            ? out + static_cast<size_t>(k) * bitmask_size_
+                            : b.logit_bitmasks + static_cast<size_t>(row) * bitmask_size_;
+        GrammarState* g = scheduler.live_grammar(b.req_indices[row], b.req_ids[row]);
+        if (g != nullptr) {
+            g->fill_next_token_bitmask(dst, vocab_size_);
+            ++live;
+        } else {
+            std::memset(dst, 0xFF, bitmask_size_ * sizeof(uint32_t));
+        }
+    }
+    return live;
+}
+
+}  // namespace tnd

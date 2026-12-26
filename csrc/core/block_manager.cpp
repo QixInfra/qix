@@ -527,6 +527,13 @@ BlockManager::AllocResult BlockManager::allocate_slots(
         // hit off so the re-run refills it (the hit back-off above
         // enable_window_ring in the header).
         entry.ring_valid_from = num_computed;
+        // Ring snapshots: an empty ring started at c is exact in every window
+        // layer from c + (N - 1)(W - 1) (the hit back-off derivation). A
+        // snapshot restore resets it to 0 (ring_snapshot_restore).
+        entry.ring_exact_from =
+            num_computed > 0
+                ? num_computed + std::max(0, ring_layers_ - 1) * (ring_window_ - 1)
+                : 0;
         // The refill span ends where the request's leading cached (hashed)
         // blocks end: no forward has run for it yet, so every hashed block it
         // holds is a hit block another request computed.
@@ -652,7 +659,9 @@ BlockManager::AllocResult BlockManager::allocate_slots_full(
         if (host_on_ && num_planes_ > 0 && num_computed > 0 &&
             (hit_admission || num_computed > held * block_size_))
             host_pin_resume_planes(num_computed, hash_lo, hash_hi, num_hashes);
-        if (host_on_ && num_computed > held * block_size_) {
+        const int32_t hold =
+            host_on_ ? resume_hold_blocks(num_computed, hash_lo, hash_hi, num_hashes) : 0;
+        if (host_on_ && (num_computed > held * block_size_ || hold > held)) {
             if (!hit_admission && held > 0)
                 std::memcpy(out_block_ids, entry.blocks.data(), held * sizeof(int32_t));
             const int32_t more = host_extend_hit(req_idx, num_computed, num_needed, hash_lo,
@@ -663,6 +672,12 @@ BlockManager::AllocResult BlockManager::allocate_slots_full(
                 out_idx += more;
             }
             hit_admission = true;
+            // Window ring: a refill that does not hold the whole hit would write
+            // inexact full-layer KV under the hit's hashes. No room: wait.
+            if (ring_blocks_ > 0 && static_cast<int32_t>(entry.blocks.size()) < hold) {
+                result.success = false;
+                return result;
+            }
         }
         if (host_on_ && hit_admission && num_planes_ > 0 && num_computed > 0 &&
             static_cast<int32_t>(entry.blocks.size()) * block_size_ >= num_computed)
@@ -795,6 +810,10 @@ void BlockManager::enable_window_planes(int32_t num_planes, int32_t window_token
         reassign_.plane_old_ns.resize(kept);
         reassign_.plane_new_ns.resize(kept);
     }
+    // Edge saves: off again, and no reservation outlives the old plane ids.
+    edge_chunk_ = 0;
+    for (auto& e : req_entries_) e.edge_plane = -1, e.edge_tokens = 0, e.edge_end = false;
+    edge_pending_.clear();
     // The chain tree (re)starts here, with plane ids that mean something new.
     if (tree_on()) reset_tree();
     dead_trimmed_ = trim_cuts_ = trim_cut_blocks_ = 0;
@@ -870,6 +889,106 @@ int32_t BlockManager::checkpoint_block(int32_t req_idx, int32_t num_tokens, bool
     // tenant's state under this block's hash, so host_spill_plane skips it.
     if (host_on_) mark_plane_save_pending_(p);
     return p;
+}
+
+void BlockManager::enable_state_edge_saves(int32_t chunk_tokens) {
+    if (chunk_tokens == 0) {
+        edge_chunk_ = 0;  // reservations already made still attach or free
+        return;
+    }
+    if (!state_checkpoints_enabled())
+        throw std::invalid_argument("state edge saves: enable state checkpoints first");
+    if (chunk_tokens < 0 || chunk_tokens % block_size_ != 0)
+        throw std::invalid_argument(
+            "state edge saves: chunk_tokens must be a positive multiple of block_size");
+    edge_chunk_ = chunk_tokens;
+    edge_pending_.reserve(req_entries_.size());
+}
+
+int32_t BlockManager::reserve_edge_plane(int32_t req_idx, int32_t num_tokens, bool turn_end) {
+    if (state_edge_chunk_tokens() <= 0) return -1;
+    if (req_idx < 0 || static_cast<size_t>(req_idx) >= req_entries_.size()) return -1;
+    if (num_tokens <= 0 || num_tokens % block_size_ != 0) return -1;
+    if (num_tokens / block_size_ > static_cast<int32_t>(req_entries_[req_idx].blocks.size()))
+        return -1;
+    if (req_entries_[req_idx].edge_plane >= 0) settle_edge_plane_(req_idx, /*attach=*/true);
+    const bool as_end = turn_end && plane_classes_ && !protect_active();
+    // The refusal rule of checkpoint_block: a non-end save never takes an
+    // end-class plane.
+    if (!as_end && plane_classes_ && !protect_active() && free_planes_.empty() &&
+        lru_next_[num_planes_] == num_planes_) {
+        ++plane_starved_;
+        return -1;
+    }
+    const int32_t p = take_plane();
+    if (p < 0) {
+        ++plane_starved_;
+        return -1;
+    }
+    // KV tracking: the plane gets new content, written for this request.
+    if (kv_sec_on_) [[unlikely]] sec_note_plane(p, req_idx);
+    auto& entry = req_entries_[req_idx];
+    entry.edge_plane = p;
+    entry.edge_tokens = num_tokens;
+    entry.edge_end = turn_end;
+    edge_pending_.push_back(req_idx);
+    return p;
+}
+
+void BlockManager::attach_edge_planes_() {
+    // settle_edge_plane_ takes each request off the list.
+    while (!edge_pending_.empty()) settle_edge_plane_(edge_pending_.front(), /*attach=*/true);
+}
+
+bool BlockManager::cancel_edge_plane(int32_t req_idx) {
+    if (req_idx < 0 || static_cast<size_t>(req_idx) >= req_entries_.size()) return false;
+    if (req_entries_[req_idx].edge_plane < 0) return false;
+    settle_edge_plane_(req_idx, /*attach=*/false);
+    return true;
+}
+
+void BlockManager::settle_edge_plane_(int32_t req_idx, bool attach) {
+    auto& entry = req_entries_[req_idx];
+    const int32_t p = entry.edge_plane;
+    const int32_t num_tokens = entry.edge_tokens;
+    const bool turn_end = entry.edge_end;
+    entry.edge_plane = -1;
+    entry.edge_tokens = 0;
+    entry.edge_end = false;
+    auto it = std::find(edge_pending_.begin(), edge_pending_.end(), req_idx);
+    if (it != edge_pending_.end()) edge_pending_.erase(it);
+    if (p < 0) return;
+    const int32_t i = num_tokens / block_size_ - 1;
+    const int32_t b = attach && i < static_cast<int32_t>(entry.blocks.size()) ? entry.blocks[i] : -1;
+    if (b < 0 || arena_[b].content_hash == 0) {
+        free_planes_.push_back(p);  // no hit could find the block
+        return;
+    }
+    // From here as checkpoint_block: the turn end is recorded in tail_blocks,
+    // so free_request puts its plane in the request's end group.
+    const bool as_end = turn_end && plane_classes_ && !protect_active();
+    if (as_end) {
+        const std::pair<int32_t, uint64_t> tail(b, arena_[b].content_hash);
+        if (std::find(entry.tail_blocks.begin(), entry.tail_blocks.end(), tail) ==
+            entry.tail_blocks.end())
+            entry.tail_blocks.push_back(tail);
+    }
+    const int32_t have = plane_of_[b];
+    if (have >= 0) {
+        // Same tokens, same state: keep that plane, refresh its place.
+        if (plane_holds_[have] == 0) {
+            plane_cache_remove(have);
+            plane_cache_insert(have, as_end);
+        }
+        free_planes_.push_back(p);
+        return;
+    }
+    // The model wrote the bytes in an earlier step, so the plane is not
+    // save-pending: a spill this schedule lists runs after that step's forward.
+    plane_of_[b] = p;
+    plane_block_[p] = b;
+    plane_holds_[p] = 0;
+    plane_cache_insert(p, as_end);
 }
 
 int32_t BlockManager::restore_checkpoint(int32_t req_idx, int32_t num_tokens) {
@@ -1401,6 +1520,16 @@ int32_t BlockManager::window_ring_resume(int32_t advance) const {
     return std::max(0, advance - ring_refill_blocks_ * block_size_);
 }
 
+int32_t BlockManager::resume_hold_blocks(int32_t num_computed, const uint64_t* hash_lo,
+                                         const uint64_t* hash_hi, int32_t num_hashes) const {
+    int32_t k = std::min(num_hashes, num_computed / block_size_);
+    if (ring_blocks_ <= 0 || num_computed <= 0) return k;
+    while (k < num_hashes && (gpu_block_of(hash_lo[k], hash_hi[k]) >= 0 ||
+                              (host_on_ && host_.find(hash_lo[k], hash_hi[k]) >= 0)))
+        ++k;
+    return k;
+}
+
 int32_t BlockManager::window_ring_refill_end(int32_t req_idx) const {
     if (ring_index(req_idx) < 0) return 0;
     return req_entries_[req_idx].ring_refill_end;
@@ -1481,6 +1610,122 @@ BlockManager::WindowRingStats BlockManager::window_ring_stats() const {
     s.free = static_cast<int32_t>(ring_free_.size());
     s.held = ring_max_seqs_ - s.free;
     s.starved = ring_starved_;
+    return s;
+}
+
+// ---- Ring snapshots ----
+// Which block a snapshot is keyed by, why one copy of R blocks serves every
+// ring, and the pin and stream-order rules are stated above
+// enable_ring_snapshots in block_manager.h.
+
+void BlockManager::enable_ring_snapshots(int32_t num_slots) {
+    if (num_slots < 0) throw std::invalid_argument("ring snapshots: num_slots < 0");
+    if (num_slots > 0) {
+        if (ring_blocks_ <= 0)
+            throw std::logic_error("ring snapshots: enable the window ring first");
+        if (ring_layers_ <= 0)
+            throw std::logic_error(
+                "ring snapshots: the window ring needs window_layers (the back-off span)");
+        // The snapshot slots ride the state checkpoint fields of the batch.
+        if (num_planes_ > 0)
+            throw std::logic_error("ring snapshots: not supported with planes on");
+    }
+    ring_snaps_.reset(num_slots);
+    ring_snap_stats_ = RingSnapshotStats{};
+}
+
+int32_t BlockManager::ring_snapshot_resume(const uint64_t* hash_lo, const uint64_t* hash_hi,
+                                           int32_t num_hashes, int32_t advance,
+                                           int32_t* out_snap_tokens) const {
+    if (out_snap_tokens != nullptr) *out_snap_tokens = 0;
+    const int32_t backed = window_ring_resume(advance);
+    if (!ring_snapshots_enabled() || advance <= 0 || backed >= advance) return backed;
+    const int32_t B = block_size_;
+    // Deepest first; stop at the back-off start (a snapshot there or earlier
+    // re-runs at least as many tokens as the back-off).
+    for (int32_t a = advance - advance % B; a > backed; a -= B) {
+        const int32_t i = a / B - 1;  // the block that ends at a
+        if (i < 0 || i >= num_hashes) continue;
+        if (ring_snaps_.find(hash_lo[i], hash_hi[i]) < 0) continue;
+        if (out_snap_tokens != nullptr) *out_snap_tokens = a;
+        return a;
+    }
+    return backed;
+}
+
+int32_t BlockManager::ring_snapshot_restore(int32_t req_idx, int32_t num_tokens) {
+    if (!ring_snapshots_enabled()) return -1;
+    const int32_t r = ring_index(req_idx);
+    const int32_t B = block_size_;
+    int32_t s = -1;
+    if (r >= 0 && num_tokens > 0 && num_tokens % B == 0) {
+        auto& entry = req_entries_[req_idx];
+        const int32_t i = num_tokens / B - 1;
+        const int32_t b = i < static_cast<int32_t>(entry.blocks.size()) ? entry.blocks[i] : -1;
+        if (b >= 0 && arena_[b].content_hash != 0)
+            s = ring_snaps_.find(arena_[b].content_hash, block_hash_hi_[b]);
+        if (s >= 0) {
+            ring_snaps_.pin(s);  // no save of this step may take it
+            entry.ring_exact_from = 0;
+            // The snapshot holds every position the next query reads.
+            entry.ring_valid_from = (std::max(0, num_tokens - ring_window_ + 1) / B) * B;
+            ++ring_snap_stats_.restored;
+            ring_snap_stats_.tokens_saved += static_cast<uint64_t>(
+                num_tokens - window_ring_resume(num_tokens));
+            return s;
+        }
+    }
+    ++ring_snap_stats_.fallback_missed;
+    return -1;
+}
+
+int32_t BlockManager::ring_snapshot_save(int32_t req_idx, int32_t prompt_tokens) {
+    if (!ring_snapshots_enabled()) return -1;
+    const int32_t r = ring_index(req_idx);
+    const int32_t B = block_size_;
+    const int32_t e = (prompt_tokens / B) * B;
+    if (r < 0 || e <= 0) return -1;
+    const auto& entry = req_entries_[req_idx];
+    const int32_t i = e / B - 1;
+    if (i >= static_cast<int32_t>(entry.blocks.size())) return -1;
+    const int32_t b = entry.blocks[i];
+    // Unhashed: no hit can find the key, so the copy would be wasted.
+    if (b < 0 || arena_[b].content_hash == 0) return -1;
+    // Every window layer must be exact on the window a hit at e reads.
+    if (std::max(0, e - ring_window_ + 1) < entry.ring_exact_from) {
+        ++ring_snap_stats_.save_inexact;
+        return -1;
+    }
+    const uint64_t lo = arena_[b].content_hash;
+    const uint64_t hi = block_hash_hi_[b];
+    const int32_t have = ring_snaps_.find(lo, hi);
+    if (have >= 0) {
+        // Same tokens [0, e), same window KV: keep the copy, refresh its place.
+        ring_snaps_.touch(have);
+        ++ring_snap_stats_.save_dedup;
+        return -1;
+    }
+    bool evicted = false;
+    const int32_t s = ring_snaps_.acquire(lo, hi, &evicted);  // comes back pinned
+    if (s < 0) {
+        ++ring_snap_stats_.save_skipped;
+        return -1;
+    }
+    ++ring_snap_stats_.saved;
+    return s;
+}
+
+void BlockManager::drop_ring_snapshot(int32_t slot) {
+    if (!ring_snapshots_enabled() || slot < 0 || slot >= ring_snaps_.size()) return;
+    if (!ring_snaps_.is_mapped(slot)) return;
+    ring_snaps_.erase(ring_snaps_.slot_lo(slot), ring_snaps_.slot_hi(slot));
+    ++ring_snap_stats_.dropped;
+}
+
+BlockManager::RingSnapshotStats BlockManager::ring_snapshot_stats() const {
+    RingSnapshotStats s = ring_snap_stats_;
+    s.slots = ring_snaps_.size();
+    s.used = ring_snaps_.used();
     return s;
 }
 
@@ -1715,10 +1960,21 @@ void BlockManager::host_spill_block(int32_t block_id) {
         ++host_stats_.dropped_bound;
         return;
     }
-    bool evicted = false;
-    s = host_.acquire(lo, hi, &evicted);
+    // A full host whose least recently used slot is young refuses the copy
+    // (HostSlotPool "Young victims"): the conversations on the host keep their
+    // prefixes, and this block is recomputed when it is next wanted. The refused
+    // block is the one with no host copy: its earlier blocks went through this
+    // path before it (found above, or copied), so a conversation keeps the run
+    // up to its first refused block. No hit restores a block past that run, so
+    // it ages out first (the c256 CPU replay kept 97-99.8 % of the slots in
+    // whole prefixes, by the order a conversation's blocks are evicted).
+    bool evicted = false, young = false;
+    s = host_.acquire_unless_young(lo, hi, &evicted, &young);
     if (s < 0) {
-        ++host_stats_.dropped_no_slot;
+        if (young)
+            ++host_stats_.dropped_young;
+        else
+            ++host_stats_.dropped_no_slot;
         return;
     }
     if (evicted) ++host_stats_.host_evictions;
@@ -1759,7 +2015,7 @@ int32_t BlockManager::host_extend_hit(int32_t req_idx, int32_t num_computed, int
                                       const uint64_t* hash_lo, const uint64_t* hash_hi,
                                       int32_t num_hashes, int32_t gpu_run,
                                       int32_t* out_block_ids, int32_t* num_restored) {
-    const int32_t want_end = std::min(num_hashes, num_computed / block_size_);
+    const int32_t want_end = resume_hold_blocks(num_computed, hash_lo, hash_hi, num_hashes);
     if (want_end <= gpu_run) return 0;
     // Classify each position: a cached GPU block (>= 0) or a host slot (~slot).
     // Stop at the first position on neither.
@@ -1787,7 +2043,9 @@ int32_t BlockManager::host_extend_hit(int32_t req_idx, int32_t num_computed, int
     // fresh alike (rule 5). If they are not all there, allocate_slots fails;
     // restore nothing, so the scheduler's clamp leaves the request holding
     // only its GPU run.
-    const int32_t total_blocks = (num_computed + num_needed + block_size_ - 1) / block_size_;
+    // A window-ring refill holds the whole hit, which can end past this chunk.
+    const int32_t total_blocks = std::max(
+        (num_computed + num_needed + block_size_ - 1) / block_size_, gpu_run + run);
     const int32_t fresh = total_blocks - gpu_run - n_gpu;
     if (fresh + n_gpu_free > pool_free()) {
         host_stats_.refused_no_gpu += static_cast<uint64_t>(n_host);
@@ -1944,7 +2202,7 @@ bool BlockManager::host_needs_restore(int32_t req_idx, int32_t num_computed,
     if (out_host_blocks) *out_host_blocks = 0;
     if (out_host_planes) *out_host_planes = 0;
     if (!host_on_ || !enable_caching_ || num_computed <= 0 || num_hashes <= 0) return false;
-    const int32_t want_blocks = std::min(num_hashes, num_computed / block_size_);
+    const int32_t want_blocks = resume_hold_blocks(num_computed, hash_lo, hash_hi, num_hashes);
     if (want_blocks <= 0) return false;
     const int32_t held = (req_idx >= 0 && static_cast<size_t>(req_idx) < req_entries_.size())
                              ? static_cast<int32_t>(req_entries_[req_idx].blocks.size())
@@ -1980,7 +2238,7 @@ bool BlockManager::prepare_async_restore(int32_t req_idx, uint64_t req_id, int32
     out_job = PendingRestoreJob{};
     if (!host_on_ || !enable_caching_ || num_computed <= 0 || num_hashes <= 0 || req_idx < 0)
         return false;
-    const int32_t want_blocks = std::min(num_hashes, num_computed / block_size_);
+    const int32_t want_blocks = resume_hold_blocks(num_computed, hash_lo, hash_hi, num_hashes);
     if (want_blocks <= 0) return false;
     if (req_idx >= static_cast<int32_t>(req_entries_.size()))
         req_entries_.resize(static_cast<size_t>(req_idx) + 1);
@@ -2355,6 +2613,10 @@ void BlockManager::free_request(int32_t req_idx) {
         if (static_cast<size_t>(req_idx) < slot_ns_.size()) slot_ns_[req_idx] = 0u;
     }
     if (static_cast<size_t>(req_idx) >= req_entries_.size()) return;
+    // Edge saves: attach the request's reserved plane while its blocks still
+    // carry their hashes, so a request that finishes at its first token still
+    // leaves its checkpoint (undo_failed_rows cancels a failed one first).
+    if (req_entries_[req_idx].edge_plane >= 0) settle_edge_plane_(req_idx, /*attach=*/true);
     auto& entry = req_entries_[req_idx];
     // Window ring: give the ring back. Its KV is not kept: a later hit
     // refills its own ring (the hit back-off; see enable_window_ring).
@@ -2363,6 +2625,7 @@ void BlockManager::free_request(int32_t req_idx) {
         entry.ring = -1;
         entry.ring_valid_from = 0;
         entry.ring_refill_end = 0;
+        entry.ring_exact_from = 0;
     }
     // Window planes: a hashed (full, cached) block keeps its plane in the LRU,
     // so a later hit ending at it is exact; the rest go back to the free list.
@@ -2617,6 +2880,7 @@ void BlockManager::reset_prefix_cache() {
         host_plane_groups_clear();
         std::fill(rotate_listed_.begin(), rotate_listed_.end(), 0);
     }
+    if (ring_snapshots_enabled()) ring_snaps_.clear_map();  // nor a saved ring
 }
 
 void BlockManager::write_block_table_row(int32_t req_idx, int32_t* out_row,

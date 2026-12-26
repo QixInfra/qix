@@ -1,5 +1,8 @@
 #include <gtest/gtest.h>
 #include "csrc/core/prefix_hash_map.h"
+#include "csrc/server/request_ctx.h"
+
+#include <vector>
 
 namespace tnd {
 namespace {
@@ -334,6 +337,49 @@ TEST(BlockHasherTest, KeyEqualToAChainedDigestDoesNotAlias) {
     for (int32_t t = 16; t < 32; ++t) k0 = keyed.append_token(t);
     ASSERT_TRUE(k0.is_full_block);
     EXPECT_FALSE(k0.lo == d1.lo && k0.hi == d1.hi);
+}
+
+// The body's `cache_salt` as a cache key. A cached block is shared
+// only when its 128-bit hash matches, so "no shared block" is "no equal hash".
+// The same prompt under two salts has no equal block hash; a salted and an
+// unsalted request have none; the same salt gives every hash again. A key an
+// identity stage already wrote stays.
+TEST(BlockHasherTest, TwoSaltsSamePromptShareNoBlock) {
+    tnd_request_ctx s1{}, s1_again{}, s2{}, none{};
+    EXPECT_TRUE(seed_cache_key_from_salt(s1, "tenant-a-salt"));
+    EXPECT_TRUE(seed_cache_key_from_salt(s1_again, "tenant-a-salt"));
+    EXPECT_TRUE(seed_cache_key_from_salt(s2, "tenant-b-salt"));
+    EXPECT_FALSE(seed_cache_key_from_salt(none, "")) << "an empty salt is no salt";
+    EXPECT_EQ(cache_key_lo(none), 0u);
+    EXPECT_EQ(cache_key_hi(none), 0u);
+    EXPECT_TRUE(cache_key_lo(s1) != 0 || cache_key_hi(s1) != 0);
+    EXPECT_TRUE(cache_key_lo(s1) != cache_key_lo(s2) || cache_key_hi(s1) != cache_key_hi(s2));
+
+    tnd_request_ctx keyed{};
+    keyed.cache_key[3] = 0x7F;  // as an identity stage would have written it
+    EXPECT_FALSE(seed_cache_key_from_salt(keyed, "tenant-a-salt"));
+    EXPECT_EQ(cache_key_lo(keyed), 0x7F000000ull);
+    EXPECT_EQ(cache_key_hi(keyed), 0u);
+
+    const int kBlocks = 6, kBlock = 16;
+    auto chain = [&](const tnd_request_ctx& c) {
+        BlockHasher h(kBlock, cache_key_lo(c), cache_key_hi(c));
+        std::vector<int32_t> toks(kBlocks * kBlock);
+        for (size_t i = 0; i < toks.size(); ++i) toks[i] = static_cast<int32_t>(100 + i);
+        std::vector<uint64_t> lo(kBlocks), hi(kBlocks);
+        EXPECT_EQ(h.append_tokens(toks.data(), static_cast<int32_t>(toks.size()), lo.data(), hi.data()),
+                  kBlocks);
+        std::vector<std::pair<uint64_t, uint64_t>> out;
+        for (int i = 0; i < kBlocks; ++i) out.emplace_back(lo[i], hi[i]);
+        return out;
+    };
+    const auto a = chain(s1), a2 = chain(s1_again), b = chain(s2), plain = chain(none);
+    EXPECT_EQ(a, a2) << "same salt: every block is shared";
+    for (int i = 0; i < kBlocks; ++i)
+        for (int j = 0; j < kBlocks; ++j) {
+            EXPECT_NE(a[i], b[j]) << "another salt: zero shared blocks";
+            EXPECT_NE(a[i], plain[j]) << "no salt: nothing shared with a salted request";
+        }
 }
 
 } // namespace

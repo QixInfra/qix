@@ -1,0 +1,22 @@
+# The small cards of the plan table (table.tsv). Tab-separated; a line starting with # is a comment.
+# card             the --assume-node family (csrc/serve_auto/node_probe.cpp:assumed_node).
+# gpu_name         the card's name in nvidia-smi. It must equal the family's name.
+# compute          the card's CUDA compute capability. It must equal the family's.
+# nvidia_smi_mib   the card's total in nvidia-smi: what the launcher's fit check reads. It must equal the family's value.
+# torch_total_gib  the total torch.cuda.mem_get_info reports on that card: what the runtime prices the KV pool from.
+#                  It is lower than nvidia-smi's total (0.36 to 0.47 GiB lower on the four cards we measured).
+# source           where the two totals come from. "measured <date>": read on a node we ran, the date of the run.
+#                  "nominal": the figure of the 2026-12-16 audit for nvidia_smi_mib, and nvidia-smi's total less
+#                  0.45 GiB for torch_total_gib; no run of ours has recorded it. Replace a nominal value when the
+#                  card is first run.
+#
+# Still nominal, each needs one start on the card: the RTX 5090's nvidia-smi total, both totals of the L4, and
+# the A100-40's torch total.
+card	gpu_name	compute	nvidia_smi_mib	torch_total_gib	source
+rtx5070	NVIDIA GeForce RTX 5070	12.0	12227	11.50	measured 2026-12-17 (torch) and 2026-12-20 (nvidia-smi); a second host read 11.59 GiB
+rtx5070ti	NVIDIA GeForce RTX 5070 Ti	12.0	16303	15.47	measured 2026-12-18
+rtx5080	NVIDIA GeForce RTX 5080	12.0	16303	15.56	measured 2026-12-18; a second host read 15.47 GiB
+rtx5090	NVIDIA GeForce RTX 5090	12.0	32607	31.40	torch measured 2026-12-16; nvidia-smi nominal
+rtx4090	NVIDIA GeForce RTX 4090	8.9	24564	23.52	measured 2026-12-22 (nvidia-smi and torch)
+l4	NVIDIA L4	8.9	23034	22.04	nominal
+a100-40	NVIDIA A100-SXM4-40GB	8.0	40960	39.55	nvidia-smi measured 2026-07-21; torch nominal

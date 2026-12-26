@@ -342,6 +342,21 @@ class TestVocabParallelEmbed(unittest.TestCase):
         self.assertEqual(logits.shape, (3, cfg.vocab_size))
         self.assertEqual(group.all_gather_calls, 1)
 
+    def test_an_output_entry_without_a_token_is_never_the_answer(self):
+        cfg = tiny_config(vocab_size=64)
+        model = build(cfg)
+        h = torch.randn(3, cfg.hidden_size)
+        with torch.no_grad():
+            plain = model.compute_logits(h).clone()
+            model.lm_head.weight[60:] = 50.0 * h[0] / h[0].norm()   # row 0 now prefers 60-63
+            self.assertGreaterEqual(int(model.compute_logits(h)[0].argmax()), 60)
+            model.token_count = 60
+            bounded = model.compute_logits(h)
+        self.assertEqual(bounded.shape, (3, 64))   # the width every buffer is sized for
+        self.assertTrue(torch.isfinite(bounded).all())
+        self.assertTrue((bounded.argmax(dim=-1) < 60).all())
+        self.assertTrue(torch.equal(bounded[:, :60], plain[:, :60]))
+
 
 class TestSampleIndicesSeam(unittest.TestCase):
     """`sample_indices` narrows the lm_head/all-gather rows without changing

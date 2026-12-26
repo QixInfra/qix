@@ -286,6 +286,64 @@ def fused_add_rmsnorm(x, residual, weight, eps):
     return out, new_residual
 
 
+# ---- MoE align (csrc/moe/moe_align.cu) -------------------------------------
+# The launch limits, the same values as kMoeAlignMaxSlots / kMoeAlignMaxExperts
+# in csrc/moe/moe_align.h. The op refuses a call past them, so a mismatch raises.
+MOE_ALIGN_MAX_SLOTS = 1024
+MOE_ALIGN_MAX_EXPERTS = 256
+
+
+def moe_align(topk_ids, block_size, num_experts):
+    """``(sorted_ids, expert_ids, num_post)`` of ``topk_ids`` in one launch,
+    bit-equal to ``_moe_align_fused(..., naive_ok=False)`` in
+    ``tnd/kernels/fused_moe_triton.py``.
+
+    ``topk_ids`` is int32 with at most ``MOE_ALIGN_MAX_SLOTS`` entries, any
+    shape; ``num_experts`` is in ``[1, MOE_ALIGN_MAX_EXPERTS]``. Raises
+    ``ValueError`` outside those limits and ``RuntimeError`` when the op is not
+    built (the torch-free module has no ``moe_align``): check
+    ``moe_align_ready()`` first."""
+    numel = topk_ids.numel()
+    if topk_ids.dtype != torch.int32:
+        raise ValueError(f"moe_align: topk_ids must be int32, got {topk_ids.dtype}")
+    if numel > MOE_ALIGN_MAX_SLOTS:
+        raise ValueError(
+            f"moe_align: {numel} routed slots, the limit is {MOE_ALIGN_MAX_SLOTS}")
+    if not 1 <= int(num_experts) <= MOE_ALIGN_MAX_EXPERTS:
+        raise ValueError(
+            f"moe_align: num_experts must be in [1, {MOE_ALIGN_MAX_EXPERTS}], got {num_experts}")
+    if int(block_size) < 1:
+        raise ValueError(f"moe_align: block_size must be >= 1, got {block_size}")
+    op = _moe_align_op()
+    if op is None:
+        raise RuntimeError("moe_align: the op is not in this build (needs "
+                           "libtnd_paged_cuda.so with csrc/moe/moe_align.cu)")
+    sorted_ids, expert_ids, num_post = op(
+        topk_ids.reshape(-1).contiguous(), int(block_size), int(num_experts))
+    return sorted_ids, expert_ids, num_post
+
+
+_MOE_ALIGN_OP = None  # None: not looked up yet; False: absent; else the op
+
+
+def _moe_align_op():
+    """``torch.ops.tnd_paged.moe_align``, or ``None`` when this build has none
+    (the torch-free module has none). Looked up on the first call and cached,
+    as ``tnd.kernels.rmsnorm.cuda_rmsnorm_present`` does: the ops library loads
+    at ``import tnd.sampler``, before any model runs."""
+    global _MOE_ALIGN_OP
+    if _MOE_ALIGN_OP is None:
+        found = not _TORCHFREE and available("moe_align")
+        _MOE_ALIGN_OP = torch.ops.tnd_paged.moe_align if found else False
+    return _MOE_ALIGN_OP or None
+
+
+def moe_align_ready() -> bool:
+    """True when ``moe_align`` can run: the op is in this build. One global read
+    after the first call, so a hot path can ask on every call."""
+    return _moe_align_op() is not None
+
+
 # ---- CUDA graph buffers (Phase 4 / 4c) -------------------------------------
 class _TorchFreeGraphBuffers:
     """Wraps the torch-free ``tnd._paged_cuda.CUDAGraphBuffers`` so it presents the

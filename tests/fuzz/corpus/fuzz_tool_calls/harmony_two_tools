@@ -1,0 +1,1 @@
+<|channel|>analysis<|message|>x<|end|><|start|>assistant to=functions.a<|channel|>commentary json<|message|>{}<|call|><|start|>assistant<|channel|>commentary to=functions.b<|message|>{"k":1}<|call|>

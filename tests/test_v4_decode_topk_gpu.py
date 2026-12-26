@@ -1,4 +1,4 @@
-"""The decode cluster top-k on a GPU (row G3)
+"""The decode cluster top-k on a GPU (row G3):
 `topk_flat_cluster` (``tnd_paged::v4_decode_topk``, one launch) against the chain it
 replaces, FlashInfer's radix ``top_k`` + `_order_flat_kernel` (`topk_flat_wide` with
 ``TND_V4_DECODE_TOPK=flashinfer``), and against a torch reference of the contract.

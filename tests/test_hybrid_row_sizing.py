@@ -44,7 +44,8 @@ Q36 = types.SimpleNamespace(
     head_dim=256, linear_conv_kernel_dim=4, linear_key_head_dim=128, linear_value_head_dim=128,
     linear_num_key_heads=16, linear_num_value_heads=32, num_experts=256, num_experts_per_tok=8,
     moe_intermediate_size=512, shared_expert_intermediate_size=512)
-STATE_PER_ROW = linear_state_bytes_per_request(Q36)       # 64,880,760 B
+STATE_PER_ROW = linear_state_bytes_per_request(Q36)       # 33,423,480 B (bf16 recurrent state)
+FP32_STATE_PER_ROW = 64_880_760                           # what a row held until 2026-12-24
 PLANE_BYTES = state_checkpoint_plane_bytes(Q36)           # 32,931,840 B (bf16 recurrent state)
 
 #: torch `total_memory` of each card: the H100 and H200 the repo's tests use, the B200 of the
@@ -85,13 +86,14 @@ def _plan(family, weights, *, checkpoints=True, explicit=None, **args_kw):
 
 def _old_rule(family, weights):
     """The rule this one replaced (serve.py at 65046652a): rows from the pool priced without
-    the state, state held back for them, no planes. Returns ``(rows, state bytes, pool)``."""
+    the state, state held back for them, no planes, and the fp32 state of that build.
+    Returns ``(rows, state bytes, pool)``."""
     args, vram = _args(), CARDS[family]
     pool = serve._estimate_pool_tokens(args, weights, KV_PER_TOKEN, vram, engine_share=True)
     exp_len = serve._boot_expected_seq_len(args, pool, ROW_CEILING, SEQ_CAP)[0]
-    per_row = exp_len + -(-STATE_PER_ROW // KV_PER_TOKEN)
+    per_row = exp_len + -(-FP32_STATE_PER_ROW // KV_PER_TOKEN)
     rows = max(1, min(ROW_CEILING, pool // per_row))
-    state = linear_state_store_rows(rows) * STATE_PER_ROW
+    state = linear_state_store_rows(rows) * FP32_STATE_PER_ROW
     return rows, state, serve._estimate_pool_tokens(args, weights + state, KV_PER_TOKEN, vram,
                                                     engine_share=True)
 
@@ -106,7 +108,7 @@ class HybridRowSizing(unittest.TestCase):
 
     def test_the_plane_the_estimate_prices_is_the_plane_the_model_allocates(self):
         # Qwen3.6-35B-A3B: 30 linear layers x (conv 8,192 x 3 x 2 B + recurrent 32 x 128 x 128 x 2 B:
-        # the saved state is bf16, where the live state is fp32).
+        # the saved state is bf16, as the live state of a served model is).
         self.assertEqual(PLANE_BYTES, 30 * (8192 * 3 * 2 + 32 * 128 * 128 * 2))
         cfg = dict(
             model_type="qwen3_5_moe_text", vocab_size=128, hidden_size=64, num_hidden_layers=4,
@@ -136,9 +138,12 @@ class HybridRowSizing(unittest.TestCase):
             for family in CARDS:
                 for checkpoints in (True, False):
                     p = _plan(family, weights, checkpoints=checkpoints)
+                    fam_sat = serve.hybrid_decode_saturation_rows(
+                        *serve.hybrid_decode_price(family)[:2])
                     with self.subTest(f"{wname} {family} checkpoints={checkpoints}"):
                         self.assertGreaterEqual(p.rows, 1)
-                        self.assertLessEqual(p.rows, sat)
+                        self.assertLessEqual(p.rows, fam_sat)
+                        self.assertLessEqual(p.rows, sat if family != "h100" else fam_sat)
                         self.assertGreaterEqual(p.pool_tokens, 0)
                         self.assertLessEqual(
                             p.state_bytes + p.planes * PLANE_BYTES + p.pool_tokens * KV_PER_TOKEN,
@@ -153,7 +158,7 @@ class HybridRowSizing(unittest.TestCase):
                         self.assertIsNone(re.search(r"\b20\d{12}\b", p.reason), p.reason)
                         self.assertIn(p.binding, p.reason)
                         self.assertIn("knee is UNMEASURED", p.reason)
-                        if family == "h200":
+                        if family in ("h200", "h100"):     # both measured with real rows
                             self.assertNotIn("UNMEASURED on", p.reason)
                         else:
                             self.assertIn(f"UNMEASURED on {family}: the 1x H200 decode price",
@@ -168,10 +173,13 @@ class HybridRowSizing(unittest.TestCase):
             self.assertLess(p.rows, OLD_H200_ROWS)
             self.assertLess(p.state_bytes, old_state)
             self.assertGreater(p.pool_tokens, old_pool)     # with the planes held back too
-        # One H100 80 GB holds fewer rows than the saturation: memory binds, planes included.
+        # One H100 80 GB holds fewer rows than its measured saturation (648): the reservation
+        # balance binds, below the memory fit, planes included.
         h100 = _plan("h100", WEIGHTS["bf16"])
-        self.assertEqual(h100.binding, "memory fit")
-        self.assertLessEqual(h100.rows, _old_rule("h100", WEIGHTS["bf16"])[0])
+        self.assertEqual(h100.binding, "reservation balance")
+        self.assertIn("reservation balance", h100.reason)
+        self.assertLess(h100.rows, serve.hybrid_decode_saturation_rows(
+            *serve.hybrid_decode_price("h100")[:2]))
         # An explicit --max-num-seqs keeps its count, priced at that count, even above the saturation.
         for family in ("h200", "h100"):
             p = _plan(family, WEIGHTS["bf16"], explicit=64)
@@ -216,10 +224,40 @@ class HybridRowSizing(unittest.TestCase):
         self.assertGreater(p.planes, 94)
 
 
+class ReservationBalance(unittest.TestCase):
+    """`reservation_balance_rows`: rows that reserve memory up front stop where the worse of two
+    losses is smallest. M bytes are shared by the rows' reservations (r each) and the KV pool
+    (k bytes a token); a row is sized for L tokens."""
+
+    M, R_BYTES, K, L = 40 * GIB, 38 * 2**20, KV_PER_TOKEN, 2_077
+
+    def _rows(self, r_bytes, ceiling=4_096, m=None):
+        m = self.M if m is None else m
+        return serve.reservation_balance_rows(
+            pool_tokens_for=lambda held: max(0, (m - held) // self.K),
+            reserved_bytes_at=lambda rows: rows * r_bytes, kv_per_token=self.K,
+            need_tokens=self.L, ceiling=ceiling)
+
+    def test_the_two_losses_are_equal_at_the_rows_it_picks(self):
+        rows = self._rows(self.R_BYTES)
+        self.assertEqual(rows, int(self.M // (2 * self.R_BYTES + self.L * self.K)))
+        short = rows * (self.R_BYTES + self.L * self.K) / self.M   # rows bind: requests wait
+        long_ = (self.M - rows * self.R_BYTES) / self.M            # KV binds: rows hold memory
+        self.assertAlmostEqual(short, long_, delta=0.01)
+        # one row more makes the long loss worse than the short gain, one fewer the reverse
+        self.assertLess((self.M - (rows + 1) * self.R_BYTES) / self.M,
+                        (rows + 1) * (self.R_BYTES + self.L * self.K) / self.M)
+
+    def test_no_reservation_is_the_memory_fit_and_no_room_is_the_floor(self):
+        self.assertEqual(self._rows(0), int(self.M // (self.L * self.K)))
+        self.assertEqual(self._rows(self.R_BYTES, ceiling=64), 64)
+        self.assertEqual(self._rows(self.R_BYTES, m=self.R_BYTES), 1)
+
+
 class HybridRowSizingInAutoConfig(unittest.TestCase):
     """The branch of `_apply_auto_config` that calls the rule, on a mocked 1x H200."""
 
-    def _run(self, **args_kw):
+    def _run(self, card="h200", weights=None, **args_kw):
         args = types.SimpleNamespace(
             max_num_seqs=None, expected_seq_len=0, max_prefill_tokens=None, quantization="skip",
             model="unused", model_revision=None, trust_remote_code=False,
@@ -232,10 +270,11 @@ class HybridRowSizingInAutoConfig(unittest.TestCase):
                             "TND_QWEN36_STATE_CHECKPOINTS", "TND_AUTOCONFIG_ARGS")}
         with mock.patch.dict(os.environ, env, clear=True), \
              mock.patch.object(serve, "_device_profile", return_value={
-                 "name": "NVIDIA H200", "vram_gb": CARDS["h200"] / 1e9, "bandwidth_gbs": 4800.0,
+                 "name": {"h200": "NVIDIA H200", "h100": "NVIDIA H100 80GB HBM3"}[card],
+                 "vram_gb": CARDS[card] / 1e9, "bandwidth_gbs": 4800.0,
                  "sms": 132, "cc": "9.0"}), \
              mock.patch.object(serve, "_generic_pool_weight_bytes",
-                               return_value=(WEIGHTS["bf16"], "test")), \
+                               return_value=(weights or WEIGHTS["bf16"], "test")), \
              mock.patch.object(serve, "_v41_hf_config", return_value=Q36), \
              self.assertLogs(serve.logger, level="INFO") as logs:
             serve._apply_auto_config(args, explicit_max_num_seqs=bool(args_kw.get("max_num_seqs")))
@@ -249,6 +288,33 @@ class HybridRowSizingInAutoConfig(unittest.TestCase):
         args, log = self._run(max_num_seqs=64)
         self.assertEqual(args.max_num_seqs, 64)
         self.assertIn("operator-supplied --max-num-seqs 64", log)
+
+    def test_h100_80gb_fp8_rows_reserved_bytes_and_kv_before_and_after(self):
+        """Qwen3.6-35B-A3B-FP8 on 1x H100 80 GB, zero flags, weights 34.56 GiB (the run's
+        `checkpoint headers`). Before 2026-12-24: 186 rows bound by the decode
+        saturation of the scaled H200 price (17.12 + 0.8276 ms x rows), 7.02 GiB held up front
+        (5.82 GiB state + 1.20 GiB sampling), est pool 1,680,880 tokens; 256 users had 70
+        without a row. After: the measured price (8.7846 + 0.1219) saturates at 648 rows, and the
+        reservation balance binds."""
+        weights = int(34.56 * GIB)
+        args, log = self._run(card="h100", weights=weights)
+        state = re.search(r"(\d+) rows hold ([\d.]+) GiB of it and (\d+) checkpoint planes hold "
+                          r"([\d.]+) GiB", log)
+        samp = re.search(r"sampling at \d+ rows x vocab \d+ holds ([\d.]+) GiB", log)
+        pool = int(re.search(r"est pool=(\d+) tokens", log).group(1))
+        reserved = float(state.group(2)) + float(samp.group(1))
+        print(f"\nQwen3.6-FP8 1x H100 80 GB: rows 186 -> {args.max_num_seqs}; reserved up front "
+              f"7.02 -> {reserved:.2f} GiB (state {state.group(2)} + sampling {samp.group(1)}; "
+              f"planes {state.group(4)} GiB); est KV pool 1,680,880 -> {pool:,} tokens")
+        self.assertIn("rows bound by reservation balance", log)
+        self.assertGreater(args.max_num_seqs, 256)          # no user of 256 waits for a row
+        self.assertLess(args.max_num_seqs, 648)              # the saturation does not bind
+        # the worse loss: the share of the memory the rows hold up front
+        self.assertLess(reserved * GIB, 0.40 * (reserved * GIB + pool * KV_PER_TOKEN))
+        self.assertGreater(pool, 1_000_000)
+        args, log = self._run(card="h100", weights=weights, max_num_seqs=186)
+        self.assertEqual(args.max_num_seqs, 186)            # the operator's count wins
+        self.assertIn("operator-supplied --max-num-seqs 186", log)
 
 
 if __name__ == "__main__":

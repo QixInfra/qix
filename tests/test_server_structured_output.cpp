@@ -9,8 +9,11 @@
 // greedy sampler would, and records what every step carried.
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -28,6 +31,7 @@
 #include "csrc/server/http_server.h"
 #include "csrc/server/serve_loop.h"
 #include "csrc/tokenize/tokenizer.h"
+#include "tnd/plugin/admission.h"
 
 using namespace tnd::server;
 
@@ -48,6 +52,7 @@ struct Step {
 
 struct RecordingForward {
   int finish_after = 3;
+  std::vector<int32_t> lead;  // a request's first tokens; after them, the lowest allowed one
   std::mutex mu;
   std::vector<Step> steps;
   std::map<uint64_t, int> produced;
@@ -70,6 +75,7 @@ struct RecordingForward {
         if (lowest < 0 && m[w] != 0) lowest = w * 32 + __builtin_ctz(m[w]);
       }
       r.token = lowest < 0 ? 0 : lowest;
+      if (const size_t done = produced[r.req_id]; done < lead.size()) r.token = lead[done];
       rid[i] = r.req_id;
       tok[i] = r.token;
       fin[i] = (++produced[r.req_id] >= finish_after);
@@ -82,21 +88,37 @@ struct RecordingForward {
 
 class StructuredOutputHttpTest : public ::testing::Test {
 protected:
-  void start_server(ServeConfig cfg, bool with_compiler = true) {
-    tok_ = tnd::tokenize::Tokenizer::from_pretrained(TND_TEST_TOKENIZER_DIR);
+  void start_server(ServeConfig cfg, bool with_compiler = true,
+                    const std::string& tokenizer_dir = TND_TEST_TOKENIZER_DIR,
+                    const GrammarCompilerOptions* compiler_options = nullptr,
+                    const tnd_admission_v1* identity = nullptr) {
+    tok_ = tnd::tokenize::Tokenizer::from_pretrained(tokenizer_dir);
     ASSERT_NE(tok_, nullptr);
     tmpl_.reset(new ChatTemplate(tok_->chat_template(), "", ""));
+    if (record_metrics_) {
+      // No tnd-metrics group: the page lives in this process's memory, no file
+      // is made, and GET /metrics renders it.
+      ::unsetenv("TND_ENGINE_METRICS_ENABLED");
+      PageInit init;
+      init.resolve_gid = [] { return static_cast<gid_t>(-1); };
+      page_.reset(new EngineMetricsPage("test-model", init));
+      ASSERT_TRUE(page_->recording());
+    }
     loop_.reset(new ServeLoop(cfg, std::ref(fwd_), [](const std::vector<int32_t>& ids) {
       return std::string(ids.size(), 'x');
-    }));
+    }, page_.get()));
     loop_->start();
-    server_.reset(new HttpServer(*loop_, *tmpl_, *tok_, "test-model", "127.0.0.1", 0));
+    server_.reset(new HttpServer(*loop_, *tmpl_, *tok_, "test-model", "127.0.0.1", 0, page_.get()));
     if (with_compiler) {
-      compiler_ = GrammarCompilerService::from_tokenizer_json(
-          std::string(TND_TEST_TOKENIZER_DIR) + "/tokenizer.json", cfg.vocab_size,
-          tok_->stop_token_ids());
+      compiler_ = compiler_options != nullptr
+                      ? GrammarCompilerService::from_tokenizer_json(tokenizer_dir + "/tokenizer.json",
+                                                                    cfg.vocab_size, tok_->stop_token_ids(),
+                                                                    *compiler_options)
+                      : GrammarCompilerService::from_tokenizer_json(tokenizer_dir + "/tokenizer.json",
+                                                                    cfg.vocab_size, tok_->stop_token_ids());
       server_->set_grammar_compiler(compiler_.get());
     }
+    if (identity != nullptr) server_->set_identity_provider(identity, nullptr);
     port_ = server_->prepare_and_bind();
     ASSERT_GT(port_, 0);
     serve_thread_ = std::thread([this] { server_->listen_after_bind(); });
@@ -149,10 +171,19 @@ protected:
     return fwd_.steps.size();
   }
 
+  // The request counters per terminal slot. Read after the requests ended.
+  uint64_t terminals(TerminalSlot slot) const {
+    return page_ ? page_->snapshot().terminal_counters[static_cast<size_t>(slot)] : 0;
+  }
+
   RecordingForward fwd_;
   std::unique_ptr<tnd::tokenize::Tokenizer> tok_;
   std::unique_ptr<ChatTemplate> tmpl_;
   std::unique_ptr<GrammarCompilerService> compiler_;
+  // Set before start_server: a metrics page for the loop and the server, so
+  // the terminal counters and the handler's entry time exist.
+  bool record_metrics_ = false;
+  std::unique_ptr<EngineMetricsPage> page_; // outlives loop_ and server_
   std::unique_ptr<ServeLoop> loop_;
   std::unique_ptr<HttpServer> server_;
   std::thread serve_thread_;
@@ -206,6 +237,49 @@ TEST_F(StructuredOutputHttpTest, AJsonObjectRequestReachesTheEngineWithItsMask) 
   // A JSON object starts with "{" (or whitespace): the first token the mask
   // allowed is not token 0, which an all-ones mask would have given.
   EXPECT_NE(fwd_.steps[after_plain1].rows[0].token, 0);
+}
+
+// gpt-oss: the request is served, the reasoning is free, and the mask starts with the first
+// token of the final channel. The tokenizer is the byte-level fixture plus Harmony's tokens.
+TEST_F(StructuredOutputHttpTest, AHarmonyReplyIsConstrainedFromItsFinalChannel) {
+  std::ifstream in(std::string(TND_TEST_TOKENIZER_DIR) + "_bytelevel/tokenizer.json");
+  ASSERT_TRUE(in.is_open());
+  nlohmann::json tj = nlohmann::json::parse(in);
+  const int kFinal = 262, kChannel = 263, kMessage = 264, kStart = 265, kReturn = 266;
+  tj["model"]["vocab"]["final"] = kFinal;
+  nlohmann::json proto = tj["added_tokens"][0];
+  const std::pair<int, const char*> added[] = {{kChannel, "<|channel|>"}, {kMessage, "<|message|>"},
+                                               {kStart, "<|start|>"}, {kReturn, "<|return|>"}};
+  for (const auto& [id, text] : added) {
+    proto["id"] = id;
+    proto["content"] = text;
+    tj["added_tokens"].push_back(proto);
+  }
+  const std::string dir = ::testing::TempDir() + "tnd_harmony_tokenizer";
+  std::filesystem::create_directories(dir);
+  std::ofstream(dir + "/tokenizer.json") << tj.dump();
+  std::ofstream(dir + "/generation_config.json") << "{\"eos_token_id\": 266}";
+
+  // analysis: one text token (id 5); then the final header.
+  fwd_.lead = {kChannel, 5, kMessage, 5, 261, kStart, kChannel, kFinal, kMessage};
+  fwd_.finish_after = static_cast<int>(fwd_.lead.size()) + 2;
+  start_server(base_config(), true, dir);
+  ASSERT_TRUE(tok_->is_harmony());
+  ASSERT_NE(compiler_->harmony_answer_start(), nullptr);
+  auto c = client();
+  auto r = c.Post("/v1/chat/completions",
+                  std::string("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                              "\"max_tokens\":32,") + kJsonObject + "}", "application/json");
+  ASSERT_TRUE(r != nullptr);
+  ASSERT_EQ(r->status, 200) << r->body;
+  std::filesystem::remove_all(dir);
+
+  std::lock_guard<std::mutex> lk(fwd_.mu);
+  ASSERT_EQ(fwd_.steps.size(), fwd_.lead.size() + 2);
+  for (size_t i = 0; i < fwd_.steps.size(); ++i) {
+    ASSERT_EQ(fwd_.steps[i].rows.size(), 1u);
+    EXPECT_EQ(fwd_.steps[i].rows[0].mask_all_ones, i < fwd_.lead.size()) << "step " << i;
+  }
 }
 
 // Every accepted wire shape compiles against the fixture vocabulary and is
@@ -318,6 +392,311 @@ TEST_F(StructuredOutputHttpTest, AMalformedOrUncompilableGrammarIsFourHundred) {
   EXPECT_EQ(ok->status, 200);
 }
 
+// A regex, a schema `pattern` or a grammar whose compile would take seconds to
+// minutes (a long run of items that may be empty; grammar_cost.h) is 400 on both
+// endpoints, with the reason, while every compile slot is busy: the refusal
+// takes no slot. The first body carries 512 times `.?` as a regex. The grammar
+// is 64 times `[a-z]?` and then "y": in XGrammar's EBNF a `.` is part of a rule
+// name, not any character, so `root ::= .?.?` names a rule that does not exist.
+TEST_F(StructuredOutputHttpTest, AConstraintTooCostlyToCompileIsFourHundredAndTakesNoSlot) {
+  start_server(base_config());
+  auto c = client();
+  std::string dots, letters;
+  for (int i = 0; i < 512; ++i) dots += ".?";
+  for (int i = 0; i < 64; ++i) letters += "[a-z]?";
+  const std::string bad[] = {
+      "\"structured_outputs\":{\"regex\":\"" + dots + "\"}",
+      "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"s\",\"schema\":"
+      "{\"type\":\"string\",\"pattern\":\"^" + dots + "$\"}}}",
+      "\"structured_outputs\":{\"grammar\":\"root ::= " + letters + " \\\"y\\\"\"}",
+  };
+  auto busy = compiler_->hold_compile_slots_for_test();
+  for (const std::string& b : bad) {
+    for (const char* path : {"/v1/chat/completions", "/v1/completions"}) {
+      const bool chat_route = std::string(path) == "/v1/chat/completions";
+      auto r = c.Post(path, chat_route ? chat(b.c_str()) : completion(b.c_str()), "application/json");
+      ASSERT_TRUE(r != nullptr);
+      EXPECT_EQ(r->status, 400) << r->body;
+      EXPECT_EQ(error_type(r), "invalid_request_error");
+      EXPECT_NE(r->body.find("too costly to compile"), std::string::npos) << r->body;
+      EXPECT_NE(r->body.find("items in a row that may each be empty"), std::string::npos) << r->body;
+    }
+  }
+  busy.release();
+  EXPECT_EQ(steps(), 0u) << "a refused request must not reach the engine";
+  auto ok = c.Post("/v1/chat/completions", chat("\"structured_outputs\":{\"regex\":\"(yes|no)\"}"),
+                   "application/json");
+  ASSERT_TRUE(ok != nullptr);
+  EXPECT_EQ(ok->status, 200) << ok->body;
+}
+
+// The bound on waiting compiles. With every slot busy and
+// the queue full, the next request is 503 with Retry-After and its own code at
+// once, with or without a stated deadline; nothing reaches the engine; the
+// counters are on /metrics; and the same request is served once a slot is free.
+TEST_F(StructuredOutputHttpTest, AFullCompileQueueIsFiveOhThreeWithRetryAfter) {
+  GrammarCompilerOptions o = GrammarCompilerOptions::derive(4);
+  o.max_short_waiting = 1;
+  o.max_long_waiting = 1;
+  start_server(base_config(), true, TND_TEST_TOKENIZER_DIR, &o);
+  auto busy = compiler_->hold_compile_slots_for_test();
+  // One request waits in each lane, on clients of their own.
+  const std::string quick = chat("\"structured_outputs\":{\"regex\":\"(yes|no)\"}");
+  const std::string slow = chat("\"structured_outputs\":{\"regex\":\"^[a-z]{1,160}$\"}");
+  int waiting_status[2] = {0, 0};
+  // These two wait for the whole test, and the long compile then runs at low
+  // priority: a read timeout far above the fixture's 20 s, so that a loaded
+  // machine does not fail them.
+  auto patient_post = [this](const std::string& body) {
+    httplib::Client pc("127.0.0.1", port_);
+    pc.set_read_timeout(600, 0);
+    pc.set_write_timeout(20, 0);
+    auto r = pc.Post("/v1/chat/completions", body, "application/json");
+    return r ? r->status : -1;
+  };
+  std::thread w1([&] { waiting_status[0] = patient_post(quick); });
+  std::thread w2([&] { waiting_status[1] = patient_post(slow); });
+  const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (true) {
+    const auto st = compiler_->lanes().stats();
+    if (st.short_waiting == 1 && st.long_waiting == 1) break;
+    ASSERT_LT(std::chrono::steady_clock::now(), give_up);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  auto c = client();
+  struct Case { const char* constraint; bool with_deadline; bool is_long; };
+  for (const Case k : {Case{"\"structured_outputs\":{\"regex\":\"(a|b)\"}", false, false},
+                       Case{"\"structured_outputs\":{\"regex\":\"(a|b)\"}", true, false},
+                       Case{"\"structured_outputs\":{\"regex\":\"^[a-z]{1,161}$\"}", false, true}}) {
+    for (const char* path : {"/v1/chat/completions", "/v1/completions"}) {
+      const bool chat_route = std::string(path) == "/v1/chat/completions";
+      httplib::Headers h;
+      if (k.with_deadline) h = {{"X-Request-Deadline-Ms", "60000"}};
+      const auto t0 = std::chrono::steady_clock::now();
+      auto r = c.Post(path, h, chat_route ? chat(k.constraint) : completion(k.constraint), "application/json");
+      ASSERT_TRUE(r != nullptr);
+      // Far below the 60 s deadline one of the cases states: it did not wait for a slot.
+      EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(20)) << "it must not wait";
+      EXPECT_EQ(r->status, 503) << r->body;
+      ASSERT_TRUE(r->has_header("Retry-After"));
+      // No long compile has ended here, so the long lane answers one
+      // short_run_limit (1 s), as the short lane does.
+      EXPECT_EQ(std::stoi(r->get_header_value("Retry-After")), 1) << (k.is_long ? "long" : "short");
+      const auto err = nlohmann::json::parse(r->body)["error"];
+      EXPECT_EQ(err["type"], "service_unavailable");
+      EXPECT_EQ(err["code"], "grammar_compile_queue_full");
+      EXPECT_GE(err["retry_after_ms"].get<uint64_t>(), 1000u);
+      EXPECT_NE(err["message"].get<std::string>().find("already waiting"), std::string::npos) << r->body;
+      // The wait counts from the stated deadline's start. With no deadline and
+      // no metrics page (this fixture) no start is known, so it is 0. Until
+      // 2026-12-26 it counted from 0 and gave the machine's uptime.
+      if (k.with_deadline)
+        EXPECT_LT(err["waited_ms"].get<uint64_t>(), 20000u) << r->body;
+      else
+        EXPECT_EQ(err["waited_ms"].get<uint64_t>(), 0u) << r->body;
+    }
+  }
+  EXPECT_EQ(steps(), 0u) << "a refused request must not reach the engine";
+  // A text past the size limit is the client's error, also now: 400, unread.
+  {
+    const std::string big(kDefaultMaxTextBytes + 1, 'a');
+    auto r = c.Post("/v1/chat/completions", chat("\"structured_outputs\":{\"regex\":\"" + big + "\"}"),
+                    "application/json");
+    ASSERT_TRUE(r != nullptr);
+    EXPECT_EQ(r->status, 400) << r->body.substr(0, 300);
+    EXPECT_EQ(error_type(r), "invalid_request_error");
+    EXPECT_NE(error_message(r).find("reads at most 262144 bytes"), std::string::npos);
+  }
+  // The lane counters, on the server's /metrics.
+  auto m = c.Get("/metrics");
+  ASSERT_TRUE(m != nullptr);
+  EXPECT_EQ(m->status, 200);
+  for (const char* line : {"tnd_grammar_compile_waiting{lane=\"short\",model_name=\"test-model\"} 1\n",
+                           "tnd_grammar_compile_waiting{lane=\"long\",model_name=\"test-model\"} 1\n",
+                           "tnd_grammar_compile_running{lane=\"short\",model_name=\"test-model\"} 2\n",
+                           "tnd_grammar_compile_running{lane=\"recounted\",model_name=\"test-model\"} 0\n",
+                           "tnd_grammar_compile_refusals_total{reason=\"queue_full_short\",model_name=\"test-model\"} 4\n",
+                           "tnd_grammar_compile_refusals_total{reason=\"queue_full_long\",model_name=\"test-model\"} 2\n",
+                           "tnd_grammar_compile_refusals_total{reason=\"text_size\",model_name=\"test-model\"} 1\n",
+                           "tnd_grammar_compile_recounts_total{model_name=\"test-model\"} 0\n"})
+    EXPECT_NE(m->body.find(line), std::string::npos) << line << m->body;
+  busy.release();
+  w1.join();
+  w2.join();
+  EXPECT_EQ(waiting_status[0], 200) << "the request that waited was served";
+  EXPECT_EQ(waiting_status[1], 200);
+  auto ok = c.Post("/v1/chat/completions", chat("\"structured_outputs\":{\"regex\":\"(a|b)\"}"), "application/json");
+  ASSERT_TRUE(ok != nullptr);
+  EXPECT_EQ(ok->status, 200) << ok->body;
+}
+
+// The place a per-tenant plugin attaches can be reached
+// from a request. The tenant the identity stage wrote is the `owner` the
+// admission policy sees; with no identity provider it is 0.
+TEST_F(StructuredOutputHttpTest, TheTenantOfTheRequestReachesTheAdmissionPolicy) {
+  tnd_admission_v1 identity{};
+  identity.struct_size = sizeof(identity);
+  identity.stage = TND_ADMIT_STAGE_IDENTITY;
+  identity.admit = [](void*, const tnd_http_req*, tnd_request_ctx* rctx, tnd_admit_verdict* out) -> tnd_status {
+    rctx->tenant_id = 42;
+    out->verdict = TND_ADMIT_ADMIT;
+    return TND_OK;
+  };
+  identity.release = [](void*, uint64_t, const tnd_usage*) {};
+  start_server(base_config(), true, TND_TEST_TOKENIZER_DIR, nullptr, &identity);
+  std::mutex mu;
+  std::vector<uint64_t> owners;
+  compiler_->set_admission_policy([&](const LaneCounts& counts, const std::vector<WaitingCompile>& w) {
+    const int pick = default_admission(counts, w);
+    if (pick >= 0) {
+      std::lock_guard<std::mutex> lk(mu);
+      owners.push_back(w[static_cast<size_t>(pick)].owner);
+    }
+    return pick;
+  });
+  auto c = client();
+  auto chat_reply = c.Post("/v1/chat/completions", chat("\"structured_outputs\":{\"regex\":\"(yes|no)\"}"),
+                           "application/json");
+  auto text_reply = c.Post("/v1/completions", completion("\"structured_outputs\":{\"regex\":\"(no|yes)\"}"),
+                           "application/json");
+  ASSERT_TRUE(chat_reply != nullptr);
+  ASSERT_TRUE(text_reply != nullptr);
+  EXPECT_EQ(chat_reply->status, 200) << chat_reply->body;
+  EXPECT_EQ(text_reply->status, 200) << text_reply->body;
+  compiler_->set_admission_policy(nullptr); // before `owners` goes away
+  std::lock_guard<std::mutex> lk(mu);
+  EXPECT_EQ(owners, (std::vector<uint64_t>{42, 42}));
+}
+
+// What the compile gate refuses reaches
+// the client with the gate's own status. 429 says the tenant used up its own
+// allowance, 503 that the server is busy; both carry Retry-After.
+TEST_F(StructuredOutputHttpTest, ACompileTheGateRefusesIsFourTwoNineWithRetryAfter) {
+  tnd_admission_v1 identity{};
+  identity.struct_size = sizeof(identity);
+  identity.stage = TND_ADMIT_STAGE_IDENTITY;
+  identity.admit = [](void*, const tnd_http_req*, tnd_request_ctx* rctx, tnd_admit_verdict* out) -> tnd_status {
+    rctx->tenant_id = 42;
+    out->verdict = TND_ADMIT_ADMIT;
+    return TND_OK;
+  };
+  identity.release = [](void*, uint64_t, const tnd_usage*) {};
+  record_metrics_ = true;
+  start_server(base_config(), true, TND_TEST_TOKENIZER_DIR, nullptr, &identity);
+  std::atomic<bool> over_budget{true};
+  std::atomic<int> refuse_status{429};
+  std::atomic<uint64_t> refuse_retry_ms{3500};
+  CompileGate gate;
+  gate.admit = [&](const CompileRequest& r) {
+    CompileVerdict v;
+    if (r.owner == 42 && over_budget.load()) {
+      v.action = CompileVerdict::Action::kRefuse;
+      v.status = refuse_status.load();
+      v.retry_after_ms = refuse_retry_ms.load();
+      v.code = "tenant_compile_budget";
+      v.reason = "this tenant has used its grammar compile budget";
+    }
+    return v;
+  };
+  compiler_->set_compile_gate(gate);
+  auto c = client();
+  const char* constraint = "\"structured_outputs\":{\"regex\":\"(yes|no)\"}";
+  for (const char* path : {"/v1/chat/completions", "/v1/completions"}) {
+    const bool chat_route = std::string(path) == "/v1/chat/completions";
+    auto r = c.Post(path, chat_route ? chat(constraint) : completion(constraint), "application/json");
+    ASSERT_TRUE(r != nullptr);
+    EXPECT_EQ(r->status, 429) << r->body;
+    ASSERT_TRUE(r->has_header("Retry-After"));
+    EXPECT_EQ(r->get_header_value("Retry-After"), "4") << "3,500 ms, rounded up to seconds";
+    const auto err = nlohmann::json::parse(r->body)["error"];
+    EXPECT_EQ(err["type"], "rate_limit_error");
+    EXPECT_EQ(err["code"], "tenant_compile_budget");
+    EXPECT_EQ(err["retry_after_ms"], 3500);
+    EXPECT_EQ(err["message"], "this tenant has used its grammar compile budget");
+    // No deadline stated: the wait counts from the handler's entry. Until
+    // 2026-12-26 it counted from 0 and gave the machine's uptime.
+    EXPECT_LT(err["waited_ms"].get<uint64_t>(), 20000u) << r->body;
+  }
+  // A 429 has no failure slot of its own: it is counted as "unknown", not as a
+  // queue-full 503 (until 2026-12-26 it was).
+  EXPECT_EQ(terminals(TerminalSlot::kFailedUnknown), 2u);
+  EXPECT_EQ(terminals(TerminalSlot::kFailedQueueFull), 0u);
+  // A gate that names 503 is a queue-full refusal; one that names 500 is a 500.
+  // A retry time under 1 s is answered as 1 s: 0 would send the client back at once.
+  refuse_status = 503;
+  refuse_retry_ms = 0;
+  {
+    auto r = c.Post("/v1/chat/completions", chat(constraint), "application/json");
+    ASSERT_TRUE(r != nullptr);
+    EXPECT_EQ(r->status, 503) << r->body;
+    EXPECT_EQ(r->get_header_value("Retry-After"), "1");
+    EXPECT_EQ(nlohmann::json::parse(r->body)["error"]["retry_after_ms"], 1000);
+  }
+  refuse_status = 500;
+  refuse_retry_ms = 200;
+  {
+    auto r = c.Post("/v1/completions", completion(constraint), "application/json");
+    ASSERT_TRUE(r != nullptr);
+    EXPECT_EQ(r->status, 500) << r->body;
+    EXPECT_EQ(r->get_header_value("Retry-After"), "1");
+  }
+  EXPECT_EQ(terminals(TerminalSlot::kFailedQueueFull), 1u);
+  EXPECT_EQ(terminals(TerminalSlot::kFailed500), 1u);
+  EXPECT_EQ(terminals(TerminalSlot::kFailedUnknown), 2u);
+  auto m = c.Get("/metrics");
+  ASSERT_TRUE(m != nullptr);
+  for (const char* line : {"tnd_request_failures_total{error_code=\"unknown\",model_name=\"test-model\"} 2\n",
+                           "tnd_request_failures_total{error_code=\"503\",model_name=\"test-model\"} 1\n",
+                           "tnd_request_failures_total{error_code=\"500\",model_name=\"test-model\"} 1\n"})
+    EXPECT_NE(m->body.find(line), std::string::npos) << line << m->body;
+  EXPECT_EQ(steps(), 0u) << "a refused request must not reach the engine";
+  const auto st = compiler_->stats();
+  EXPECT_EQ(st.refused_by_gate, 4u);
+  EXPECT_EQ(st.lanes.short_admitted + st.lanes.long_admitted, 0u);
+  // The same request once the tenant is within budget.
+  over_budget.store(false);
+  auto ok = c.Post("/v1/chat/completions", chat("\"structured_outputs\":{\"regex\":\"(yes|no)\"}"), "application/json");
+  ASSERT_TRUE(ok != nullptr);
+  EXPECT_EQ(ok->status, 200) << ok->body;
+  compiler_->set_compile_gate(CompileGate{}); // before `over_budget` goes away
+}
+
+// Over HTTP: a costly pattern written in
+// a form only the schema parser accepts is a 400 on both endpoints, and so is
+// a constraint the estimate cannot read. Neither reaches the engine or the
+// long lane.
+TEST_F(StructuredOutputHttpTest, ACostlyPatternBehindALookaheadOrAFlagIsFourHundred) {
+  start_server(base_config(), true);
+  auto c = client();
+  std::string run;
+  for (int i = 0; i < 32; ++i) run += ".?";
+  struct Case { std::string constraint; const char* says; };
+  const std::vector<Case> cases = {
+      {"\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"s\",\"schema\":"
+       "{\"type\":\"string\",\"pattern\":\"^(?=a)" + run + "a$\"}}}", "items in a row that may each be empty"},
+      {"\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"s\",\"schema\":"
+       "{\"type\":\"string\",\"pattern\":\"(?i)^" + run + "a$\"}}}", "items in a row that may each be empty"},
+      {"\"structured_outputs\":{\"grammar\":\"root ::= Regex(\\\"(?i)" + run + "a\\\")\"}",
+       "items in a row that may each be empty"},
+      {"\"structured_outputs\":{\"grammar\":\"root ::= Regex(\\\"\\\\\\\\p{L}" + run + "a\\\")\"}",
+       "could not read it to estimate"}};
+  for (const Case& k : cases) {
+    for (const char* path : {"/v1/chat/completions", "/v1/completions"}) {
+      const bool chat_route = std::string(path) == "/v1/chat/completions";
+      auto r = c.Post(path, chat_route ? chat(k.constraint) : completion(k.constraint), "application/json");
+      ASSERT_TRUE(r != nullptr);
+      EXPECT_EQ(r->status, 400) << r->body;
+      EXPECT_EQ(error_type(r), "invalid_request_error");
+      EXPECT_NE(error_message(r).find(k.says), std::string::npos) << r->body;
+    }
+  }
+  EXPECT_EQ(steps(), 0u);
+  const auto st = compiler_->stats();
+  EXPECT_EQ(st.refused_run_cost, 6u);
+  EXPECT_EQ(st.refused_unreadable, 2u);
+  EXPECT_EQ(st.lanes.long_admitted, 0u);
+}
+
 // Review of PR #1052 (2026-11-28): a schema nested past kMaxSchemaJsonDepth,
 // and a body nested past kMaxRequestJsonDepth, are 400 on both endpoints; no
 // step runs, and the server serves the next request.
@@ -381,11 +760,28 @@ TEST_F(StructuredOutputHttpTest, AGrammarUnderSpeculativeDecodingIsFourHundredAn
   EXPECT_EQ(again->status, 400);
 }
 
+// A model whose logits are wider than its tokenizer (LM-head padding, as on the
+// Qwen checkpoints) serves a grammar: the host mask keeps the
+// tokenizer's width and the kernels never allow a column past it.
+TEST_F(StructuredOutputHttpTest, AModelWithPaddedLogitsServesAGrammar) {
+  ServeConfig cfg = base_config();
+  cfg.logits_width = kFixtureVocab + 271;  // 8 more mask words per row, as Qwen2.5
+  start_server(cfg);
+  auto c = client();
+  auto r = c.Post("/v1/chat/completions", chat(kJsonObject), "application/json");
+  ASSERT_TRUE(r != nullptr);
+  EXPECT_EQ(r->status, 200) << r->body;
+  std::lock_guard<std::mutex> lk(fwd_.mu);
+  ASSERT_FALSE(fwd_.steps.empty());
+  EXPECT_EQ(fwd_.steps[0].grammar_rows, 1);
+  EXPECT_FALSE(fwd_.steps[0].rows[0].mask_all_ones);
+}
+
 // The same server with speculation off serves a plain request after a refusal:
-// the refusal comes from a model whose logits are wider than its token mask.
+// the refusal comes from a model whose logits are narrower than its token mask.
 TEST_F(StructuredOutputHttpTest, AfterARefusalTheNextPlainRequestIsServed) {
   ServeConfig cfg = base_config();
-  cfg.logits_width = kFixtureVocab + 64;  // two more mask words per row than the host mask
+  cfg.logits_width = kFixtureVocab - 64;  // two fewer mask words per row than the host mask
   start_server(cfg);
   auto c = client();
   auto refused = c.Post("/v1/chat/completions", chat(kJsonObject), "application/json");
@@ -504,6 +900,96 @@ TEST(GrammarCompilerService, ASchemaNestedPastTheBoundIsRefusedWithoutTakingTheC
 // counted-repetition path; v0.2.0 expanded `maxLength` and took 10.5 s for
 // `maxLength: 256` on Qwen2.5's vocabulary, inside the one compile lock. Two
 // things are pinned: the length is still enforced, and the compile stays cheap.
+// The server refuses a `\x` escape with more than seven hex digits before XGrammar reads it, in a
+// regex, a grammar and a schema's `pattern`; a shorter escape and a choice with the same characters
+// still compile.
+TEST(GrammarCompilerService, AHexEscapeLongerThanSevenDigitsIsRefused) {
+  auto svc = GrammarCompilerService::from_vocab({"a", "A", "\\", "x", "4", "1", "<stop>"}, {6});
+  const auto spec = [](GrammarSpec::Kind kind, std::string text) {
+    GrammarSpec s;
+    s.kind = kind;
+    s.text = std::move(text);
+    return s;
+  };
+  const GrammarSpec refused[] = {
+      spec(GrammarSpec::Kind::kRegex, R"(a\x00000041)"),
+      spec(GrammarSpec::Kind::kRegex, R"([\xFFFFFFFFFFFFFFFFFFFF-z])"),
+      spec(GrammarSpec::Kind::kEbnf, R"(root ::= "a\x1234567890")"),
+      spec(GrammarSpec::Kind::kJsonSchema, R"({"type":"string","pattern":"^\\x00000041$"})"),
+      spec(GrammarSpec::Kind::kJsonSchema, R"({"type":"string","pattern":"^\u005cx00000041$"})"),
+      spec(GrammarSpec::Kind::kJsonSchema,
+           R"({"type":"object","properties":{"k":{"type":"array","items":{"type":"string","pattern":"\\xAAAAAAAAA"}}},"required":["k"]})"),
+      // JSON can write the `x`, or a letter of the keyword, as a \u escape: the check reads the
+      // decoded strings, not the request text.
+      spec(GrammarSpec::Kind::kJsonSchema, R"({"type":"string","pattern":"\\\u0078123456789"})"),
+      spec(GrammarSpec::Kind::kJsonSchema, R"({"type":"string","p\u0061ttern":"\u005C\u0078123456789"})"),
+      spec(GrammarSpec::Kind::kJsonSchema,
+           R"({"type":"object","p\u0061tternProperties":{"\\\u0078123456789":{"type":"string"}}})"),
+  };
+  for (const GrammarSpec &s : refused) {
+    try {
+      (void)svc->compile(s, 0);
+      ADD_FAILURE() << "compiled: " << s.text;
+    } catch (const GrammarCompileError &e) {
+      EXPECT_NE(std::string(e.what()).find("more than 7 hex digits"), std::string::npos) << e.what();
+    }
+  }
+  // Seven digits or fewer, an escaped backslash before `x`, and a schema string that is not a
+  // pattern: none is refused for its escape.
+  const GrammarSpec accepted[] = {
+      spec(GrammarSpec::Kind::kRegex, R"(\x41\x0000041)"),
+      spec(GrammarSpec::Kind::kRegex, R"(\\x41414141)"),
+      spec(GrammarSpec::Kind::kEbnf, R"(root ::= "\x41" [\x61-\x7a])"),
+      spec(GrammarSpec::Kind::kJsonSchema, R"({"type":"string","pattern":"^\\x41$"})"),
+      spec(GrammarSpec::Kind::kJsonSchema, R"({"type":"string","pattern":"^\\\u007841$"})"),
+      spec(GrammarSpec::Kind::kJsonSchema, R"({"type":"string","enum":["\\x0000000041"]})"),
+      spec(GrammarSpec::Kind::kChoice, R"(["\\x0000000041","a"])"),
+  };
+  for (const GrammarSpec &s : accepted) EXPECT_NE(svc->compile(s, 0), nullptr) << s.text;
+}
+
+// No code point is above 10FFFF, so a `\U` escape above it is refused.
+TEST(GrammarCompilerService, ACapitalUEscapeAboveTheLastCodePointIsRefused) {
+  auto svc = GrammarCompilerService::from_vocab({"a", "A", "\\", "x", "U", "4", "1", "<stop>"}, {7});
+  const auto spec = [](GrammarSpec::Kind kind, std::string text) {
+    GrammarSpec s;
+    s.kind = kind;
+    s.text = std::move(text);
+    return s;
+  };
+  const GrammarSpec refused[] = {
+      spec(GrammarSpec::Kind::kRegex, R"(\U80000000)"),
+      spec(GrammarSpec::Kind::kRegex, R"(a[\UFFFFFFFF-z])"),
+      spec(GrammarSpec::Kind::kRegex, R"(\U00110000)"),
+      spec(GrammarSpec::Kind::kEbnf, R"(root ::= "a\U80000000")"),
+      spec(GrammarSpec::Kind::kEbnf, R"(root ::= [a-\Uf0000000])"),
+      spec(GrammarSpec::Kind::kJsonSchema, R"({"type":"string","pattern":"^\\U80000000$"})"),
+      spec(GrammarSpec::Kind::kJsonSchema, R"({"type":"string","pattern":"\u005c\u005580000000"})"),
+      spec(GrammarSpec::Kind::kJsonSchema,
+           R"({"type":"object","patternProperties":{"\\U90000000":{"type":"string"}}})"),
+      spec(GrammarSpec::Kind::kJsonSchema,
+           R"({"type":"object","propertyNames":{"pattern":"\\UABCDEF01"}})"),
+  };
+  for (const GrammarSpec &s : refused) {
+    try {
+      (void)svc->compile(s, 0);
+      ADD_FAILURE() << "compiled: " << s.text;
+    } catch (const GrammarCompileError &e) {
+      EXPECT_NE(std::string(e.what()).find("above 10FFFF"), std::string::npos) << e.what();
+    }
+  }
+  // A real code point, an escaped backslash before `U`, and a schema string that is not a pattern.
+  const GrammarSpec accepted[] = {
+      spec(GrammarSpec::Kind::kRegex, R"(\U00000041\U0010FFFF)"),
+      spec(GrammarSpec::Kind::kRegex, R"(\\U80000000)"),
+      spec(GrammarSpec::Kind::kEbnf, R"(root ::= "\U00000041" [\U00000061-\U0001F600])"),
+      spec(GrammarSpec::Kind::kJsonSchema, R"({"type":"string","pattern":"^\\U00000041$"})"),
+      spec(GrammarSpec::Kind::kJsonSchema, R"({"type":"string","enum":["\\U80000000"]})"),
+      spec(GrammarSpec::Kind::kChoice, R"(["\\U80000000","a"])"),
+  };
+  for (const GrammarSpec &s : accepted) EXPECT_NE(svc->compile(s, 0), nullptr) << s.text;
+}
+
 TEST(GrammarCompilerService, ABoundedStringIsEnforcedAndCompilesFast) {
   // 0 = '"', 1 = 'a', 2 = the stop token.
   auto tiny = GrammarCompilerService::from_vocab({"\"", "a", "<stop>"}, {2});
@@ -986,7 +1472,13 @@ TEST(GrammarCompilerService, ACompileRunsWhileAnotherHoldsASlot) {
   }
   {
     auto all = svc->hold_compile_slots_for_test();
-    EXPECT_THROW(svc->compile(spec, now_ns() + 30 * ms), GrammarCompileTimeout);
+    // A constraint not compiled yet waits for a slot. (`spec` was compiled
+    // above: it is answered from the service's table and takes no slot.)
+    GrammarSpec fresh;
+    fresh.kind = GrammarSpec::Kind::kRegex;
+    fresh.text = "a";
+    EXPECT_THROW(svc->compile(fresh, now_ns() + 30 * ms), GrammarCompileTimeout);
+    EXPECT_NE(svc->compile(spec, now_ns() + 30 * ms), nullptr);
   }
   EXPECT_NE(svc->compile(spec, 0), nullptr);
 
@@ -1068,4 +1560,209 @@ TEST(GrammarCompilerService, AGrammarRowNeverAllowsABitPastTheVocabulary) {
   EXPECT_GT(allowed, kFixtureVocab / 2) << "the grammar must be on the mostly-allowed path";
   const uint32_t past = ~((uint32_t{1} << (kFixtureVocab % 32)) - 1u);
   EXPECT_EQ(row[kMaskWords - 1] & past, 0u);
+}
+
+// ---------------------------------------------------------------------------
+// THE LATE TOKEN MASK ON THE ASYNC LOOP (AsyncForwardFns::apply_mask).
+//
+// The async loop schedules step k+1 before it folds step k, and the fold is
+// what advances a grammar. With apply_mask, a greedy grammar row runs in step
+// k+1 anyway: it is launched with an all-ones mask, listed in
+// mask_deferred_rows, and its real mask arrives through apply_mask after step k
+// is folded. Without apply_mask the row waits one step, as before.
+//
+// The stub forward samples the lowest token the row's mask allows, as a masked
+// greedy sampler does. A deferred row's token is picked only in apply_mask,
+// under the mask it delivers. The vocabulary is a=0, b=1, c=2, <stop>=3 and the
+// grammar is the regex "abcab": a mask one token old would offer "a" twice.
+// ---------------------------------------------------------------------------
+namespace {
+
+struct LateMaskRun {
+  std::string grammar_text, plain_text, grammar_reason, plain_reason;
+  int launches = 0;
+  std::vector<int> grammar_launches;   // launch index of each step with the grammar row
+  int grammar_rows_in_flight = 0;      // grammar rows launched ahead of their token
+  int deferred_rows = 0;               // rows launched with a deferred mask
+  int deferred_not_all_ones = 0;       // ... whose launched mask forbids a token
+  int bad_grammar_row_counts = 0;      // num_grammar_rows counted a deferred row
+  int apply_calls = 0;
+  int order_errors = 0;                // apply_mask out of its place in the call order
+  int rows_not_named = 0;              // a deferred row apply_mask did not name
+  int named_after_finish = 0;          // rows of a request that finished in the fold
+  int finished_masks_not_all_ones = 0; // ... whose delivered mask forbids a token
+};
+
+LateMaskRun run_late_mask_workload(bool with_apply_mask) {
+  const std::vector<std::string> vocab = {"a", "b", "c", "<stop>"};
+  auto compiler = GrammarCompilerService::from_vocab(vocab, {3});
+  GrammarSpec spec;
+  spec.kind = GrammarSpec::Kind::kRegex;
+  spec.text = "abcab";
+
+  LateMaskRun out;
+  uint64_t grammar_id = 0;
+  std::shared_ptr<CollectingSink> constrained = std::make_shared<CollectingSink>();
+  auto lowest = [](uint32_t mask) {
+    int32_t t = 0;
+    while (t < 3 && !(mask & (1u << t))) ++t;
+    return t;
+  };
+  struct Launched {
+    std::vector<uint64_t> rid;
+    std::vector<int32_t> tok;
+    std::vector<uint8_t> fin;
+    std::vector<int32_t> deferred;  // rows whose token waits for apply_mask
+  };
+  std::map<int32_t, Launched> pending;
+  int32_t mask_due_slot = -1;  // a launched step whose deferred masks are due
+
+  ForwardSampleFn unused = [](const tnd::BatchAssembler::AssembledBatch&,
+      const ServerSamplingParams&, const std::vector<std::vector<int32_t>>*,
+      const RowSampling*, uint64_t*, int32_t*, bool*, int32_t*, int32_t*, int32_t*) -> int32_t {
+    ADD_FAILURE() << "the async loop never calls the synchronous forward";
+    return 0;
+  };
+  DecodeFn decode = [&vocab](const std::vector<int32_t>& ids) {
+    std::string s;
+    for (int32_t id : ids) if (id >= 0 && id < 3) s += vocab[id];
+    return s;
+  };
+  ServeConfig cfg;
+  cfg.num_blocks = 64; cfg.max_num_seqs = 4; cfg.max_num_tokens = 64;
+  cfg.vocab_size = 4; cfg.logits_width = 4;
+  ServeLoop loop(cfg, unused, decode);
+  loop.open_for_test();
+
+  AsyncForwardFns fns;
+  fns.launch = [&](const tnd::BatchAssembler::AssembledBatch& b,
+                   const ServerSamplingParams&, const RowSampling*, int32_t slot) {
+    if (mask_due_slot >= 0) ++out.order_errors;  // launched before the masks went out
+    Launched p;
+    std::vector<uint8_t> is_deferred(b.num_reqs, 0);
+    for (int k = 0; k < b.num_mask_deferred_rows; ++k) {
+      is_deferred[b.mask_deferred_rows[k]] = 1;
+      p.deferred.push_back(b.mask_deferred_rows[k]);
+    }
+    int grammar_rows = 0;
+    for (int i = 0; i < b.num_reqs; ++i) {
+      const uint32_t mask = b.logit_bitmasks[i];  // 4 tokens: one word per row
+      p.rid.push_back(b.req_ids[i]);
+      p.tok.push_back(lowest(mask));
+      p.fin.push_back(p.tok.back() == 3);
+      if (b.req_ids[i] == grammar_id) {
+        if (out.grammar_launches.empty() || out.grammar_launches.back() != out.launches)
+          out.grammar_launches.push_back(out.launches);
+        if (b.row_token_in_flight[i]) ++out.grammar_rows_in_flight;
+      }
+      if (is_deferred[i]) {
+        ++out.deferred_rows;
+        if (mask != 0xFFFFFFFFu) ++out.deferred_not_all_ones;
+      } else if (b.req_ids[i] == grammar_id) {
+        ++grammar_rows;
+      }
+    }
+    if (b.num_grammar_rows != grammar_rows) ++out.bad_grammar_row_counts;
+    if (!p.deferred.empty()) mask_due_slot = slot;
+    ++out.launches;
+    pending[slot] = std::move(p);
+  };
+  fns.collect = [&](int32_t slot, uint64_t* rid, int32_t* tok, bool* fin) -> int32_t {
+    if (mask_due_slot == slot) ++out.order_errors;  // collected before its masks came
+    Launched p = std::move(pending.at(slot));
+    pending.erase(slot);
+    for (size_t i = 0; i < p.rid.size(); ++i) {
+      rid[i] = p.rid[i]; tok[i] = p.tok[i]; fin[i] = p.fin[i] != 0;
+    }
+    return static_cast<int32_t>(p.rid.size());
+  };
+  if (with_apply_mask) {
+    fns.apply_mask = [&](int32_t slot, const int32_t* rows, const uint32_t* masks,
+                         int32_t n, int32_t words) {
+      ++out.apply_calls;
+      // Once per launched step with deferred rows, after the step before it was collected.
+      if (slot != mask_due_slot || pending.count(slot ^ 1) != 0) ++out.order_errors;
+      mask_due_slot = -1;
+      EXPECT_EQ(words, 1);
+      Launched& p = pending.at(slot);
+      std::vector<int32_t> named(rows, rows + n);
+      for (int32_t r : p.deferred)
+        if (std::find(named.begin(), named.end(), r) == named.end()) ++out.rows_not_named;
+      for (int32_t k = 0; k < n; ++k) {
+        const int32_t r = rows[k];
+        p.tok[r] = lowest(masks[k]);
+        p.fin[r] = p.tok[r] == 3;
+        if (p.rid[r] == grammar_id && constrained->done) {
+          ++out.named_after_finish;
+          if (masks[k] != 0xFFFFFFFFu) ++out.finished_masks_not_all_ones;
+        }
+      }
+    };
+  }
+  EXPECT_TRUE(loop.set_async_forward(std::move(fns)));
+
+  auto plain = std::make_shared<CollectingSink>();
+  ServerSamplingParams sp;
+  sp.temperature = 0.0f;  // greedy: the forward can pick the row's token again
+  sp.max_new_tokens = 12;
+  loop.submit({1, 2, 0}, sp, {}, plain);
+  grammar_id = loop.submit({0, 1, 2}, sp, {}, constrained, 0, {}, compiler->compile(spec)).id;
+  loop.run_until_drained_for_test(/*max_steps=*/200);
+
+  for (auto& d : plain->deltas) out.plain_text += d;
+  for (auto& d : constrained->deltas) out.grammar_text += d;
+  out.plain_reason = plain->finish_reason;
+  out.grammar_reason = constrained->finish_reason;
+  EXPECT_EQ(mask_due_slot, -1) << "a launched step never received its deferred masks";
+  return out;
+}
+
+void expect_late_mask_text(const LateMaskRun& r) {
+  // Every token was chosen under the mask of its own position.
+  EXPECT_EQ(r.grammar_text, "abcab");
+  EXPECT_EQ(r.grammar_reason, "stop");
+  EXPECT_EQ(r.plain_text, std::string(12, 'a'));
+  EXPECT_EQ(r.plain_reason, "length");
+  EXPECT_EQ(r.order_errors, 0);
+  EXPECT_EQ(r.bad_grammar_row_counts, 0) << "num_grammar_rows must not count a deferred row";
+}
+
+} // namespace
+
+// (a) With apply_mask the grammar row is in every step from its first decode to
+// its last, launched ahead of its token, and its mask arrives after the fold.
+// On the old hold the row skips every second step: grammar_rows_in_flight is 0
+// and the launches with the row have gaps.
+TEST(ServeLoopGrammar, WithALateMaskAGrammarRowRunsInEveryDecodeStep) {
+  const LateMaskRun r = run_late_mask_workload(/*with_apply_mask=*/true);
+  expect_late_mask_text(r);
+  ASSERT_GE(r.grammar_launches.size(), 6u);  // 5 letters and the stop token
+  const int span = r.grammar_launches.back() - r.grammar_launches.front() + 1;
+  EXPECT_EQ(span, static_cast<int>(r.grammar_launches.size())) << "the grammar row skipped a step";
+  EXPECT_GE(r.grammar_rows_in_flight, 5);
+  EXPECT_EQ(r.deferred_rows, r.grammar_rows_in_flight);
+  EXPECT_EQ(r.deferred_not_all_ones, 0) << "a deferred row is launched with all ones";
+  EXPECT_EQ(r.apply_calls, r.deferred_rows);  // one grammar row: one call per step that defers
+  EXPECT_EQ(r.rows_not_named, 0);
+}
+
+// (b) Without apply_mask nothing is deferred: the grammar row waits for its
+// token, as before.
+TEST(ServeLoopGrammar, WithoutALateMaskAGrammarRowWaitsForItsToken) {
+  const LateMaskRun r = run_late_mask_workload(/*with_apply_mask=*/false);
+  expect_late_mask_text(r);
+  EXPECT_EQ(r.grammar_rows_in_flight, 0);
+  EXPECT_EQ(r.deferred_rows, 0);
+  EXPECT_EQ(r.apply_calls, 0);
+}
+
+// (c) The stop token is folded between the launch of the step that carries the
+// request's next row and that step's apply_mask. The finished request's row is
+// still named, with an all-ones mask (its grammar is gone), and its token is
+// dropped: the text ends at the stop token.
+TEST(ServeLoopGrammar, ARowWhoseRequestFinishedInTheFoldIsNamedWithAllOnes) {
+  const LateMaskRun r = run_late_mask_workload(/*with_apply_mask=*/true);
+  expect_late_mask_text(r);
+  EXPECT_GE(r.named_after_finish, 1);
+  EXPECT_EQ(r.finished_masks_not_all_ones, 0);
 }

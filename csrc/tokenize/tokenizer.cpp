@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -81,7 +82,8 @@ std::string sanitize_tokenizer_blob(const std::string &blob) {
     if (parsed.contains("model") && parsed["model"].is_object()) {
       auto &model = parsed["model"];
       erase_model_key_if_present(model, "ignore_merges", true);
-      erase_model_key_if_present(model, "byte_fallback", true);
+      // `byte_fallback` stays: 0.13.3 and later read it. It turns a character that is not in the vocabulary into its UTF-8
+      // bytes ("<0x0A>"). Without it a newline is <unk> on Llama 2, TinyLlama and Mistral vocabularies.
       erase_model_key_if_present(model, "dropout",
                                  model.contains("dropout") &&
                                      model["dropout"].is_null());
@@ -418,6 +420,22 @@ std::unique_ptr<Tokenizer> Tokenizer::from_pretrained(const std::string &path,
       if (auto it = cfg.find("chat_template");
           it != cfg.end() && it->is_string()) {
         tok->chat_template_ = it->get<std::string>();
+      } else if (it != cfg.end() && it->is_array()) {
+        // A list of {"name", "template"}. Hugging Face renders "tool_use" for
+        // a request with tools and "default" otherwise; other names ("rag")
+        // are used only when a caller asks for them, which no request can.
+        for (const auto &named : *it) {
+          if (!named.is_object())
+            continue;
+          auto name = named.find("name");
+          auto text = named.find("template");
+          if (name == named.end() || text == named.end() || !text->is_string())
+            continue;
+          if (*name == "default")
+            tok->chat_template_ = text->get<std::string>();
+          else if (*name == "tool_use")
+            tok->tool_use_chat_template_ = text->get<std::string>();
+        }
       }
 
       if (auto it = cfg.find("add_bos_token");
@@ -427,19 +445,22 @@ std::unique_ptr<Tokenizer> Tokenizer::from_pretrained(const std::string &path,
       }
 
       // Resolve bos/eos token strings to ids: only accept the id when the
-      // token string encodes to exactly one token, else leave nullopt.
-      auto resolve = [&](const char *key) -> std::optional<int32_t> {
+      // token string encodes to exactly one token, else leave nullopt. *text
+      // keeps the string of an accepted id, for the chat template.
+      auto resolve = [&](const char *key,
+                         std::string *text) -> std::optional<int32_t> {
         std::string s = extract_token_string(cfg, key);
         if (s.empty())
           return std::nullopt;
         std::vector<int32_t> ids = tok->decode_slot().inner->Encode(s);
-        if (ids.size() == 1)
-          return ids[0];
-        return std::nullopt;
+        if (ids.size() != 1)
+          return std::nullopt;
+        *text = std::move(s);
+        return ids[0];
       };
 
-      tok->bos_token_id_ = resolve("bos_token");
-      if (auto eos = resolve("eos_token"); eos.has_value()) {
+      tok->bos_token_id_ = resolve("bos_token", &tok->bos_token_);
+      if (auto eos = resolve("eos_token", &tok->eos_token_); eos.has_value()) {
         tok->eos_token_id_ = eos;
       }
     } catch (...) {
@@ -459,13 +480,19 @@ std::unique_ptr<Tokenizer> Tokenizer::from_pretrained(const std::string &path,
   // transformers loads this file over the config field, so the file wins here
   // too. Without it the server fell back to joining message contents: on
   // 2026-11-20 "What is 17*23?" reached gpt-oss as 7 prompt tokens, not 74.
-  std::ifstream tmpl_ifs(path + "/chat_template.jinja");
-  if (tmpl_ifs.is_open()) {
-    std::stringstream tmpl_buf;
-    tmpl_buf << tmpl_ifs.rdbuf();
-    if (!tmpl_buf.str().empty()) {
-      tok->chat_template_ = tmpl_buf.str();
-    }
+  // The same layout keeps the "tool_use" template in a folder beside it; a
+  // checkpoint with the first file has nothing left to take from the list.
+  auto read_text = [&path](const char *name) {
+    std::ifstream ifs(path + name);
+    std::stringstream buf;
+    if (ifs.is_open())
+      buf << ifs.rdbuf();
+    return buf.str();
+  };
+  if (std::string text = read_text("/chat_template.jinja"); !text.empty()) {
+    tok->chat_template_ = std::move(text);
+    tok->tool_use_chat_template_ =
+        read_text("/additional_chat_templates/tool_use.jinja");
   }
 
   try {
@@ -540,7 +567,66 @@ Tokenizer::Slot &Tokenizer::lock_encode_slot(std::unique_lock<std::mutex> &lk) {
   return s;
 }
 
+namespace {
+
+// The index of the first byte of `s` that is not well-formed UTF-8, or npos. The
+// rules are Rust's `str::from_utf8`: no overlong forms, no surrogates, nothing
+// above U+10FFFF. ASCII is skipped eight bytes at a time.
+size_t first_invalid_utf8(const std::string &s) {
+  const auto *p = reinterpret_cast<const unsigned char *>(s.data());
+  const size_t n = s.size();
+  size_t i = 0;
+  while (i < n) {
+    if (p[i] < 0x80) {
+      while (i + 8 <= n) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        if (w & 0x8080808080808080ull)
+          break;
+        i += 8;
+      }
+      while (i < n && p[i] < 0x80)
+        ++i;
+      continue;
+    }
+    const unsigned char c = p[i];
+    size_t more;                          // continuation bytes after the lead
+    unsigned char lo = 0x80, hi = 0xBF;   // the range of the first of them
+    if (c >= 0xC2 && c <= 0xDF) {
+      more = 1;
+    } else if (c >= 0xE0 && c <= 0xEF) {
+      more = 2;
+      if (c == 0xE0) lo = 0xA0;           // no overlong 3-byte form
+      if (c == 0xED) hi = 0x9F;           // no surrogate
+    } else if (c >= 0xF0 && c <= 0xF4) {
+      more = 3;
+      if (c == 0xF0) lo = 0x90;           // no overlong 4-byte form
+      if (c == 0xF4) hi = 0x8F;           // nothing above U+10FFFF
+    } else {
+      return i;                           // a continuation byte, 0xC0, 0xC1 or 0xF5..0xFF
+    }
+    if (n - i <= more || p[i + 1] < lo || p[i + 1] > hi)
+      return i;
+    for (size_t k = 2; k <= more; ++k)
+      if ((p[i + k] & 0xC0) != 0x80)
+        return i;
+    i += more + 1;
+  }
+  return std::string::npos;
+}
+
+} // namespace
+
 std::vector<int32_t> Tokenizer::encode(const std::string &text) {
+  // The tokenizers library takes the bytes as a Rust `str`, which must be UTF-8.
+  // A request body is UTF-8 once nlohmann/json has parsed it, but a chat template
+  // can cut a character in half: minja slices and indexes strings by byte. Refuse
+  // here, with an exception the handler turns into an error reply (tests/fuzz).
+  if (const size_t bad = first_invalid_utf8(text); bad != std::string::npos)
+    throw std::invalid_argument(
+        "the text to tokenize is not valid UTF-8 (byte " + std::to_string(bad) +
+        " of " + std::to_string(text.size()) +
+        "); a chat template that slices a string by bytes can cut a character in half");
   // The HTTP front end calls encode() from many worker threads concurrently;
   // each call holds one slot's mutex for its whole Encode (see tokenizer.h).
   std::unique_lock<std::mutex> lk;

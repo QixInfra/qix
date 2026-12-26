@@ -14,7 +14,7 @@
      ``.tolist()`` syncs on the host-rows path.
    - Preserves refusal for unsupported cases: missing/unplanned prefill runner,
      FP8 KV cache, ``num_verify <= 0``, and verify rows outside the prefill segment.
-3. ``gpt_oss.py`` (``TndGptOssForCausalLM``)
+3. ``gpt_oss.py`` (``TndGptOssForCausalLM``):
    - Full-KV verify matches sequential decode logits across sliding-window + full layers.
    - Window-ring verify refuses ``max_step_tokens < 1 + K_max`` loudly.
    - ``configure_spec_window_ring(K_max)`` sizes ``max_step_tokens >= 1 + K_max`` so
@@ -548,7 +548,7 @@ def _init_gpt_oss_model(cfg, seed=33):
     return model
 
 
-def test_gpt_oss_t8n_1735_full_kv_and_window_ring_verify():
+def test_gpt_oss_full_kv_and_window_ring_verify():
     page = 2
     window = 4
     k_max = 3  # 1 confirmed + 3 drafts = 4 tokens per verify row

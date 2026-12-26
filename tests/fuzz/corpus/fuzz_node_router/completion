@@ -1,0 +1,3 @@
+{"model": "m", "prompt": "Once upon a time", "max_tokens": 8, "stream": false, "stop": "\n", "logprobs": 2}
+---FUZZ---
+http://127.0.0.1:8001/

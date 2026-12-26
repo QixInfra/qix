@@ -419,6 +419,23 @@ class PrefillCUDAGraphRunner:
                 "no prefill graphs available."
             )
 
+    def detach_pool(self) -> None:
+        """Drop this runner's references to the KV cache it was built on and to that cache's
+        FlashInfer prefill runner (the template). `GenerationModelRunner._measure_memory` keeps
+        the probe's runner alive past the probe and calls this before
+        `_release_kv`, so the probe's pool and the attention runners on it are freed there.
+
+        Without it the kept runner kept the whole probe cache alive until the served
+        captures: 0.91 GiB on one RTX 5070 with Qwen3-4B (2026-12-20, the 1.00 GiB a start
+        from the cache entry then held back, less the 0.09 GiB the probe left). The served
+        workspaces were built beside it, outside the price of the captures, and the served
+        prefill graph runner ran out of memory (110 MiB free). The bisection of 2026-12-07
+        (1x B200) served with the per-bucket runners (``_fi_prefill_runners``)
+        kept and the probe cache freed; those runners stay. A detached runner is never
+        replayed or captured again."""
+        self.kv_cache = None
+        self._fi_prefill_template = None
+
     def footprint(self) -> tuple[int, int]:
         """(reserved, allocated) bytes this runner holds on the GPU: its private graph pool's
         segments, its shared FlashInfer workspace and its static input block. `GenerationModelRunner.

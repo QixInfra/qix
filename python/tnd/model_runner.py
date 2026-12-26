@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import types
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import torch
@@ -74,10 +74,12 @@ from tnd.cuda_graph import (
     _cuda_graph_buffers_available,
     convoy_attached,
     decode_graph_buckets,
+    greedy_pick,
 )
 from tnd.kv_cache import MLAPagedKVCache
 from tnd.model_runner_base import BaseModelRunner
 from tnd.sampler import RowSampling, Sampler, SamplingParams
+from tnd.sampler import PENALTY_ROW_KEYS, penalty_step, seed_from_batch
 from tnd.step_profile import STEP_PROFILE, prompt_shape, step_kind
 from tnd.sync_trace import STEP_CPROFILE, SYNC_TRACE
 from tnd import step_hooks as _step_hooks
@@ -114,6 +116,18 @@ logger = logging.getLogger(__name__)
 _NO_MISSED_ROWS: frozenset = frozenset()   # `_copy_state_checkpoints`: no restore missed
 
 
+def _weak(obj):
+    """A weak reference to ``obj``, or None when there is no object or it takes none. The
+    memory probe uses it to see whether `_release_kv` really freed the probe's KV cache."""
+    import weakref
+    if obj is None:
+        return None
+    try:
+        return weakref.ref(obj)
+    except TypeError:
+        return None
+
+
 def _grammar_active(batch, sampling_params) -> bool:
     """True when some row of this step has a grammar mask.
 
@@ -125,6 +139,27 @@ def _grammar_active(batch, sampling_params) -> bool:
     if rows is not None:
         return int(rows) > 0
     return grammar_requested(sampling_params)
+
+
+def _prompt_mask_refusal(prefill_sub, sampling_params) -> str | None:
+    """Why the prompt graph cannot serve these prompt rows because of a grammar, or None.
+
+    The graph picks its token without a mask. A grammar row still replays it: the graph leaves
+    its logits behind, and `_sample_pf_graph_logits` masks them and picks again outside the
+    graph. That needs the rows' masks and the mask kernel; without either the rows run eager."""
+    if not _grammar_active(prefill_sub, sampling_params):
+        return None
+    if prefill_sub.get("logit_bitmasks") is None or not _cops.available("apply_grammar_penalty"):
+        return "grammar"
+    return None
+
+
+def _host_to_device(a: np.ndarray, dev: torch.device) -> torch.Tensor:
+    """``a`` on ``dev`` without a host wait. ``pin_memory`` copies the caller's array into a
+    cached pinned block that PyTorch keeps until the copy has run, so the caller may reuse
+    ``a`` at once. On a CPU device it is a plain copy."""
+    t = torch.from_numpy(a)
+    return t.pin_memory().to(dev, non_blocking=True) if dev.type == "cuda" else t.clone()
 
 
 def seed_inputs(batch, sampling_params):
@@ -449,15 +484,16 @@ def decode_graph_cohort(sampling_params, output_token_ids):
 
     - At temperature 0 the sampler takes the argmax. top_p, top_k and min_p
       cannot change it, so they do not block the greedy graph.
-    - Penalties (rep/freq/pres) need each row's output history, which a
-      static graph cannot hold, so an applied penalty forces eager (A1). The
-      sampler applies them only when ``output_token_ids`` is given. tnd_serve
-      never gives it (forward_bridge.cpp passes None until history is threaded
-      through the C++ server), so there a penalty is a no-op on both paths
-      and must not force eager. Qwen2.5's generation_config.json
-      (repetition_penalty=1.05, top_p=0.8, top_k=20, applied by
-      ``--generation-config auto``) made every greedy decode step eager:
-      c1 ITL 17.1 ms against 7.5 ms graphed, H100, deb 4.8.1.run1032.
+    - A host penalty history (``output_token_ids``, the in-process engine)
+      cannot live in a static graph, so it forces eager (A1). The served path
+      never passes one: its penalties travel per row in the batch dict
+      (``tnd.sampler`` ``PenaltyState``) and ``sampling_params`` carries
+      neutral penalties, so a served step keeps its graph. A penalised served
+      step replays the same graph and picks its tokens again from the graph's
+      logits after applying the penalties (``_forward_impl``,
+      ``CUDAGraphRunner.repick``). In an earlier version a served
+      penalty forced eager: Qwen2.5's generation_config.json made every greedy decode step
+      eager, c1 ITL 17.1 ms against 7.5 ms graphed, H100, deb 4.8.1.run1032.
     """
     sp = sampling_params
     no_penalties = output_token_ids is None or not sp.penalties_active
@@ -485,7 +521,7 @@ ROW_SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p")
 # (the async loop under MTP, serve.async_spec_choice); A4 reads it.
 PER_ROW_BATCH_KEYS = (("seeds",) + ROW_SAMPLING_KEYS
                       + ("ignore_eos", "row_token_in_flight", "spec_slots",
-                         "row_shift_from_carry"))
+                         "row_shift_from_carry") + PENALTY_ROW_KEYS)
 
 
 #: The batch key `GenerationModelRunner.forward_launch` sets on an async verify
@@ -550,8 +586,8 @@ def check_in_flight_rows(rows, flat, slots, query_start_loc, num_reqs: int) -> N
     store at its request index (``slots``) and writes it into the step's token ids at its
     query start (``flat``), one `index_copy_` on the device. A bad index there is a
     device-side assert that poisons the CUDA context and kills the server, and the
-    traceback names a later CUDA call, not the copy (1x H200, Qwen3.6-35B-A3B
-    , `index_copy_: index out of bounds`). The arrays are on
+    traceback names a later CUDA call, not the copy (1x H200, Qwen3.6-35B-A3B,
+    `index_copy_(): index out of bounds`). The arrays are on
     the host already, so the check costs no device sync: a few compares over at most
     ``num_reqs`` values. ``rows`` are the batch rows of ``flat`` and ``slots``."""
     qsl = np.asarray(query_start_loc).reshape(-1)
@@ -632,8 +668,9 @@ def mixed_graph_cohort(rows_cpu, num_reqs: int):
     captured argmax graph: top_p, top_k and min_p cannot change an argmax.
     Otherwise the step replays the per-row sampling graph, which reads each
     row's settings from static buffers, so new settings never force a
-    recapture. Penalties are not a case here: the serve path that produces
-    mixed steps never sends a penalty history.
+    recapture. Penalties are not a case here: the served path's penalties
+    travel per row (``tnd.sampler`` ``PenaltyState``) and are applied after the replay,
+    so they never choose a graph.
     """
     temp = np.asarray(rows_cpu["temperature"], dtype=np.float32)[:num_reqs]
     if bool((temp == 0.0).all()):
@@ -740,6 +777,118 @@ def _decode_sample_indices(batch: dict, nd: int, ndt: int):
     if ndt == nd:
         return np.arange(nd, dtype=np.int32)
     return np.asarray(batch["sample_indices"][:nd], dtype=np.int32)
+
+
+class FlatVerifyStep(NamedTuple):
+    """A served step as the flat-verify model runs it (`flat_verify_batch`). ``batch``: the
+    step with every decode row cut into one-token rows (the original batch when no row carries
+    drafts). ``first``: each original decode row's first flat row; ``lens``: its tokens
+    (``1 + drafts``); ``nd``/``n``: decode and total rows of the original batch."""
+
+    batch: dict
+    first: np.ndarray
+    lens: np.ndarray
+    nd: int
+    n: int
+    flat: bool
+
+
+def flat_verify_batch(batch: dict, sampling_params=None) -> FlatVerifyStep:
+    """Cut each decode row of ``1 + spec_k`` tokens into ``1 + spec_k`` one-token decode rows.
+
+    The token arrays (``token_ids``, ``positions``, ``slot_mapping``) stay as they are: a row's
+    tokens are already contiguous. Flat row ``t`` of a row at first position ``p`` gets a copy of
+    the row's block-table row and ``seq_len = p + t + 1``, so it attends exactly the KV a decode
+    step at position ``p + t`` attends (`LlamaAttention.forward` writes every token's K/V before
+    it attends). Prompt rows follow unchanged. The flat rows of a row with drafts sample
+    greedily (temperature 0): the accept rule compares the target argmax with each draft
+    (`speculative.verify_greedy`). Raises when a row with drafts sits outside the decode region
+    or a decode row's length is not ``1 + spec_k``."""
+    n = int(batch["num_reqs"])
+    nd = int(batch["num_decodes"])
+    qsl = np.asarray(batch["query_start_loc"][:n + 1]).astype(np.int64)
+    lens_all = np.diff(qsl)
+    spec_k = batch.get("spec_k")
+    k = np.zeros(n, dtype=np.int64) if spec_k is None else np.asarray(spec_k)[:n].astype(np.int64)
+    if (k[nd:] > 0).any():
+        raise RuntimeError("flat verify: a row with drafts sits in the prompt region; the "
+                           "assembler places verify rows in the decode region")
+    lens = lens_all[:nd]
+    if (lens != 1 + k[:nd]).any():
+        raise RuntimeError(f"flat verify: decode row lengths {lens.tolist()} are not 1 + spec_k "
+                           f"{k[:nd].tolist()}")
+    first = (np.cumsum(lens) - lens).astype(np.int64)
+    if not (k[:nd] > 0).any():
+        return FlatVerifyStep(batch, first, lens, nd, n, False)
+    M = int(lens.sum())
+    rep = np.repeat(np.arange(nd), lens)
+    row_idx = np.concatenate([rep, np.arange(nd, n)])
+    pos = np.asarray(batch["positions"]).astype(np.int64)
+    t_of = np.arange(M) - np.repeat(first, lens)
+    seq = np.asarray(batch["seq_lens"][:n]).astype(np.int64)
+    seq_f = np.concatenate([pos[qsl[:nd]][rep] + t_of + 1, seq[nd:]]).astype(np.int32)
+    fb = dict(batch)
+    for key in ("block_table", "req_ids", "req_indices", "req_slots", "logit_bitmasks"):
+        if batch.get(key) is not None:
+            fb[key] = np.asarray(batch[key])[:n][row_idx]
+    for key in PER_ROW_BATCH_KEYS:
+        if batch.get(key) is not None:
+            fb[key] = np.asarray(batch[key])[:n][row_idx]
+    greedy_rows = np.repeat(k[:nd] > 0, lens)
+    sp_t = float(getattr(sampling_params, "temperature", 0.0) or 0.0)
+    if batch.get("temperature") is not None or sp_t != 0.0:
+        defaults = {"temperature": sp_t,
+                    "top_p": float(getattr(sampling_params, "top_p", 1.0) or 1.0),
+                    "top_k": int(getattr(sampling_params, "top_k", -1) or -1),
+                    "min_p": float(getattr(sampling_params, "min_p", 0.0) or 0.0)}
+        for key, val in defaults.items():
+            if fb.get(key) is None:
+                fb[key] = np.full(M + n - nd, val,
+                                  dtype=np.int32 if key == "top_k" else np.float32)
+        temp = np.asarray(fb["temperature"], dtype=np.float32).copy()
+        temp[:M][greedy_rows] = 0.0
+        fb["temperature"] = temp
+        fb["sampling_uniform"] = 0
+    fb.update(
+        seq_lens=seq_f,
+        query_start_loc=np.concatenate([np.arange(M + 1), qsl[nd + 1:]]).astype(np.int32),
+        sample_indices=np.concatenate([np.arange(M), np.asarray(
+            batch["sample_indices"])[nd:n]]).astype(np.int32),
+        num_reqs=M + n - nd, num_decodes=M, num_decode_tokens=M, num_spec_rows=0,
+        spec_k=np.zeros(M + n - nd, dtype=np.int32), should_cascade=0, num_cascade_blocks=0)
+    fb.pop("is_spec_verify", None)
+    # The C++ graph plan was read for the unflattened rows: `_forward_impl` picks the bucket
+    # from these rows instead (`cuda_graph_ok`, the no-planner rule).
+    fb["flat_verify_rows"] = M
+    return FlatVerifyStep(fb, first, lens, nd, n, True)
+
+
+def flat_verify_outputs(step: FlatVerifyStep, out: dict) -> dict:
+    """The flat step's outputs back in the original rows: each row takes its first flat row's
+    token, and a row with drafts gets ``per_position_argmax`` (the greedy token of each of its
+    flat rows), the list `speculative.verify_greedy` reads."""
+    if not step.flat:
+        return out
+    M = int(step.lens.sum())
+    pick = np.concatenate([step.first, np.arange(M, M + step.n - step.nd)])
+    res = dict(out)
+    for key in ("req_ids", "req_indices", "tokens", "finished",
+                "logprob_token_ids", "logprobs", "logprob_ranks"):
+        v = res.get(key)
+        if v is None:
+            continue
+        if torch.is_tensor(v):
+            v = v.detach().cpu().numpy()
+        res[key] = np.asarray(v)[pick]
+    tok = out["tokens"]
+    tok = tok.detach().cpu().numpy() if torch.is_tensor(tok) else np.asarray(tok)
+    ppa = [None] * step.n
+    for i in range(step.nd):
+        if step.lens[i] > 1:
+            f = int(step.first[i])
+            ppa[i] = np.asarray(tok[f:f + int(step.lens[i])], dtype=np.int32)
+    res["per_position_argmax"] = ppa
+    return res
 
 
 def legacy_spec_view(batch: dict, handles_spec_verify: bool) -> dict:
@@ -1377,6 +1526,22 @@ def decode_graphs_skip_reason(model, graph_runner) -> str | None:
     return fn() if callable(fn) else None
 
 
+def sampling_graph_possible(model, graphs_enabled: bool, collective: bool) -> bool:
+    """Can a decode step capture a sampling graph lazily (`CUDAGraphRunner.run`, a
+    non-greedy cohort)? Not when graphs are off, the model refuses them
+    (``supports_cuda_graph`` False), the model records its own decode graphs
+    (`decode_graphs_skip_reason`: the sampler then runs outside any graph), or the forward
+    holds an EP/TP collective (the runner refuses a lazy capture there and samples
+    eagerly). `GenerationModelRunner._measure_sampler` reserves the graph's pool only when
+    this says yes."""
+    if not graphs_enabled or collective:
+        return False
+    if not getattr(model, "supports_cuda_graph", True):
+        return False
+    skip = getattr(model, "plain_decode_graphs_skip", None)
+    return not (callable(skip) and skip() is not None)
+
+
 def warm_decode_eager(graph_runner) -> int:
     """Run the decode warmup's forward once, eagerly, and record nothing. Returns its rows.
 
@@ -1465,7 +1630,18 @@ class GenerationModelRunner(BaseModelRunner):
         max_prefill_tokens: int | None = None,
         mtp_entry: str | None = None,
         mtp_requested: bool = False,
+        spec_verify_tokens: int = 0,
+        served_default_penalties: bool = False,
     ):
+        # Served penalties: True when the server's default penalties are active
+        # (every request that omits them is penalised). The start-up memory probe then
+        # allocates the PenaltyState tables at 2 x max_batch_size slots (the async loop's
+        # count, the upper bound: the loop is chosen after the load) and keeps a penalised
+        # sampling step at the row cap out of the KV pool (`_measure_sampler`,
+        # `_keep_penalised_step`). False: the first request that sends a penalty allocates the
+        # tables while the server runs, from memory the probe did not price.
+        self._served_default_penalties = bool(served_default_penalties)
+        self._penalised_step_bytes = 0  # that step's peak, once measured
         # Which entry built this runner and whether it asked for DeepSeek-V4 MTP (`tnd.serve`
         # passes "serve" and --mtp-speculative, `tnd.LLM` "llm" and mtp_speculative). Under
         # EP the ranks agree both at load and refuse MTP where it has no convoy road
@@ -1485,22 +1661,28 @@ class GenerationModelRunner(BaseModelRunner):
         # value (typically ``len(tokenizer)``) from LLM.__init__ to be safe.
         self._engine_vocab_size = engine_vocab_size
 
-        super().__init__(
-            model_name_or_path=model_name_or_path,
-            dtype=dtype, device=device,
-            num_gpu_blocks=num_gpu_blocks, block_size=block_size,
-            trust_remote_code=trust_remote_code,
-            revision=revision,
-            max_batch_size=max_batch_size,
-            max_blocks_per_seq=max_blocks_per_seq,
-            kv_cache_dtype=kv_cache_dtype,
-            max_num_batched_tokens=max_num_batched_tokens,
-            gpu_memory_utilization=gpu_memory_utilization,
-            quantization=quantization,
-            eos_token_ids=eos_token_ids,
-        )
+        # n-gram speculation (`--ngram-speculative --spec-tokens K`): a model with flat verify
+        # (Qwen3.5/3.6) allocates its tuple buffers with its request state, before the KV pool
+        # is sized and before any graph capture (`qwen3_x_moe.flat_verify_load`).
+        from tnd.models.qwen3_x_moe import flat_verify_load
+        with flat_verify_load(spec_verify_tokens):
+            super().__init__(
+                model_name_or_path=model_name_or_path,
+                dtype=dtype, device=device,
+                num_gpu_blocks=num_gpu_blocks, block_size=block_size,
+                trust_remote_code=trust_remote_code,
+                revision=revision,
+                max_batch_size=max_batch_size,
+                max_blocks_per_seq=max_blocks_per_seq,
+                kv_cache_dtype=kv_cache_dtype,
+                max_num_batched_tokens=max_num_batched_tokens,
+                gpu_memory_utilization=gpu_memory_utilization,
+                quantization=quantization,
+                eos_token_ids=eos_token_ids,
+            )
 
         self.sampler = Sampler()
+        self._bound_answer_ids()   # before any graph capture: the graphs bake it in
 
         # ---- DISTRIBUTED KV REGISTRATION (RDMA) ----------------------------
         # MUST run after the model load (super().__init__ built self.kv_cache)
@@ -1886,6 +2068,10 @@ class GenerationModelRunner(BaseModelRunner):
                     # row count from the engine's prompt-row cap (`max_prefill_seqs`, published
                     # by `tnd.serve`), else PROMPT_GRAPH_ROWS.
                     _pf_rows = int(os.environ.get("TND_MAX_PREFILL_SEQS", "0") or 0)
+                    if not probe:
+                        # what the served build left free for this runner's workspace
+                        # (a cold RTX 5070 start ran out here, 2026-12-20)
+                        log_gpu_memory("before prefill graph runner", self.device)
                     self._prefill_graph_runner = PrefillCUDAGraphRunner(
                         model=self.model,
                         kv_cache=self.kv_cache,
@@ -2122,7 +2308,7 @@ class GenerationModelRunner(BaseModelRunner):
             self._drop_probe_prefill_hold()
 
     def _drop_probe_prefill_hold(self) -> None:
-        """Free the probe's prefill graph runner that `_measure_memory` kept alive
+        """Free the probe's prefill graph runner that `_measure_memory` kept alive,
         once the served pool's graphs are captured and before the KV pool settles, so the
         settle sees its memory free."""
         if getattr(self, "_probe_prefill_hold", None) is None:
@@ -2156,7 +2342,8 @@ class GenerationModelRunner(BaseModelRunner):
         forward (DeepSeek-V4, V4.1)."""
         from tnd import memory_probe as mp
         from tnd.config import (compute_auto_num_gpu_blocks, default_gpu_memory_utilization,
-                                first_map_keeps_captures, start_pool_utilization)
+                                first_map_keeps_captures, start_pool_refusal,
+                                start_pool_utilization, util_share_starves_pool)
         from tnd.kv_growth import first_map_blocks, kv_growth_keeps_util_share
         t0 = time.perf_counter()
         dev = torch.device(self.device)
@@ -2229,12 +2416,20 @@ class GenerationModelRunner(BaseModelRunner):
         # compiles, so it is not measured. `growth`: how far the allocator's
         # cache grew over the measured steps (logged, not reserved:
         # `memory_probe.prefill_reserve`).
+        def outside() -> int:
+            """Device memory in use outside torch's allocator (the driver's: kernels, context)."""
+            return used() - int(torch.cuda.memory_reserved(dev))
+
+        # What the first forwards load outside torch's allocator: most of the serving kernels.
+        # Every start runs them, also one whose probe comes from the startup cache, and no
+        # graph is captured in between. `_measure_serve_step` adds what the warm-up loads.
+        outside0 = outside()
         step(min(bs, rows), 0)
         # the lanes' storage formats, decided before anything is measured: the
         # probe pool is rebuilt when a lane leaves the model dtype, so every
         # measurement below sees the layout that will serve
         self._decide_kv_lanes(lambda: step(rows, 0), lambda: step(min(bs, rows), 0))
-        used()
+        self._first_kernel_loads = max(0, outside() - outside0)
         # what the probe's later steps leave allocated is read from here (`held` below)
         held0 = torch.cuda.memory_allocated(dev)
         # whether a chunk that starts past position 0 runs on this model (the
@@ -2284,10 +2479,28 @@ class GenerationModelRunner(BaseModelRunner):
             # out of `held_at_pool`, so cached entries mean what they meant before.
             hold = self._prefill_graph_runner
             hold_res, hold_alloc = hold.footprint() if hold is not None else (0, 0)
+            # The kept runner must not keep the probe's KV cache alive: that cache, its
+            # pool and its FlashInfer runners' workspaces (0.91 GiB on one RTX 5070,
+            # Qwen3-4B, 2026-12-20) are what `u1 - u2` prices the served build at. Kept
+            # alive, they were left out of `setup`, the served build allocated them again
+            # beside the probe's, and the served prefill graph runner ran out of memory
+            # (`PrefillCUDAGraphRunner.detach_pool`).
+            probe_cache = _weak(self.kv_cache)
+            if hold is not None and hasattr(hold, "detach_pool"):
+                hold.detach_pool()
             self._release_kv()
             self._probe_prefill_hold = hold
             u2 = used()
-            setup = max(0, u1 - u2 - probe_bytes + hold_res)
+            pinned = probe_cache is not None and probe_cache() is not None
+            if pinned:
+                # Something still references the probe's cache, so its pool was not freed:
+                # do not subtract bytes that are still in use. The served workspaces are
+                # then still outside `setup`; the [TND-MEM] lines below name the gap.
+                logger.warning("memory probe: the probe's KV cache outlived `_release_kv` "
+                               "(still referenced); its %.2f GiB pool is not subtracted from "
+                               "the captures' price", probe_bytes / mp.GIB)
+            log_gpu_memory("after probe release", self.device)
+            setup = max(0, u1 - u2 - (0 if pinned else probe_bytes) + hold_res)
             # 3. context. The pool can never hold more than the memory free now beyond the
             # captures and the prompt-only reserve: the decode rows' shared-out context
             # (`memory_probe.mixed_step_shape`).
@@ -2320,18 +2533,69 @@ class GenerationModelRunner(BaseModelRunner):
         if extra:
             logger.info("startup cache: memory_probe: %.2f GiB the measured start held after its "
                         "probe is kept out of the pool", extra / mp.GIB)
-        # 4. the pool
+        # 4. sampling at the row cap. The steps above sample greedily, so no fp32
+        # sampling tensor is in `prefill`. The default request samples at temperature 1: the
+        # eager sampler and the sampling graph a decode step captures lazily each hold several
+        # [rows, vocab] fp32 tensors. Measured every start (one sampler call, not cached).
+        s_eager, s_graph = self._measure_sampler(int(self.max_batch_size), vocab)
+        sampling = mp.sampler_reserve(prefill, s_eager, s_graph)
+        if sampling:
+            logger.info("memory probe: sampling at the row cap (%d rows x %d vocab, default "
+                        "request): eager sampler peak %.2f GiB, sampling graph %.2f GiB; "
+                        "%.2f GiB kept free beyond the %.2f GiB prefill reserve",
+                        int(self.max_batch_size), vocab, s_eager / mp.GIB, s_graph / mp.GIB,
+                        sampling / mp.GIB, prefill / mp.GIB)
+        # 5. the pool
         free, total = torch.cuda.mem_get_info(dev)
         util = self.gpu_memory_utilization
         util = default_gpu_memory_utilization(total) if util is None else util
         keep_share, _ = kv_growth_keeps_util_share(
             types.SimpleNamespace(gpu_memory_utilization=self.gpu_memory_utilization))
+        # The default util is a share of the card kept for what start-up cannot measure.
+        # With the share not kept it only prices the first map, and on a small
+        # card it can price less than the floor (Qwen3-4B, 12 GB RTX 5070: -0.6 GiB). The
+        # floor was then mapped over the captures' memory and every decode graph failed.
+        # Such a start is priced at the whole card; one the whole card cannot hold stops,
+        # on the terms of the pre-load fit check.
+        reserve = setup + prefill + extra + sampling
+        block_bytes = self._kv_pool_bytes(1)
+        refusal = start_pool_refusal(
+            total_bytes=total, used_bytes=total - free, reserve_bytes=reserve,
+            per_block_bytes=block_bytes, block_size=bs, keeps_util_share=keep_share)
+        if refusal is not None:
+            from tnd.config import KVPoolStarved
+            self._release_kv()
+            raise KVPoolStarved(refusal)
+        starved = (not keep_share) and util_share_starves_pool(
+            total_bytes=total, used_bytes=total - free, reserve_bytes=reserve,
+            per_block_bytes=block_bytes, util=util)
         # A model with per-request state outside the KV blocks (`allocate_request_state`)
         # has that state in `used_bytes`, which the default util never priced: price the
         # start pool from free memory when `Grower` ignores util anyway.
         pool_util = start_pool_utilization(
             util, holds_request_state=callable(getattr(self.model, "allocate_request_state", None)),
-            keeps_util_share=keep_share)
+            keeps_util_share=keep_share, util_starves=starved)
+        # What the probe still holds now (its prefill graph runner, and the tensors
+        # its steps, captures and walk left), above the allocation before the probe. It is logged
+        # for a starved start: on the RTX 5070 and 5080 (2026-12-17) torch's allocation fell
+        # 1.22 and 1.13 GiB after the served captures, so that memory lived beside them while
+        # they ran. It is allocated now, so `used` and the pool already leave it out.
+        # The kept prefill graph runner is counted in `setup` already (`hold_res`), so it
+        # is taken out here.
+        probe_left = 0
+        if starved and pool_util != util:
+            _hold = getattr(self, "_probe_prefill_hold", None)
+            _hold_alloc = _hold.footprint()[1] if _hold is not None else 0
+            probe_left = max(0, int(torch.cuda.memory_allocated(dev)) - int(held0)
+                             - int(_hold_alloc))
+            logger.info(
+                "KV pool: the util budget pays fewer than the floor's blocks (total %.2f GiB x "
+                "util %.2f - used %.2f GiB - reserves %.2f GiB), and no share of the card is "
+                "kept, so the start pool is priced at the whole card; the first map leaves the "
+                "captures' price (%.2f GiB) unmapped (what the probe still holds, %.2f GiB, is "
+                "already outside the pool), and the pool grows into them after the captures",
+                total / mp.GIB, util, (total - free) / mp.GIB, reserve / mp.GIB,
+                setup / mp.GIB, probe_left / mp.GIB)
         n = compute_auto_num_gpu_blocks(
             self._kvb.sizing_config, block_size=bs, dtype=self._kvb.size_dtype,
             free_bytes=free, total_bytes=total, used_bytes=total - free,
@@ -2339,7 +2603,7 @@ class GenerationModelRunner(BaseModelRunner):
             max_blocks_per_seq=self.max_blocks_per_seq,
             max_num_batched_tokens=self.max_num_batched_tokens,
             per_block_bytes=self._kvb.arena_bytes_per_block,
-            reserve_bytes=setup + prefill + extra)
+            reserve_bytes=reserve)
         # Under TP every rank must build the SAME pool, and each one measured
         # its own free memory, so take the minimum before anything is
         # allocated. A rank with fewer blocks has a lower `trash_block`, and
@@ -2350,11 +2614,59 @@ class GenerationModelRunner(BaseModelRunner):
             from tnd._tp_runner import tp_agree_pool_blocks
             from tnd.config import tp_rank
             n = tp_agree_pool_blocks(_tp_ch, tp_rank(), n)
+        # Under a kept share (an operator's util, EP, TP) a budget that pays fewer than the
+        # floor's blocks is raised to the floor (`compute_auto_num_gpu_blocks`), and the
+        # start announces it. The floor then wins over the share: the grower maps up to
+        # it after the captures (`Grower.floor_blocks`), and it keeps only the share beyond
+        # what the floor and the measured reserves need (`kv_growth.floor_util`). On the RTX
+        # 5070 with util 0.85 (2026-12-20) the share kept the pool at 248 of 512 blocks and
+        # refused every decode graph (room -1.46 GiB). A card that cannot hold the floor
+        # beside the reserves at all stops here.
+        # Only an operator's util takes part. Under EP or TP the share is kept for
+        # collective buffers allocated after start-up, which nothing measured, so the old
+        # behaviour stands there; under TP a per-rank refusal would also hang the other
+        # ranks in their collectives.
+        from tnd.config import ep_world_size, tp_world_size
+        _parallel = (ep_world_size() > 1 or tp_world_size() > 1
+                     or getattr(self, "_tp_batch_channel", None) is not None)
+        grower_util, floor_blocks = util, 0
+        if keep_share and not _parallel and util_share_starves_pool(
+                total_bytes=total, used_bytes=total - free, reserve_bytes=reserve,
+                per_block_bytes=block_bytes, util=pool_util):
+            from tnd.kv_growth import floor_util
+            # The kept probe prefill runner is allocated now, so it is in `used`, and `setup`
+            # adds it back (`hold_res`): count it once, as `probe_left` does.
+            _hold = getattr(self, "_probe_prefill_hold", None)
+            _hold_alloc = int(_hold.footprint()[1]) if _hold is not None else 0
+            need = floor_util(total, max(0, total - free - _hold_alloc), reserve,
+                              n * block_bytes)
+            if need > 1.0:
+                from tnd.config import KVPoolStarved
+                self._release_kv()
+                raise KVPoolStarved(
+                    f"the KV pool's floor does not fit this GPU: in use {(total - free) / mp.GIB:.2f}"
+                    f" GiB + measured reserves {reserve / mp.GIB:.2f} GiB (graph captures, "
+                    f"attention workspaces, one prompt step) + the floor of {n} blocks "
+                    f"({n * block_bytes / mp.GIB:.2f} GiB) needs util {need:.3f} of the "
+                    f"{total / mp.GIB:.2f} GiB card, above 1.0 (--gpu-memory-utilization "
+                    f"{util:g} was given). Use more GPUs, a GPU with more memory, or a smaller "
+                    f"model.")
+            floor_blocks = n
+            grower_util = max(util, need)
+            logger.warning(
+                "KV pool: --gpu-memory-utilization %.2f (a kept share) pays fewer than the "
+                "floor's %d blocks; the floor wins: the pool maps all %d after the graph "
+                "captures, keeping only one prompt step free, so less of the card than the "
+                "share asked for may stay free (util %.3f holds in use %.2f GiB + reserves "
+                "%.2f GiB + the floor %.2f GiB). Set "
+                "--gpu-memory-utilization %.2f or more to have the budget pay for the floor.",
+                util, n, n, grower_util, (total - free) / mp.GIB, reserve / mp.GIB,
+                n * block_bytes / mp.GIB, -(-int(need * 10000) // 100) / 100)
         self.memory_probe = mp.MemoryProbe(
             rows=rows, fit_points=fit, other_peaks=other, walk=walk,
             reserved_growth=growth, prefill_bytes=prefill, setup_bytes=setup, blocks=n,
             live_bytes=live, footprint=max(foot, default=0), mixed=list(mixed),
-            allowance=int(allowance),
+            allowance=int(allowance), sampler_bytes=int(sampling),
             seconds=time.perf_counter() - t0,
             budget={"total": total, "util": util, "budget": int(total * util),
                     "used": total - free})
@@ -2368,15 +2680,33 @@ class GenerationModelRunner(BaseModelRunner):
         # The capacity: every block the GPU could hold if nothing but the setup
         # needed memory. Address space only; the first map (`first_map_blocks`) is
         # mapped now, `Grower.settle` maps the rest after the last capture.
-        first = first_map_blocks(n, setup, self._kv_pool_bytes(1),
-                                 first_map_keeps_captures(util, pool_util, keep_share))
+        # Only the captures' price is held back here. What the probe still holds
+        # (`probe_left`) is allocated now, so it is already inside `used` and `n` leaves
+        # it out; taking it out again collapsed the first map (RTX 5070 numbers: 372
+        # blocks with it at 0, 1 block at 0.82 GiB), below the blocks the serve-step
+        # measurement maps, so that measurement was skipped.
+        # Under the floor contract `grower_util` already prices the captures
+        # beside the whole floor, and the card's share past it (`spare`) is room the
+        # captures may run over into (`total * (1 - grower_util)`). Only the part of the price the spare cannot cover is
+        # held back once more, so the first map does not fall to a handful of blocks.
+        held_back = setup
+        if floor_blocks:
+            held_back = max(0, setup - int(total * (1.0 - grower_util)))
+        # At least the blocks the serving-step measurement maps (`_measure_serve_step`), so
+        # the held-back price never leaves it a pool it cannot run on (RTX 5070 cold start,
+        # 2026-12-20: 1 of 693 blocks, `first_map_blocks`).
+        first = first_map_blocks(n, held_back, self._kv_pool_bytes(1),
+                                 first_map_keeps_captures(util, pool_util, keep_share),
+                                 min_blocks=mp.serve_step_blocks(
+                                     rows, int(self.max_batch_size), bs,
+                                     pairs=self._serves_pairs()))
         space = self._kv_space(n, (free - setup) // self._kv_pool_bytes(1), first=first)
         if space is not None and first < n:
             logger.info("KV pool: %d of the %d blocks the probe priced mapped before the graph "
                         "captures; the GPU share outside util %.2f is kept or the pool was priced "
-                        "from free memory, so the captures' price (%.2f GiB) stays free "
-                        "until the pool settles after them",
-                        first, n, util, setup / mp.GIB)
+                        "from free memory, so %.2f GiB of the captures' price (%.2f GiB) stays "
+                        "free until the pool settles after them",
+                        first, n, util, held_back / mp.GIB, setup / mp.GIB)
             n = first
         self.num_gpu_blocks = n
         try:
@@ -2407,7 +2737,8 @@ class GenerationModelRunner(BaseModelRunner):
             raise KVPoolStarved(
                 f"the model does not fit this GPU with a usable KV pool: {n} blocks of "
                 f"{self._kv_pool_bytes(1) * 1024 / mp.GIB:.2f} MiB ({n * int(self._kvb.block_size)} "
-                f"tokens) plus the measured reserves ({(setup + prefill) / mp.GIB:.2f} GiB) "
+                f"tokens) plus the measured reserves ({(setup + prefill + sampling) / mp.GIB:.2f} "
+                f"GiB) "
                 f"do not fit in {free / mp.GIB:.2f} GiB free after the weights "
                 f"({total / mp.GIB:.2f} GiB card). Use more GPUs (tensor parallelism), a "
                 f"GPU with more memory, or a smaller model. ({e})") from None
@@ -2417,11 +2748,144 @@ class GenerationModelRunner(BaseModelRunner):
                         "counts the reserved address space; memory is mapped per block)",
                         n, space.capacity)
             self._kv_grower = Grower(
-                space, self.memory_probe, util, mem=device_memory(dev),
+                space, self.memory_probe, grower_util, mem=device_memory(dev),
                 set_blocks=lambda b: setattr(self, "num_gpu_blocks", int(b)), block_size=bs,
                 step_rows=self._step_rows(rows))
+            self._kv_grower.floor_blocks = int(floor_blocks)
         self._kv_probe_pending = False
         log_gpu_memory("after kv (measured)", self.device)
+
+    def _measure_sampler(self, rows: int, vocab: int) -> tuple[int, int]:
+        """``(eager, graph)`` device bytes of the default request's sampling at ``rows`` rows
+        (`memory_probe.sampler_reserve` adds them to the start pool's reserve).
+
+        ``eager``: the allocator's peak, from an emptied cache, of `Sampler.sample` with
+        ``SamplingParams()`` on ``[rows, vocab]`` logits in the model dtype, the logits
+        included (reserved or allocated, whichever is higher). ``graph``: the same bytes
+        again when a decode step may capture a sampling graph lazily
+        (`sampling_graph_possible`): the graph runs the same chain
+        (`CUDAGraphRunner._forward_and_sample_with_temp`) and its pool keeps the tensors.
+        That second number is taken from the eager one, not captured: 1x RTX 5060 Ti,
+        2026-12-17, the graph kept 0.90-1.0x the eager transient in four starts.
+
+        A failed measurement falls back to the count from the code
+        (`memory_probe.sampler_bytes`) and says so.
+
+        With the server's default penalties active the penalty tables are allocated
+        here (`_allocate_penalty_tables`) and ``eager`` is at least the peak of a penalised
+        step (`_measure_penalised_sampler`)."""
+        from tnd import memory_probe as mp
+        dev = torch.device(self.device)
+        graph_on = sampling_graph_possible(
+            self.model, bool(getattr(self, "_enable_cuda_graph", False)),
+            getattr(self, "_ep_dispatcher", None) is not None
+            or getattr(self, "_tp_group", None) is not None)
+        if rows <= 0 or vocab <= 0 or dev.type != "cuda":
+            return 0, 0
+        try:
+            torch.cuda.synchronize(dev)
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(dev)
+            base = torch.cuda.memory_allocated(dev)
+            rbase = torch.cuda.memory_reserved(dev)
+            with torch.inference_mode():
+                logits = torch.zeros((rows, vocab), dtype=self.dtype, device=dev)
+                self.sampler.sample(logits, SamplingParams())
+                del logits
+            torch.cuda.synchronize(dev)
+            eager = max(int(torch.cuda.max_memory_allocated(dev)) - base,
+                        int(torch.cuda.max_memory_reserved(dev)) - rbase, 0)
+            torch.cuda.empty_cache()
+        except Exception as e:  # noqa: BLE001 -- the count from the code still applies
+            torch.cuda.empty_cache()
+            eager = mp.sampler_bytes(rows, vocab, torch.empty((), dtype=self.dtype).element_size(),
+                                     graph=False)
+            logger.warning("memory probe: the sampler at %d rows could not be measured (%s: %s); "
+                           "using the count from the code, %.2f GiB", rows, type(e).__name__, e,
+                           eager / mp.GIB)
+        graph = eager if graph_on else 0
+        if getattr(self, "_served_default_penalties", False):
+            # Served default penalties: the slot tables live for good, so they are
+            # allocated here, before the pool is priced from the memory in use. A penalised
+            # step at the row cap runs PenaltyState.apply plus the sampler on fp32 logits.
+            pen_slots = 2 * int(rows)
+            graph += self._allocate_penalty_tables(pen_slots)
+            pen_eager = self._measure_penalised_sampler(rows, vocab)
+            self._penalised_step_bytes = pen_eager
+            logger.info("memory probe: served default penalties: %d slots x %d vocab hold "
+                        "%.2f GiB of penalty tables; a penalised step at %d rows peaks at "
+                        "%.2f GiB (default request %.2f GiB)", pen_slots, self._penalty_vocab(),
+                        3 * self._penalty_vocab() * pen_slots / mp.GIB, rows,
+                        pen_eager / mp.GIB, eager / mp.GIB)
+            eager = max(eager, pen_eager)
+        return eager, graph
+
+    def _allocate_penalty_tables(self, slots: int) -> int:
+        """Allocate the server's PenaltyState at ``slots`` slots now (3 bytes per slot per
+        vocabulary entry); the loop's first seed then finds it (`seed_from_batch`). Returns the
+        bytes still to be kept free for it: 0, or the tables' size when the device cannot hold
+        them (the pool's own refusal then names the numbers).
+
+        Before the pool, not at the first seed: a reserve in the start pool alone does not last.
+        After the captures the KV growth maps every byte beyond one step's margin
+        (`Grower.settle`), and the tables did not exist yet to be seen as used."""
+        from tnd.sampler import PenaltyState
+        self._penalty_state = None
+        st = PenaltyState(self._penalty_vocab(), self.device, int(slots))
+        try:
+            st._grow(1)
+        except torch.cuda.OutOfMemoryError as e:
+            logger.warning("memory probe: the penalty tables (%d slots) do not fit now (%s)",
+                           slots, e)
+            return 3 * st.vocab * int(slots)
+        self._penalty_state = st
+        return 0
+
+    def _measure_penalised_sampler(self, rows: int, vocab: int) -> int:
+        """Device bytes one sampling step takes at ``rows`` rows with served penalties:
+        the allocator's peak, the logits included, on the tables
+        `_allocate_penalty_tables` made. Every row but the last is penalised (repetition,
+        frequency and presence): one neutral row makes `PenaltyState.apply` copy the penalised
+        rows out, one fp32 ``[rows, vocab]`` copy more than a step with every row penalised. A
+        failed measurement uses the count from the code (`tnd.sampler.penalised_step_bytes`)
+        and says so."""
+        from tnd import memory_probe as mp
+        from tnd.sampler import penalised_step_bytes, penalty_step
+        dev = torch.device(self.device)
+        try:
+            st = self._penalty_state
+            if st is None:
+                raise RuntimeError("the penalty tables are not allocated")
+            torch.cuda.synchronize(dev)
+            torch.cuda.empty_cache()
+            slots = np.arange(rows, dtype=np.int32)
+            if rows > 1:
+                slots[-1] = -1
+            batch = {"penalty_slots": slots,
+                     "repetition_penalty": np.full(rows, 1.1, dtype=np.float32),
+                     "frequency_penalty": np.full(rows, 0.1, dtype=np.float32),
+                     "presence_penalty": np.full(rows, 0.1, dtype=np.float32)}
+            torch.cuda.synchronize(dev)
+            torch.cuda.reset_peak_memory_stats(dev)
+            base = torch.cuda.memory_allocated(dev)
+            rbase = torch.cuda.memory_reserved(dev)
+            with torch.inference_mode():
+                logits = torch.zeros((rows, vocab), dtype=self.dtype, device=dev)
+                step = penalty_step(batch, rows, dev)
+                self.sampler.sample(logits, SamplingParams(), penalty=(st, step))
+                del logits, step
+            torch.cuda.synchronize(dev)
+            eager = max(int(torch.cuda.max_memory_allocated(dev)) - base,
+                        int(torch.cuda.max_memory_reserved(dev)) - rbase, 0)
+            torch.cuda.empty_cache()
+        except Exception as e:  # noqa: BLE001 -- the count from the code still applies
+            torch.cuda.empty_cache()
+            eager = penalised_step_bytes(
+                rows, vocab, torch.empty((), dtype=self.dtype).element_size())
+            logger.warning("memory probe: the penalised sampler at %d rows could not be "
+                           "measured (%s: %s); using the count from the code, %.2f GiB", rows,
+                           type(e).__name__, e, eager / mp.GIB)
+        return eager
 
     def _replay_cost_key_inputs(self) -> dict | None:
         """What the decode graphs' replay prices depend on beyond the graph runner's own sizes
@@ -2489,6 +2953,9 @@ class GenerationModelRunner(BaseModelRunner):
                 # the mixed step measured MTP pairs (`_probe_mixed_step`); an MTP-off key
                 # keeps its form
                 inputs["decode_tokens"] = 2
+            if getattr(self, "_served_default_penalties", False):
+                # the entry's ``nonpool_at_settle`` then holds the penalty tables
+                inputs["served_default_penalties"] = True
             env_names = [n for n in os.environ if n.startswith("TND_")] + ["PYTORCH_CUDA_ALLOC_CONF"]
             key, path, value = sc.lookup("memory_probe", inputs, code=sc.tnd_package_files(),
                                          env_names=env_names, device=self.device)
@@ -2537,7 +3004,12 @@ class GenerationModelRunner(BaseModelRunner):
         step's rows, so this step's requests fit them as the probe measured; a smaller or
         equal step reuses them. A larger step, or a cache something else released since
         (`torch.cuda.memory_reserved` fell), is released as before. The check reads the
-        allocator's counters only, no driver call."""
+        allocator's counters only, no driver call.
+
+        A step the cache does not cover needs its margin AND the KV growth's kernel-load
+        room free (`_kernel_load_room`, `kv_growth.Grower.measured_kernel_loads`): a kernel
+        that loads lazily inside the step takes device memory outside the allocator, so free
+        memory short of both is released first. 0 without a growable pool: unchanged."""
         self._last_release = False
         probe = getattr(self, "memory_probe", None)
         nd = int(batch.get("num_decodes", 0) or 0)
@@ -2553,7 +3025,7 @@ class GenerationModelRunner(BaseModelRunner):
         if self._prompt_cache_covers(p + nd):
             return False
         from tnd.memory_probe import step_margin
-        need = step_margin(min(p, int(probe.rows)), probe, p + ndt)
+        need = step_margin(min(p, int(probe.rows)), probe, p + ndt) + self._kernel_load_room()
         free = torch.cuda.mem_get_info(self.device)[0]
         if free >= need:
             return False
@@ -2561,6 +3033,12 @@ class GenerationModelRunner(BaseModelRunner):
         self._last_release = True
         self._prompt_cache_held = None
         return True
+
+    def _kernel_load_room(self) -> int:
+        """Device bytes the KV growth keeps free outside torch's allocator for kernels that
+        load while serving (`kv_growth.Grower.load_room`); 0 without a growable pool."""
+        g = getattr(self, "_kv_grower", None)
+        return int(getattr(g, "load_room", 0) or 0) if g is not None else 0
 
     def _prompt_cache_covers(self, rows: int) -> bool:
         """True when the allocator's cache still holds the segments of a prompt step of at
@@ -2645,6 +3123,11 @@ class GenerationModelRunner(BaseModelRunner):
         # The MoE tile classes a served step can reach (plan W6.4). Called through the class,
         # as `_serves_pairs` is, so a runner stub that drives this method needs no copy of it.
         GenerationModelRunner._warm_moe_tiles(self)
+        # Qwen3.5/3.6 dense FP8 layers: DeepGEMM's config for every row count a step can bring.
+        _warm_fp8 = getattr(self.model, "warm_dense_fp8", None)
+        if (callable(_warm_fp8) and isinstance(self.model, torch.nn.Module)
+                and torch.device(self.device).type == "cuda"):
+            _warm_fp8(self._moe_warm_m_max())
         if keep_util_share and self._ep_warm_wanted():
             # Under EP the grower keeps the util share, so `_measure_serve_step` (which
             # warms the serving kernels on one GPU) does not run. The warm part runs here
@@ -2655,6 +3138,7 @@ class GenerationModelRunner(BaseModelRunner):
         if self._kv_grower is not None:
             if not keep_util_share:
                 self._measure_serve_step()
+            GenerationModelRunner._keep_penalised_step(self)
             self._log_stream_buffers()
             # After the serving-step measure: it sets the grower's keep, and the probe-cache
             # settle adds the bytes a start from the cache has not used yet on top of it.
@@ -2733,6 +3217,27 @@ class GenerationModelRunner(BaseModelRunner):
                 sc.write_entry(st["path"], st["key"], dict(st["value"], nonpool_at_settle=nonpool))
             except Exception as e:  # noqa: BLE001 -- the entry stays without it
                 logger.warning("startup cache: memory_probe: could not add nonpool_at_settle (%s)", e)
+
+    def _keep_penalised_step(self) -> None:
+        """With the server's default penalties active, the KV growth keeps free at least what
+        a penalised sampling step takes (`_measure_sampler`) plus what the serving steps left
+        allocated. `_measure_serve_step` runs the default request without a penalty,
+        and `Grower.settle` maps everything beyond ``keep``, so the start pool's reserve for
+        that step was given to the KV pool before the first request. After
+        `_measure_serve_step` (it sets ``keep``), before `_settle_probe_cache` (it adds to it).
+        Like `memory_probe.sampler_reserve`, it counts the sampling step on its own: the
+        forward's transient is over when it starts. UNMEASURED on a GPU."""
+        g = self._kv_grower
+        need = int(getattr(self, "_penalised_step_bytes", 0))
+        if g is None or need <= 0:
+            return
+        if g.serve_step is not None:
+            need += int(g.serve_step[1])
+        if need > g.keep:
+            logger.info("KV growth: %.2f GiB stay free for a penalised sampling step at the row "
+                        "cap (%.2f GiB for the serving steps without penalties)",
+                        need / (1 << 30), g.keep / (1 << 30))
+            g.keep = need
 
     def _measure_serve_step(self) -> None:
         """Measure what the serve loop's steps take from free memory, on the served pool
@@ -2822,7 +3327,7 @@ class GenerationModelRunner(BaseModelRunner):
             return box["out"]
 
         steps_before = g.steps
-        free_before = reading()[0]
+        before = reading()
         try:
             walk = getattr(g.probe, "walk", None) or []
             steps.extend(mp.serve_steps(rows, int(self.max_batch_size),
@@ -2831,12 +3336,24 @@ class GenerationModelRunner(BaseModelRunner):
                                         depth=int(walk[-1][0]) if walk else 0,
                                         pairs=self._serves_pairs()))
             on_thread(False, "tnd-serve-step-first")
-            first = free_before - reading()[0]
+            after = reading()
+            first = before[0] - after[0]
+            # Outside torch's allocator: the fall in free memory less what the allocator
+            # reserved, plus what the probe's first forwards loaded (`_measure_memory`).
+            # Serving loads more kernels later, so growth keeps this much free.
+            warm = max(0, first - (after[1] - before[1]))
+            probe = int(getattr(self, "_first_kernel_loads", 0))
+            outside = g.measured_kernel_loads(probe + warm)
             logger.info("KV growth: kernels warmed before the pool grows, by %d serving steps "
                         "through forward_launch (every Triton, DeepGEMM and FlashInfer module "
-                        "these steps launch is loaded now; they kept %.2f GiB): %s",
-                        len(steps), max(0, first) / mp.GIB,
+                        "these steps launch is loaded now; they kept %.2f GiB, %.2f GiB of it "
+                        "outside torch's allocator; the probe's first forwards loaded %.2f GiB "
+                        "there): %s",
+                        len(steps), max(0, first) / mp.GIB, warm / mp.GIB, probe / mp.GIB,
                         "; ".join(lbl for lbl, _ in steps))
+            if outside <= 0:
+                logger.warning("KV growth: no kernel load was seen outside torch's allocator, so "
+                               "no GPU memory is kept for kernels that load while serving")
             got = on_thread(True, "tnd-serve-step-read")
         except torch.cuda.OutOfMemoryError as e:
             free, total = torch.cuda.mem_get_info(dev)
@@ -3168,7 +3685,7 @@ class GenerationModelRunner(BaseModelRunner):
         would pair its first exchange with the wrong one of theirs.
 
         The allocator's cache is emptied before every walked chunk, so the walk does not
-        fill the GPU with cached blocks. In (4x B300
+        fill the GPU with cached blocks. In (4x B300,
         V4-Flash) each GPU reached 99.6 % full during the walk, PyTorch released its cache
         and retried after an out-of-memory, and every later driver mapping call ran about
         25x slower; whether the two are linked is unproven. The peak a chunk
@@ -3291,7 +3808,7 @@ class GenerationModelRunner(BaseModelRunner):
                                      dt))
         if why is None and shape is None:
             why = (f"the walk pool's {pool_blocks} blocks cannot hold {rows} prompt rows and "
-                   f"{min(max_rows - 1, (cap - rows) // dt)} decode rows beside a "
+                   f"{min(max_rows - 1, (cap - bs) // dt)} decode rows beside a "
                    f"{walked}-token prefix")
         if why is not None:
             logger.info("memory probe: mixed step not measured (%s)", why)
@@ -3310,7 +3827,9 @@ class GenerationModelRunner(BaseModelRunner):
         for r in mp.probe_rungs(rows, bs):
             for d in [0] + ds:
                 c_dec = max(bs, min(c, int(pool_tokens) // d) // bs * bs) if d else bs
-                b = mp.mixed_batch(r, c, d, c_dec, bs, self.max_blocks_per_seq, vocab,
+                # beside d decode rows the chunk keeps the step within the token cap
+                p = mp.mixed_prompt_rows(r, d, cap, bs, dt) if d else r
+                b = mp.mixed_batch(p, c, d, c_dec, bs, self.max_blocks_per_seq, vocab,
                                    c // bs, c // bs + d, pairs=pairs)
                 if n_planes:
                     b["window_plane_table"] = mr.window_plane_table(b, bs, {}, n_planes)
@@ -3329,9 +3848,9 @@ class GenerationModelRunner(BaseModelRunner):
                     torch.cuda.empty_cache()
                     logger.warning("memory probe: the step of %d prompt rows to %d + %d decode "
                                    "rows at %d ran out of memory on the probe pool (%s); not "
-                                   "measured", r, c, d, c_dec, str(e).splitlines()[0][:160])
+                                   "measured", p, c, d, c_dec, str(e).splitlines()[0][:160])
                     continue
-                out.append((int(c), int(r), int(d), int(c_dec if d else 0), int(live),
+                out.append((int(c), int(p), int(d), int(c_dec if d else 0), int(live),
                             int(foot[-1]), int(largest[-1])))
         if out:
             logger.info("memory probe: steps at the walk's depth, prompt rows to %d (the pool "
@@ -4137,11 +4656,17 @@ class GenerationModelRunner(BaseModelRunner):
                 int(batch.get("num_reqs", 0) or 0),
                 step_kind(_gp, _own) if _prof else None)
             self._ensure_last_token_store(0)
+            if getattr(self, "_late_steps", None):
+                raise RuntimeError(
+                    f"launch while step slot(s) {sorted(self._late_steps)} still wait for "
+                    f"apply_mask: their tokens are not in the last-token store yet")
+            _late_rows = int(batch.get("mask_deferred_rows", 0) or 0)
             batch = self._with_carry_key(self._spec_view(batch), slot)
             self._validate_batch_indices(batch)
             self._take_plan(batch)
             self._bind_window_planes(batch)
             self._bind_request_slots(batch)
+            self._seed_penalties(batch)
             self._bind_window_ring(batch, derive=getattr(self, "_derive_window_ring", False))
             if _tm is not None:
                 _tm.append(("bind", time.perf_counter()))
@@ -4150,6 +4675,7 @@ class GenerationModelRunner(BaseModelRunner):
             if _tm is not None:
                 _tm.append(("grow", time.perf_counter()))
             _missed = self._step_copies(batch)      # the "tier" section: the host tier, then the checkpoints
+            self._flat_verify_begin(batch, sampling_params, launch=True)
             if _tm is not None:
                 _tm.append(("tier", time.perf_counter()))
             self._release_for_prompt_step(batch)
@@ -4186,6 +4712,9 @@ class GenerationModelRunner(BaseModelRunner):
                         _st = SYNC_TRACE.step(_info)
                     elif STEP_CPROFILE.armed and STEP_CPROFILE.wants(_pr, _pt, _ds):
                         _st = STEP_CPROFILE.step(_info)
+                if _late_rows > 0:
+                    self._late_mask_step = True     # `_forward_impl` keeps the logits
+                    self._late_logits = None
                 if _st is None:
                     out = self._forward_routed(batch, sampling_params, output_token_ids,
                                                materialize=False)
@@ -4197,6 +4726,8 @@ class GenerationModelRunner(BaseModelRunner):
                     _step_hooks.fire()          # the forward never reached its point
             finally:
                 self._launch_split = None       # never read by a later sync forward
+                if _late_rows > 0:
+                    self._late_mask_step = False
                 if _early is not None:
                     _step_hooks.disarm()
             # the step's transients are back in the cache (`_release_for_prompt_step`)
@@ -4221,24 +4752,21 @@ class GenerationModelRunner(BaseModelRunner):
             if not torch.is_tensor(tokens):
                 tokens = torch.from_numpy(np.asarray(tokens, dtype=np.int64)).to(self.device)
                 finished = torch.from_numpy(np.asarray(finished, dtype=bool)).to(self.device)
-            self._store_last_tokens(req_idx, tokens, n)
+            if _late_rows <= 0:
+                self._store_last_tokens(req_idx, tokens, n)
             self._store_verify_tokens(out, req_idx)
             accept = self._copy_accept_to_host(out, slot)
-            # Two pinned output buffers, one per slot. Slot s is reused only
-            # after forward_collect(s) has waited on its event, so a resize
-            # here never races a pending copy.
-            pins = getattr(self, "_async_pins", None)
-            if pins is None:
-                pins = self._async_pins = [None, None]
-            if pins[slot] is None or pins[slot][0].numel() < n:
-                cap = max(n, 1024)
-                pins[slot] = (torch.empty(cap, dtype=torch.int32, pin_memory=True),
-                              torch.empty(cap, dtype=torch.bool, pin_memory=True))
-            tok_pin, fin_pin = pins[slot]
-            tok_pin[:n].copy_(tokens[:n].to(torch.int32), non_blocking=True)
-            fin_pin[:n].copy_(finished[:n].to(torch.bool), non_blocking=True)
-            ev = torch.cuda.Event()
-            ev.record()
+            if _late_rows <= 0:
+                ev = self._copy_step_to_pins(slot, tokens, finished, n)
+            else:
+                # The store write, the pinned copies and the event wait for the
+                # second pick (`forward_apply_mask`); `forward_collect` refuses the
+                # slot until then.
+                ev = None
+                self._hold_late_step(
+                    slot, req_ids, req_idx, tokens, finished,
+                    np.asarray(batch["req_ids"])[:int(batch.get("num_reqs", 0) or 0)],
+                    bool(getattr(sampling_params, "ignore_eos", False)))
             if not hasattr(self, "_async_pending"):
                 self._async_pending = {}
             # The batch is gone by the time `forward_collect` runs, so carry the
@@ -4275,6 +4803,155 @@ class GenerationModelRunner(BaseModelRunner):
                             batch, _pl.pad_rows if _pl is not None else ())
         _kv_diag_mark("after_launch")
 
+    def _copy_step_to_pins(self, slot: int, tokens: torch.Tensor, finished: torch.Tensor,
+                           n: int):
+        """Copy a launched step's tokens and finished flags into pinned host buffer
+        ``slot`` without waiting, and record the event `forward_collect` waits on.
+
+        Two pinned output buffers, one per slot. Slot s is reused only after
+        forward_collect(s) has waited on its event, so a resize here never races a
+        pending copy. Pinned on a GPU (an async copy needs it); a CPU run copies in
+        place."""
+        pins = getattr(self, "_async_pins", None)
+        if pins is None:
+            pins = self._async_pins = [None, None]
+        if pins[slot] is None or pins[slot][0].numel() < n:
+            cap = max(n, 1024)
+            pin = torch.device(self.device).type == "cuda"
+            pins[slot] = (torch.empty(cap, dtype=torch.int32, pin_memory=pin),
+                          torch.empty(cap, dtype=torch.bool, pin_memory=pin))
+        tok_pin, fin_pin = pins[slot]
+        tok_pin[:n].copy_(tokens[:n].to(torch.int32), non_blocking=True)
+        fin_pin[:n].copy_(finished[:n].to(torch.bool), non_blocking=True)
+        ev = torch.cuda.Event()
+        ev.record()
+        return ev
+
+    # ------------------------------------------------------------------
+    # LATE GRAMMAR MASK (async serve loop, JSON mode). The C++ loop launches a
+    # decode step before the previous step's tokens reach the host, so a grammar
+    # row's mask (which needs that token) is not known at launch. Such a step is
+    # launched with an all-ones mask for those rows (`mask_deferred_rows` > 0);
+    # `forward_apply_mask` then picks those rows' tokens again from the same
+    # logits with the real masks, before anything reads the step's tokens. Steps
+    # with deferred rows are decode-only, and every deferred row is greedy with
+    # no logprobs and no penalties, so the second pick is `greedy_pick`.
+    # Call order per slot: forward_launch, exactly one forward_apply_mask, then
+    # the next forward_launch or forward_collect.
+    # ------------------------------------------------------------------
+
+    def _hold_late_step(self, slot: int, req_ids, req_idx, tokens, finished,
+                        batch_req_ids, ignore_eos: bool) -> None:
+        """Keep what `forward_apply_mask` needs for launched step ``slot``: the logits
+        `_forward_impl` kept (``self._late_logits``, one row per batch row), the step's
+        tokens and finished flags on the device, and the batch's request ids (rows a
+        host-tier restore missed are not in ``req_ids``, `_drop_missed_rows`)."""
+        logits = getattr(self, "_late_logits", None)
+        self._late_logits = None
+        if logits is None:
+            raise RuntimeError(
+                "a step with deferred grammar masks took a path that kept no logits; "
+                "the late mask cannot be applied")
+        steps = getattr(self, "_late_steps", None)
+        if steps is None:
+            steps = self._late_steps = {}
+        steps[slot] = {"logits": logits, "tokens": tokens, "finished": finished,
+                       "req_ids": np.asarray(req_ids), "req_idx": req_idx,
+                       "batch_req_ids": np.asarray(batch_req_ids).copy(),
+                       "ignore_eos": ignore_eos}
+
+    def _late_eos(self, device):
+        """``(eos_ids int32 on device, has_eos)`` for `greedy_pick`, built once without a
+        blocking copy. The same list the decode graph and the eager sampler use."""
+        got = getattr(self, "_late_eos_ids", None)
+        if got is None:
+            ids = [int(x) for x in (getattr(self, "eos_token_ids", None) or [])]
+            host = torch.tensor(ids if ids else [-1], dtype=torch.int32)
+            if torch.device(device).type == "cuda":
+                host = host.pin_memory()
+            got = self._late_eos_ids = (host.to(device, non_blocking=True), bool(ids))
+        return got
+
+    def late_mask_refusal(self) -> str | None:
+        """Why this runner cannot take a late grammar mask, or None when it can.
+
+        The decode paths a deferred step can take are the captured graph (one bucket:
+        `CUDAGraphRunner.run` refuses the planner's split for it) and the eager forward;
+        both keep their logits. The second pick needs a mask kernel."""
+        if not (_cops.available("fused_greedy_sample")
+                or _cops.available("apply_grammar_penalty")):
+            return "no token-mask kernel (fused_greedy_sample, apply_grammar_penalty) is loaded"
+        return None
+
+    @torch.inference_mode()
+    def forward_apply_mask(self, slot: int, rows, masks) -> None:
+        """Apply the grammar masks of the rows of launched step ``slot`` that were
+        launched with an open mask, and pick their tokens again. No host wait.
+
+        ``rows``: int32 ``[n]`` batch row indices. ``masks``: uint32 ``[n, words]``,
+        bit 1 = token allowed. Both are copied before return. The picked tokens and
+        their end-token flags replace the launch's for those rows (the flags stay as
+        launched when the step's params ignore EOS; per-row ignore_eos is applied at
+        collect, `tnd.serve`). Then the launch's deferred work runs: the last-token
+        store, the pinned copies and the event.
+
+        TND_STEP_PROFILE: records ``launch_apply_mask`` (host wall, rows = n)."""
+        _pin_thread_device(self.device)
+        with self._forward_lock:
+            _prof = STEP_PROFILE.enabled
+            _t0 = time.perf_counter() if _prof else 0.0
+            steps = getattr(self, "_late_steps", None) or {}
+            st = steps.pop(slot, None)
+            if st is None:
+                raise RuntimeError(f"apply_mask on slot {slot}, which holds no step "
+                                   f"launched with deferred grammar masks")
+            rows_np = np.ascontiguousarray(np.asarray(rows), dtype=np.int64).reshape(-1)
+            masks_np = np.ascontiguousarray(np.asarray(masks), dtype=np.uint32)
+            logits, tokens, finished = st["logits"], st["tokens"], st["finished"]
+            nb = int(logits.shape[0])
+            k = int(rows_np.shape[0])
+            if masks_np.ndim != 2 or int(masks_np.shape[0]) != k:
+                raise ValueError(f"apply_mask: {k} rows but masks of shape {masks_np.shape}")
+            if k and (rows_np.min() < 0 or rows_np.max() >= nb
+                      or np.unique(rows_np).size != k):
+                raise ValueError(f"apply_mask: rows {rows_np.tolist()} are not distinct "
+                                 f"rows of a {nb}-row step")
+            req_ids = st["req_ids"]
+            n = int(req_ids.shape[0])
+            # The output position of each row: the row itself, unless a host-tier restore
+            # miss dropped rows from the output (`_drop_missed_rows`); a dropped row's
+            # token is not reported, so it is not picked.
+            if n == nb:
+                pos_np = rows_np
+            else:
+                at = {int(r): i for i, r in enumerate(req_ids)}
+                pos_np = np.array([at.get(int(st["batch_req_ids"][r]), -1) for r in rows_np],
+                                  dtype=np.int64)
+                keep = pos_np >= 0
+                rows_np, pos_np, masks_np = rows_np[keep], pos_np[keep], masks_np[keep]
+                k = int(rows_np.shape[0])
+            if k:
+                dev = logits.device
+                rows_dev = _host_to_device(rows_np, dev)
+                pos_dev = rows_dev if pos_np is rows_np else _host_to_device(pos_np, dev)
+                masks_dev = _host_to_device(masks_np.view(np.int32), dev)
+                picked_logits = logits.index_select(0, rows_dev)   # masked in place below
+                tok = torch.empty(k, dtype=torch.int32, device=dev)
+                fin = torch.empty(k, dtype=torch.int32, device=dev)
+                eos_ids, has_eos = self._late_eos(dev)
+                greedy_pick(picked_logits, masks_dev, eos_ids, has_eos, tok, fin,
+                            require_mask=True)
+                tokens.index_copy_(0, pos_dev, tok.to(tokens.dtype))
+                if not st["ignore_eos"]:
+                    finished.index_copy_(0, pos_dev, fin.to(finished.dtype))
+            self._store_last_tokens(st["req_idx"], tokens, n)
+            ev = self._copy_step_to_pins(slot, tokens, finished, n)
+            p = self._async_pending[slot]
+            self._async_pending[slot] = p[:2] + (ev,) + p[3:]
+            if _prof:
+                STEP_PROFILE.record("launch_apply_mask", int(np.asarray(rows).size),
+                                    (time.perf_counter() - _t0) * 1e3)
+
     def set_early_collect(self, fn) -> None:
         """The serve loop's early-collect callable (`tnd.step_hooks`), or None."""
         self._early_collect = fn
@@ -4303,6 +4980,10 @@ class GenerationModelRunner(BaseModelRunner):
         already undone the step.
         Failure path only."""
         self._launch_split = None
+        self._late_mask_step = False
+        self._late_logits = None
+        if getattr(self, "_late_steps", None):
+            self._late_steps.clear()        # the steps they belong to were undone
         plan = getattr(self, "_step_plan", None)
         if plan is not None and hasattr(plan, "drop_marks"):
             plan.drop_marks()
@@ -4318,6 +4999,10 @@ class GenerationModelRunner(BaseModelRunner):
         device sync, so it is where the step's device time appears.
         """
         req_ids, n, ev, npf, gp, own, accept, stamp = self._async_pending.pop(slot)
+        if ev is None:
+            raise RuntimeError(
+                f"collect on slot {slot} before apply_mask: the step was launched with "
+                f"deferred grammar masks, and its tokens were never picked with them")
         _prof = STEP_PROFILE.enabled
         _kv_diag_mark("collect", f"slot {slot}, {n} rows")
         _tt0 = time.perf_counter()
@@ -4659,8 +5344,68 @@ class GenerationModelRunner(BaseModelRunner):
         """`legacy_spec_view` for this runner's model. Applied once per step,
         before the split decision, so `_splits_mixed_step`, `_forward_overlap`
         and `_forward_impl` all read the same counts."""
+        model = getattr(self, "model", None)
         return legacy_spec_view(
-            batch, bool(getattr(getattr(self, "model", None), "handles_spec_verify", False)))
+            batch, bool(getattr(model, "handles_spec_verify", False))
+            or bool(getattr(model, "flat_spec_verify_on", False)))
+
+    def _flat_verify_begin(self, batch: dict, sampling_params, launch: bool = False):
+        """The step of a model with the flat-verify capability: return the `FlatVerifyStep` to
+        run (None for a model without it). After the bind and the state checkpoint copies,
+        before the forward.
+
+        The route is the same for every model. The capability is one attribute,
+        ``model.flat_spec_verify_on`` (truthy): the model reads a draft token as a one-token
+        decode row with its own ``seq_len``. A model with KV only (attention layers) needs
+        nothing more. A model with per-request recurrent state (Qwen3.5/3.6's GDN layers) also
+        provides the optional hooks: ``set_flat_verify_rows(slots, starts, lens,
+        prompt_slots)`` gets each decode row's slot, first position and tokens before the
+        forward, ``note_spec_accepted(slots, accepted)`` the accepted counts after it, and
+        ``undo_flat_verify_rows()`` runs when the forward raised. A model with
+        ``set_flat_verify_rows`` reads its grouping inputs from row 0, so its steps are never
+        split across graph buckets.
+
+        ``launch``: the asynchronous launch path, which does not unflatten outputs and cannot
+        report accepted counts before the next launch. It refuses a step with drafts."""
+        model = self.model
+        if not getattr(model, "flat_spec_verify_on", False):
+            return None
+        n = int(batch.get("num_reqs", 0) or 0)
+        if n == 0:
+            return None
+        step = flat_verify_batch(batch, sampling_params)
+        if launch and step.flat:
+            raise RuntimeError(
+                "flat speculative verify runs on the synchronous serve loop only: the launch "
+                "path does not map flat rows back, and a model with recurrent state needs this "
+                "step's accepted counts before the next step")
+        hook = getattr(model, "set_flat_verify_rows", None)
+        if hook is None:
+            return step
+        slots = np.asarray(self._request_slots(batch)[:n]).astype(np.int64)
+        qsl = np.asarray(batch["query_start_loc"][:n + 1]).astype(np.int64)
+        starts = np.asarray(batch["positions"]).astype(np.int64)[qsl[:-1]]
+        hook(slots[:step.nd], starts[:step.nd], step.lens, prompt_slots=slots[step.nd:])
+        rids = np.asarray(batch["req_ids"][:n]).astype(np.int64)
+        self._flat_last = dict(zip(rids[:step.nd].tolist(), slots[:step.nd].tolist()))
+        return step
+
+    def note_spec_accepted(self, req_ids, accepted_counts) -> int:
+        """The serve loop's accepted count per row (``1 + accepted drafts``) for the step just
+        run, by request id, for a flat-verify model's optional ``note_spec_accepted`` hook
+        (`_flat_verify_begin`). Qwen3.5/3.6 needs it before its next step: the linear layers
+        fold that many positions in at the next forward's head. Models without the hook: 0."""
+        note = getattr(self.model, "note_spec_accepted", None)
+        last = getattr(self, "_flat_last", None)
+        if note is None or not last:
+            return 0
+        pairs = [(last[int(r)], int(a)) for r, a in zip(np.asarray(req_ids).tolist(),
+                                                         np.asarray(accepted_counts).tolist())
+                 if int(r) in last]
+        if not pairs:
+            return 0
+        s, a = zip(*pairs)
+        return note(np.asarray(s), np.asarray(a))
 
     def _splits_mixed_step(self, batch: dict) -> bool:
         """The step takes the two-stream split (`_forward_overlap`) by the static
@@ -5141,6 +5886,16 @@ class GenerationModelRunner(BaseModelRunner):
             self._tp = None
         return out
 
+    def _bound_answer_ids(self) -> None:
+        """Tell the model which output entries name a token, so no step answers one that does not.
+
+        The bound is the tokenizer's count, raised to hold every stop id. A model without
+        `token_count` (its own `lm_head` call, e.g. DeepSeek) is left as it is.
+        """
+        if self._engine_vocab_size and hasattr(self.model, "token_count"):
+            self.model.token_count = max(
+                [int(self._engine_vocab_size)] + [int(e) + 1 for e in self.eos_token_ids or ()])
+
     def _validate_batch_indices(self, batch: dict) -> None:
         """Host-side bounds check on every index the forward will gather with.
 
@@ -5148,11 +5903,14 @@ class GenerationModelRunner(BaseModelRunner):
         it is testable without a GPU); this method just supplies the three
         bounds the runner knows. See that module for why a device-side gather
         assert is worth a few microseconds of numpy to prevent.
+
+        Token ids index the embedding table, so their bound is its row count
+        (`config.vocab_size`), not the tokenizer's count: an id between the two has a row.
         """
         validate_batch_indices(
             batch,
-            vocab_size=self._engine_vocab_size
-            or getattr(self.config, "vocab_size", 0)
+            vocab_size=getattr(self.config, "vocab_size", 0)
+            or self._engine_vocab_size
             or 0,
             max_position=getattr(self.config, "max_position_embeddings", 0) or 0,
             num_gpu_blocks=getattr(self, "num_gpu_blocks", 0) or 0,
@@ -5224,6 +5982,7 @@ class GenerationModelRunner(BaseModelRunner):
             self._take_plan(batch)
             self._bind_window_planes(batch)
             self._bind_request_slots(batch)
+            self._seed_penalties(batch)
             self._bind_window_ring(batch, derive=getattr(self, "_derive_window_ring", False))
             if self._kv_grower is not None:
                 self._kv_grower.tick()
@@ -5233,10 +5992,21 @@ class GenerationModelRunner(BaseModelRunner):
             # state checkpoint copies follow it (`_step_copies`).
             _missed = self._step_copies(batch)
             self._release_for_prompt_step(batch)
+            # Flat verify (Qwen3.5/3.6): verify rows run as one-token decode rows.
+            _flat = self._flat_verify_begin(batch, sampling_params)
             # L1-C dispatch: MIXED batches with overlap_mode enabled take the
             # dual-stream split path (`_forward_routed`: `_verify_rows_allow_split`,
             # then `_mixed_route`).
-            out = self._forward_routed(batch, sampling_params, output_token_ids)
+            try:
+                out = self._forward_routed(batch if _flat is None else _flat.batch,
+                                           sampling_params, output_token_ids)
+            except Exception:
+                _undo = getattr(self.model, "undo_flat_verify_rows", None)
+                if _flat is not None and _undo is not None:
+                    _undo()
+                raise
+            if _flat is not None:
+                out = flat_verify_outputs(_flat, out)
             if _missed:
                 out = self._drop_missed_rows(out, _missed)
             self._note_prompt_cache(batch)      # `_release_for_prompt_step`
@@ -5281,21 +6051,95 @@ class GenerationModelRunner(BaseModelRunner):
     # design rationale and safety gates).
     # -----------------------------------------------------------------
 
-    def _sample_pf_graph_logits(self, logits, prefill_sub: dict, sampling_params):
-        """Draw the prompt row's token from the logits its graph replay left behind.
+    def _seed_penalties(self, batch: dict) -> None:
+        """Fill the penalty slots this step uses for the first time.
 
-        The captured forward is the same one a greedy row replays. Only the draw
-        differs: it runs here, outside the graph, on the same `Sampler` call the
-        eager path makes, so a sampling request gets the same distribution with or
-        without the graph. Returns ``(token int32[1], finished bool[1])``.
+        Once per step, at the entry of `forward` and `forward_launch`, on the current stream,
+        before any forward or replay. A step without seeds pays one dict lookup."""
+        if batch.get("penalty_seed_slots") is None:
+            return
+        seed_from_batch(self, batch, self._penalty_vocab(), self.device)
+
+    def _penalty_vocab(self) -> int:
+        """The logits' width: the model's vocabulary (``config.vocab_size``)."""
+        v = int(getattr(self.config, "vocab_size", 0) or 0) or int(self._engine_vocab_size or 0)
+        if v <= 0:
+            raise RuntimeError("served penalties need the model's vocabulary size")
+        return v
+
+    def _penalty_inputs(self, batch, num_reqs: int):
+        """``(state, step)`` for a step with penalised rows (`Sampler.sample`'s
+        ``penalty``), else None. One dict lookup on a step without them."""
+        if batch is None or batch.get("penalty_slots") is None:
+            return None
+        st = getattr(self, "_penalty_state", None)
+        if st is None:
+            raise RuntimeError(
+                "a step carries penalised rows but no penalty slot was ever seeded; the serve "
+                "loop seeds a slot on the first step that uses it")
+        slots = np.asarray(batch["penalty_slots"])[:num_reqs]
+        if slots.size and int(slots.max()) >= st.slots:
+            raise RuntimeError(
+                f"penalty slot {int(slots.max())} was never seeded (the state holds {st.slots})")
+        step = penalty_step(batch, num_reqs, self.device)
+        return None if step is None else (st, step)
+
+    def _repick_penalised(self, pen, num_reqs: int, sampling_cohort, next_tok) -> None:
+        """After a decode graph replay with penalised rows: the graph ran the
+        forward and a pick on raw logits. Penalise the logits it left behind
+        (``late_logits``), pick again into the same static outputs (``next_tok`` is a view
+        of them), then add the tokens to the penalty state. The raw logits stay as they
+        were, for a late grammar row (never penalised: no_draft_reason(false))."""
+        state, step = pen
+        logits = state.apply(self._graph_runner.late_logits, step)
+        self._graph_runner.repick(logits, num_reqs, sampling_cohort)
+        state.update(step, next_tok)
+
+    def _sample_pf_graph_logits(self, logits, prefill_sub: dict, sampling_params,
+                                greedy: bool = False):
+        """Pick the prompt rows' tokens from the logits their graph replay left behind.
+
+        The captured forward is the same for every row. Only the pick differs. It runs
+        here, outside the graph, for two kinds of step:
+
+        * a sampling row: the same `Sampler` call the eager path makes, so the request
+          gets the same distribution with or without the graph;
+        * a step with a grammar row: its mask is applied to ``logits`` first (in place:
+          ``logits`` is the caller's own copy). ``greedy`` rows then take the masked
+          argmax (`greedy_pick`). A row without a grammar has an all-ones mask, so its
+          token is the one the graph picked. With penalised rows in the step the penalties
+          come first and the mask goes on the penalised copy.
+
+        Returns ``(tokens int32[rows], finished bool[rows])``.
         """
+        ignore_eos = bool(getattr(sampling_params, "ignore_eos", False))
+        # Penalised prompt rows: the first generated token is penalised too.
+        # Called through the class: a runner stub that drives this method needs no copy of it.
+        pen = GenerationModelRunner._penalty_inputs(self, prefill_sub, int(logits.size(0)))
+        if _grammar_active(prefill_sub, sampling_params):
+            masks = np.ascontiguousarray(prefill_sub["logit_bitmasks"], dtype=np.uint32)
+            masks_dev = _host_to_device(masks.view(np.int32), logits.device)
+            if greedy:
+                if pen is not None:
+                    logits = pen[0].apply(logits, pen[1])
+                tok = torch.empty(logits.size(0), dtype=torch.int32, device=logits.device)
+                fin = torch.empty_like(tok)
+                eos_ids, has_eos = self._late_eos(logits.device)
+                greedy_pick(logits, masks_dev, eos_ids, has_eos, tok, fin, require_mask=True)
+                if pen is not None:
+                    pen[0].update(pen[1], tok)
+                return tok, (torch.zeros_like(fin) if ignore_eos else fin).to(torch.bool)
+            if pen is None:
+                _cops.apply_grammar_penalty(logits, masks_dev)
+            else:                       # masked by `PenaltyState.apply`, after the penalties
+                pen = (pen[0], pen[1]._replace(grammar_mask=masks_dev))
         rows_cpu = row_sampling_inputs(prefill_sub)
         if rows_cpu is not None:
             rows_t = RowSampling.from_host(rows_cpu, logits.size(0), logits.device)
-            tok, fin = self.sampler.sample_rows(logits, rows_t, None)
+            tok, fin = self.sampler.sample_rows(logits, rows_t, None, penalty=pen)
         else:
-            tok, fin = self.sampler.sample(logits, sampling_params, None)
-        if self.eos_token_ids and not getattr(sampling_params, "ignore_eos", False):
+            tok, fin = self.sampler.sample(logits, sampling_params, None, penalty=pen)
+        if self.eos_token_ids and not ignore_eos:
             for eid in self.eos_token_ids:
                 fin |= tok == eid
         return tok.to(torch.int32), fin
@@ -5487,8 +6331,11 @@ class GenerationModelRunner(BaseModelRunner):
         pf_query_tokens = int(prefill_sub["num_tokens"])
         # The prefill rows' own sampling settings decide how their tokens are drawn. Greedy
         # rows take the argmax inside the captured graph. Sampling rows (top_k/top_p/temperature)
-        # replay the same forward and draw their tokens outside the graph, from the logits the
-        # graph leaves in a static buffer.
+        # and the rows of a step with a grammar replay the same forward and pick their tokens
+        # outside the graph, from the logits the graph leaves in a static buffer
+        # (`_sample_pf_graph_logits`). Before 2026-12-24 a grammar row ran this half eager, and the
+        # host needed 88 ms (p50) to launch such a step, 4.2 ms with the graph (1x H100,
+        # Qwen3.6-35B-A3B-FP8).
         pf_rows = row_sampling_inputs(prefill_sub) if pf_n >= 1 else None
         if pf_rows is not None:
             pf_greedy, pf_cohort = mixed_graph_cohort(pf_rows, pf_n)
@@ -5504,10 +6351,8 @@ class GenerationModelRunner(BaseModelRunner):
             pass
         elif bool((np.asarray(prefill_sub["seq_lens"])[:pf_n] <= 0).any()):
             pf_why = "empty_row"
-        elif _grammar_active(prefill_sub, sampling_params):
-            # The argmax graph takes no bitmask, and a sampled row draws outside it
-            # without one: a grammar row masks before it draws, so it runs eager.
-            pf_why = "grammar"
+        elif (pf_why := _prompt_mask_refusal(prefill_sub, sampling_params)) is not None:
+            pass
         elif not pf_greedy:
             if pf_rows is not None and prefill_oti is not None:
                 pf_cohort = None    # `Sampler.sample_rows` refuses a penalty history
@@ -5525,6 +6370,11 @@ class GenerationModelRunner(BaseModelRunner):
                 and sampling_params.penalties_active:
             pf_why = "sampling_cohort"      # a greedy row with a penalty history stays eager
         use_pf_graph = pf_why is None
+        # Whether the tokens are picked outside the graph, from its logits.
+        # A penalised prompt row picks outside the graph too, from its penalised logits.
+        pf_repick = pf_sampled or (use_pf_graph and (
+            _grammar_active(prefill_sub, sampling_params)
+            or prefill_sub.get("penalty_slots") is not None))
         # Whether the prompt graph really ran: `run` can still refuse (below).
         pf_hit = [use_pf_graph]
 
@@ -5607,7 +6457,7 @@ class GenerationModelRunner(BaseModelRunner):
                         seq_lens_cpu=np.asarray(prefill_sub["seq_lens"]),
                         query_start_loc_cpu=np.asarray(prefill_sub["query_start_loc"]),
                         ignore_eos=bool(getattr(sampling_params, "ignore_eos", False)),
-                        **({"return_logits": True} if pf_sampled else {}),
+                        **({"return_logits": True} if pf_repick else {}),
                     )
                     if pg_out is None:
                         # The rows do not fit a captured graph (`PrefillCUDAGraphRunner.run`).
@@ -5617,9 +6467,9 @@ class GenerationModelRunner(BaseModelRunner):
                             prefill_sub, sampling_params, prefill_oti,
                             materialize=False,
                         )
-                    if pf_sampled:
+                    if pf_repick:
                         next_tok_gpu, finished_gpu = self._sample_pf_graph_logits(
-                            pg_out[2], prefill_sub, sampling_params)
+                            pg_out[2], prefill_sub, sampling_params, greedy=not pf_sampled)
                     else:
                         next_tok_gpu, finished_gpu = pg_out
                     return {
@@ -6061,7 +6911,56 @@ class GenerationModelRunner(BaseModelRunner):
             raise RuntimeError(f"window ring: the engine gives {r} blocks per request, the "
                                f"window pool was built for {ring.ring_blocks}")
         logger.info("auto-config: window KV ring = on, %s", ring.layout.describe(ring.block_size))
+        self._enable_ring_snapshots(engine, ring)
         return r
+
+    def _enable_ring_snapshots(self, engine, ring) -> None:
+        """Ring snapshots (`tnd.models.gpt_oss.RingSnapshotStore`, `BlockManager::
+        enable_ring_snapshots`) behind `RING_SNAPSHOT_SWITCH`, default off. Logs one line
+        saying on or off and why, and registers the exit counters. The host buffer is pinned
+        host memory, allocated here once; no device memory is allocated."""
+        from tnd.models.gpt_oss import (RingSnapshotStore, host_available_bytes,
+                                        ring_snapshot_slots, ring_snapshot_switch)
+        on, why = ring_snapshot_switch()
+        setter = getattr(engine, "set_ring_snapshots", None)
+        if on and setter is None:
+            on, why = False, f"{type(engine).__name__} has no set_ring_snapshots (older build)"
+        if on and not hasattr(self.model, "ring_snapshots"):
+            on, why = False, f"{type(self.model).__name__} has no ring snapshot hook"
+        slots = 0
+        if on:
+            pool = ring.cache.cache
+            slot_bytes = RingSnapshotStore.slot_bytes(pool, ring.ring_blocks)
+            host = host_available_bytes()
+            slots = ring_snapshot_slots(ring.max_seqs, slot_bytes, host)
+            if slots <= 0:
+                on, why = False, (f"no snapshot slot of {slot_bytes / 2**20:.2f} MiB fits the "
+                                  f"host share of {host / 2**30:.1f} GiB available")
+            else:
+                store = RingSnapshotStore(pool, ring.ring_blocks, slots, pin=pool.is_cuda)
+                setter(slots)
+                self.model.ring_snapshots = store
+                why += (f"; {slots} slots x {slot_bytes / 2**20:.2f} MiB = "
+                        f"{slots * slot_bytes / 2**30:.2f} GiB pinned host memory")
+                self._register_ring_snapshot_exit(engine, store)
+        logger.info("auto-config: ring snapshots = %s (%s)", "on" if on else "off", why)
+
+    @staticmethod
+    def _register_ring_snapshot_exit(engine, store) -> None:
+        """At exit, one line of ring snapshot counters (`BlockManager::RingSnapshotStats`)."""
+        import atexit
+
+        def _report():
+            try:
+                stats = dict(engine.ring_snapshot_stats())
+            except Exception as exc:  # the engine may be gone at interpreter exit
+                stats = {"engine_stats": f"unavailable ({type(exc).__name__})"}
+            stats["copies_saved"] = store.saved
+            stats["copies_restored"] = store.restored
+            logger.info("ring snapshots at exit: %s",
+                        " ".join(f"{k}={v}" for k, v in stats.items()))
+
+        atexit.register(_report)
 
     @staticmethod
     def _request_slots(batch: dict):
@@ -6162,21 +7061,35 @@ class GenerationModelRunner(BaseModelRunner):
         """Remove the rows of `missed` request ids from a step's output dict
         (`req_ids`, `req_indices`, `tokens`, `finished`, and the logprob arrays
         `logprob_token_ids`, `logprobs`, `logprob_ranks` when the step has them). The C++
-        side reads tokens by request id, so a shorter output is valid. A step with an accept
-        decision, per-position verify argmaxes, or the materialized verify outputs
-        (`accepted_counts`, `spec_emitted`, `spec_verify`) refuses: its verify rows are
-        positional and stay full length."""
+        side reads tokens by request id, so a shorter output is valid. The positional verify
+        outputs lose the same rows: `per_position_argmax`, `accepted_counts`, `spec_emitted`
+        and `spec_verify` per batch row, `spec_hit_eos` and `spec_verify_packed` per verify
+        row. A step with an on-device accept decision (`spec_accept`) refuses."""
         if not missed:
             return out
-        verify_keys = ("spec_accept", "per_position_argmax", "accepted_counts",
-                       "spec_emitted", "spec_verify")
-        present = [k for k in verify_keys if out.get(k) is not None]
-        if present:
-            raise RuntimeError("state_checkpoint_restore_miss on a step with speculative "
-                               f"verify outputs ({', '.join(present)}) is not supported")
+        if out.get("spec_accept") is not None:
+            # The device accept decision (DeepSeek-V4 MTP) is read later, positionally.
+            raise RuntimeError("state_checkpoint_restore_miss on a step with an on-device "
+                               "speculative accept decision is not supported")
         ids = np.asarray(out["req_ids"])
         keep = np.flatnonzero(~np.isin(ids, np.fromiter(missed, dtype=ids.dtype)))
         res = dict(out)
+        # Positional verify outputs: per batch row, or per verify row (in row order).
+        ppa = res.get("per_position_argmax")
+        if ppa is not None:
+            res["per_position_argmax"] = [ppa[i] for i in keep]
+        ver = res.get("spec_verify")
+        if ver is not None:
+            ver = np.asarray(ver, dtype=bool)
+            kept_v = np.flatnonzero(ver[keep])          # verify rows kept, in verify order
+            all_v = np.flatnonzero(ver)
+            vkeep = np.flatnonzero(np.isin(all_v, keep[kept_v]))
+            for k in ("spec_hit_eos", "spec_verify_packed"):
+                if res.get(k) is not None:
+                    res[k] = np.asarray(res[k])[vkeep]
+        for k in ("accepted_counts", "spec_emitted", "spec_verify"):
+            if res.get(k) is not None:
+                res[k] = np.asarray(res[k])[keep]
         for k in ("req_ids", "req_indices", "tokens", "finished",
                   "logprob_token_ids", "logprobs", "logprob_ranks"):
             v = res.get(k)
@@ -6353,7 +7266,7 @@ class GenerationModelRunner(BaseModelRunner):
         # model decides from `max_seq_len`, a host int the step dict carries.
         plan = self._step_plan
         _gfam = getattr(self._graph_runner, "_plan_fam", None)
-        if plan is not None and _gfam is not None:
+        if plan is not None and _gfam is not None and not batch.get("flat_verify_rows"):
             _plan_dec = (plan if plan.decode_fam == _gfam and plan.decode_n == num_decodes
                          and plan.decode_route != graph_family.EAGER else None)
             _ctx_ok = _plan_dec is not None
@@ -6399,10 +7312,24 @@ class GenerationModelRunner(BaseModelRunner):
         rows_cpu = row_sampling_inputs(batch)
         if rows_cpu is not None:
             is_greedy, sampling_cohort = mixed_graph_cohort(rows_cpu, num_reqs)
+        # PENALISED ROWS: None on a step without them (one dict lookup). A
+        # penalised request is admitted with K = 0 (ServeLoop::kForwardAppliesPenalties), so
+        # no verify row carries a penalty; a step that says otherwise is refused here.
+        # Called through the class, as in `_sample_pf_graph_logits`.
+        pen = GenerationModelRunner._penalty_inputs(self, batch, num_reqs)
+        if pen is not None and spec_verify_mask is not None:
+            _pslots = np.asarray(batch["penalty_slots"])[:num_reqs]
+            if bool((np.asarray(spec_verify_mask)[:num_reqs] & (_pslots >= 0)).any()):
+                raise RuntimeError(
+                    "a verify row carries a penalty; the serve loop admits a penalised "
+                    "request with K = 0")
 
         captured_tokens: torch.Tensor | None = None
         captured_finished: torch.Tensor | None = None
         sampled_logits: torch.Tensor | None = None
+        # Some rows' grammar masks come after this launch (`forward_apply_mask`): keep the
+        # logits the step sampled from, on the graph path and on the eager path.
+        _late = getattr(self, "_late_mask_step", False)
 
         logit_bitmasks_cpu = batch.get("logit_bitmasks")
 
@@ -6466,13 +7393,21 @@ class GenerationModelRunner(BaseModelRunner):
                     cascade_active=cg_cascade_active,
                     common_block_table_cpu=cg_cbt_cpu,
                     num_cascade_blocks=cg_ncb,
-                    plan=_plan_dec,
+                    # A model with flat-verify grouping inputs reads them from row 0: never
+                    # split its step across buckets (`_flat_verify_begin`).
+                    plan=(None if (getattr(self.model, "flat_spec_verify_on", False)
+                                   and hasattr(self.model, "set_flat_verify_rows"))
+                          else _plan_dec),
                     spec_slots_cpu=self._spec_slots_np(batch, num_reqs),
+                    # A penalised step needs the graph's logits too (the repick below).
+                    late_mask=_late or pen is not None,
                 )
                 if _plan_dec is not None:
                     _plan_dec.end_decode(route=self._graph_runner.last_route)
                 captured_tokens = next_tok
                 captured_finished = fin_i32
+                if _late:
+                    self._late_logits = self._graph_runner.late_logits
                 if ep_plan is not None:
                     _EP_LEDGER.complete()   # the replay was the step's one forward
             except Exception as e:
@@ -6487,6 +7422,10 @@ class GenerationModelRunner(BaseModelRunner):
                 logger.warning(f"CUDA graph replay failed ({e}); falling back to eager")
                 captured_tokens = None
                 captured_finished = None
+            if pen is not None and captured_tokens is not None:
+                # Outside the try on purpose: a failure here must raise, not fall back to
+                # an eager forward that would run the step twice and hide the cost.
+                self._repick_penalised(pen, num_reqs, sampling_cohort, captured_tokens)
 
         # #7 verify-graph (v41): a PURE-verify step (every row is a verify row,
         # no decode/prompt-prefill rows, uniform K+1 query len) replays the
@@ -7032,7 +7971,14 @@ class GenerationModelRunner(BaseModelRunner):
                 bitmasks = torch.from_numpy(logit_bitmasks_cpu).to(
                     device=self.device, non_blocking=True
                 )
-                _cops.apply_grammar_penalty(sampled_logits, bitmasks)
+                if pen is None:
+                    _cops.apply_grammar_penalty(sampled_logits, bitmasks)
+                else:                   # masked by `PenaltyState.apply`, after the penalties
+                    pen = (pen[0], pen[1]._replace(grammar_mask=bitmasks))
+            if _late:
+                # The late rows' mask rows were all ones, so their logits are unmasked here.
+                # The sampler below builds new tensors and leaves these as they are.
+                self._late_logits = sampled_logits
 
         # v24: when the captured graph already produced (next_tokens, finished),
         # skip the eager sampler entirely. Single D2H of the [num_reqs] int32
@@ -7104,11 +8050,13 @@ class GenerationModelRunner(BaseModelRunner):
             next_tokens, finished = self.sampler.sample_rows(
                 sampled_logits, rows_t, output_token_ids,
                 seeds=seeds_t, positions=sample_positions, seed_mask=seed_mask_t,
+                penalty=pen,
             )
         else:
             next_tokens, finished = self.sampler.sample(
                 sampled_logits, sampling_params, output_token_ids,
                 seeds=seeds_t, positions=sample_positions, seed_mask=seed_mask_t,
+                penalty=pen,
             )
 
         # Check EOS (skipped under ignore_eos — bench-only full-length decode).

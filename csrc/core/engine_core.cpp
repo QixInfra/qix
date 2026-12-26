@@ -183,6 +183,14 @@ public:
             result["ckpt_save_plane"] = py::array_t<int32_t>(
                 {batch.num_reqs}, batch.ckpt_save_plane, py::cast(this));
         }
+        // Edge saves (set_state_edge_saves): the plane each row's forward
+        // writes and the row tokens to the saved edge; -1 / 0 for none.
+        if (batch.ckpt_edge_plane != nullptr) {
+            result["ckpt_edge_plane"] = py::array_t<int32_t>(
+                {batch.num_reqs}, batch.ckpt_edge_plane, py::cast(this));
+            result["ckpt_edge_tokens"] = py::array_t<int32_t>(
+                {batch.num_reqs}, batch.ckpt_edge_tokens, py::cast(this));
+        }
         // The slot owner table (set_slot_owner_table), one entry per slot.
         if (batch.slot_owner != nullptr) {
             result["slot_owner"] = py::array_t<int32_t>(
@@ -873,6 +881,13 @@ PYBIND11_MODULE(_paged_core, m) {
         // the plane restore_checkpoint returns (-1: no plane), then release_checkpoint.
         .def("set_state_checkpoints", &tnd::EngineCore::set_state_checkpoints,
              py::arg("num_planes"), GilRelease{})
+        // In-row state saves (BlockManager::enable_state_edge_saves): call right
+        // after set_state_checkpoints. chunk_tokens: a positive multiple of
+        // block_size, 0 = off; else ValueError.
+        .def("set_state_edge_saves", &tnd::EngineCore::set_state_edge_saves,
+             py::arg("chunk_tokens"), GilRelease{})
+        .def("state_edge_chunk_tokens", &tnd::EngineCore::state_edge_chunk_tokens,
+             GilRelease{})
         .def("planes_enabled", &tnd::EngineCore::planes_enabled, GilRelease{})
         .def("state_checkpoints_enabled", &tnd::EngineCore::state_checkpoints_enabled,
              GilRelease{})
@@ -968,8 +983,9 @@ PYBIND11_MODULE(_paged_core, m) {
                  d["spilled"] = s.spilled;
                  d["spill_present"] = s.spill_present;
                  d["dropped_no_slot"] = s.dropped_no_slot;
+                 d["dropped_young"] = s.dropped_young;
                  d["dropped_bound"] = s.dropped_bound;
-                 d["dropped"] = s.dropped_no_slot + s.dropped_bound;
+                 d["dropped"] = s.dropped_no_slot + s.dropped_bound + s.dropped_young;
                  d["dropped_gate"] = s.dropped_gate;
                  d["plane_dropped_gate"] = s.plane_dropped_gate;
                  d["rotate_gated"] = s.rotate_gated;
@@ -1251,7 +1267,31 @@ PYBIND11_MODULE(_paged_core, m) {
             d["reprobe_count"] = s.reprobe_count;
             d["alpha"] = s.alpha;
             return d;
-        });
+        })
+        // Opt-in bounded prefix-cohort co-admission + cascade telemetry (Track A PR 2).
+        .def("set_cohort_coadmission", &tnd::EngineCore::set_cohort_coadmission,
+             py::arg("enabled"),
+             py::arg("depth_blocks") = tnd::SchedulerCore::kDefaultCohortDepthBlocks,
+             py::arg("max_defer_steps") = tnd::SchedulerCore::kDefaultCohortMaxDeferSteps,
+             GilRelease{})
+        .def("cohort_coadmission_enabled",
+             &tnd::EngineCore::cohort_coadmission_enabled, GilRelease{})
+        .def("cohort_coadmission_stats", [](tnd::EngineCorePy& self) {
+            const auto s = self.cohort_coadmission_stats();
+            py::dict d;
+            d["enabled"] = s.enabled;
+            d["depth_blocks"] = s.depth_blocks;
+            d["max_defer_steps"] = s.max_defer_steps;
+            d["active_cohorts"] = s.active_cohorts;
+            d["tracked_cohorts"] = s.tracked_cohorts;
+            d["cohort_admits"] = s.cohort_admits;
+            d["defer_cap_hits"] = s.defer_cap_hits;
+            d["cascade_cohort_admits"] = s.cascade_cohort_admits;
+            d["cascade_pure_decode_steps"] = s.cascade_pure_decode_steps;
+            return d;
+        })
+        .def("reset_cascade_telemetry",
+             &tnd::EngineCore::reset_cascade_telemetry, GilRelease{});
 
     // ---------------------------------------------------------------------
     // TP Phase 0 — rank-0 batch broadcast + capture barrier (plan task T4/T6).

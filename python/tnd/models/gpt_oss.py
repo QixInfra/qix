@@ -47,9 +47,11 @@ Shapes, as the kernel defines them (`python/tnd/kernels/moe_gemm.py`):
 For gpt-oss-120b that is E = 128, K = I = H = 2880, so gate_up is `[128, 5760, 1440]` and down is
 `[128, 2880, 1440]` — the two shapes `tests/test_moe_gemm_sm90_gpu.py` already measures.
 
-Those are the checkpoint's shapes. What the module STORES is the kernel's: N and K padded to 128,
-the scales in fold blocks, and the weight bytes re-ordered into the kernel's 32-bit word layout
-(:func:`interleave_mxfp4_for_sm90`). The vendored collective decodes each word with a
+Those are the checkpoint's shapes. What the module STORES is the kernel's: the scales in fold
+blocks at N and K padded to 128, and the weight bytes, at their own rows and K, re-ordered into
+the kernel's 32-bit word layout (:func:`interleave_mxfp4_for_sm90`). TMA reads zeros where a
+128-wide tile crosses the weights' edge, so that edge is not stored
+(`moe_gemm.sm90_stored_shape`). The vendored collective decodes each word with a
 bit-interleaved converter, so the checkpoint's plain nibbles read as unrelated weights (cosine
 about 0 against the oracle in the CPU emulation). Without this order gpt-oss-120b on an H100
 (a benchmark run on 2026-11-21) repeated one token for every probe; that the order fixes the run is
@@ -70,6 +72,7 @@ import contextlib
 import logging
 import os
 import sys
+import time
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -77,6 +80,7 @@ import torch
 import torch.nn as nn
 
 from tnd.attention import paged_sink_attention_reference, write_kv_cache
+from tnd.kernels.argmax_rows import warm_argmax_rows
 from tnd.kernels import gpt_oss_moe_fused as moe_fused
 from tnd.kernels import moe_gemm
 from tnd.kv_cache import PagedKVCache
@@ -311,9 +315,10 @@ def load_expert_stack(blocks: torch.Tensor, scales: torch.Tensor, bias: torch.Te
                       *, interleaved_gate_up: bool) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Turn one checkpoint expert stack into what the kernel reads. Runs once, at load.
 
-    Returns `(packed [E, Np, Kp/2], scales [E, Np/64, Kp/128, 256], bias [E, N])`: N and K padded
-    to multiples of 128 and the scales in the kernel's fold-block order
-    (:func:`tnd.kernels.moe_gemm.prepare_mxfp4_for_sm90`), and the weight bytes in the kernel's
+    Returns `(packed [E, Nw, Kw/2], scales [E, Np/64, Kp/128, 256], bias [E, N])`: the scales at N
+    and K padded to the kernel's tile, in its fold-block order
+    (:func:`tnd.kernels.moe_gemm.prepare_mxfp4_for_sm90`); the weights at their own rows and K
+    (:func:`tnd.kernels.moe_gemm.sm90_stored_shape`; gpt-oss adds nothing), bytes in the kernel's
     word order (:func:`interleave_mxfp4_for_sm90`). The scales stay raw E8M0 bytes: the
     vendored collective reads the exponent itself, so nothing converts here. Only the kernel's
     order is kept, and :func:`grouped_experts` undoes a copy of both when it falls through to the
@@ -346,7 +351,7 @@ def load_expert_stack_on(device: torch.device | str, blocks: torch.Tensor, scale
                          ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """:func:`load_expert_stack` run on `device`, one expert at a time. Same bytes, other place.
 
-    Every step of the repack (de-interleave, pad, scale fold, word interleave) acts inside one
+    Every step of the repack (de-interleave, scale pad and fold, word interleave) acts inside one
     expert, so expert `e` of the result depends on expert `e` of the input only. This function
     copies one expert's checkpoint bytes to `device`, repacks them there, and writes them into
     the finished stacks. The results equal ``load_expert_stack(...)`` moved to `device`, byte for
@@ -375,9 +380,9 @@ def load_expert_stack_on(device: torch.device | str, blocks: torch.Tensor, scale
             f"expected [E, N, K/32, 16] or [E, N, K/2] mxfp4 blocks, got {tuple(blocks.shape)}")
     n = blocks.shape[1]
     k = 2 * (blocks.shape[2] * blocks.shape[3] if blocks.dim() == 4 else blocks.shape[2])
-    np_, kp = moe_gemm.pad128(n), moe_gemm.pad128(k)
+    w_rows, w_k, np_, kp = moe_gemm.sm90_stored_shape(n, k)
     # The finished stacks first, in the shapes `prepare_mxfp4_for_sm90` returns.
-    out_packed = torch.empty(e, np_, kp // 2, dtype=torch.uint8, device=device)
+    out_packed = torch.empty(e, w_rows, w_k // 2, dtype=torch.uint8, device=device)
     out_folded = torch.empty(e, np_ // moe_gemm.FOLD_ROWS, kp // moe_gemm.FOLD_K,
                              moe_gemm.FOLD_ROWS * (moe_gemm.FOLD_K // SCALE_GROUP),
                              dtype=torch.uint8, device=device)
@@ -467,13 +472,15 @@ def oracle_experts(x_sorted: torch.Tensor, packed: torch.Tensor, scales_sm90: to
     """The torch oracle for one grouped expert GEMM, on any device. Tests and parity runs only.
 
     The oracle reads plain `[E, N, K/2]` bytes and `[E, N, K/32]` scales; the stored stacks are in
-    the kernel's word order and fold blocks, padded, so both are undone on a copy first.
+    the kernel's word order and fold blocks, so both are undone on a copy first. The scales are
+    stored at the kernel's padded N and K and the weights at their own, so the unfolded scales
+    are cut to the weights' extents.
     """
-    k_pad = packed.shape[2] * 2
-    x_pad = torch.nn.functional.pad(x_sorted, (0, k_pad - x_sorted.shape[1]))
+    w_rows, w_k = packed.shape[1], packed.shape[2] * 2
+    x_pad = torch.nn.functional.pad(x_sorted, (0, w_k - x_sorted.shape[1]))
+    scales = moe_gemm.unfold_mxfp4_scales_for_sm90(scales_sm90)[:, :w_rows, :w_k // SCALE_GROUP]
     out = moe_gemm.reference_grouped_mxfp4(
-        x_pad, moe_gemm.deinterleave_mxfp4_for_sm90(packed),
-        moe_gemm.unfold_mxfp4_scales_for_sm90(scales_sm90), offsets)
+        x_pad, moe_gemm.deinterleave_mxfp4_for_sm90(packed), scales.contiguous(), offsets)
     return out[:, :n]
 
 
@@ -516,7 +523,8 @@ class GptOssMxFp4Experts(nn.Module):
                 device, gate_up_blocks, gate_up_scales, gate_up_bias, interleaved_gate_up=True)
             self.down_blocks, self.down_scales, self.down_bias = load_expert_stack_on(
                 device, down_blocks, down_scales, down_bias, interleaved_gate_up=False)
-        # The stacks come back padded to the kernel's 128 granularity; the biases keep the real N.
+        # The scale stacks come back padded to the kernel's tile; the weights and the biases keep
+        # their own extents (`moe_gemm.sm90_stored_shape`).
         e, two_i = self.gate_up_bias.shape
         if e != self.num_experts or two_i != 2 * self.intermediate_size:
             raise ValueError(
@@ -526,11 +534,11 @@ class GptOssMxFp4Experts(nn.Module):
             raise ValueError(
                 f"down is {tuple(self.down_bias.shape)}; expected "
                 f"[{self.num_experts}, {self.hidden_size}]")
-        if self.down_blocks.shape[2] * 2 != moe_gemm.pad128(self.intermediate_size):
+        down_k = moe_gemm.sm90_stored_shape(self.hidden_size, self.intermediate_size)[1]
+        if self.down_blocks.shape[2] * 2 != down_k:
             raise ValueError(
-                f"down's K is {self.down_blocks.shape[2] * 2} padded; expected "
-                f"{moe_gemm.pad128(self.intermediate_size)} for intermediate_size "
-                f"{self.intermediate_size}")
+                f"down's K is {self.down_blocks.shape[2] * 2} as stored; expected "
+                f"{down_k} for intermediate_size {self.intermediate_size}")
 
     def move_to(self, device: torch.device | str) -> None:
         """Move the six installed stacks to `device`. A no-op for a stack already there.
@@ -909,6 +917,27 @@ def _validate_spec_verify_ring(
         )
 
 
+#: Row counts, below the largest decode bucket, that get their own pair of graph-mode attention
+#: runners. FlashInfer's graph mode fixes a wrapper's batch size, and its kernels walk every row of
+#: it. gpt-oss-120b on 1x H100, 2026-12-24: the 1-row decode graph took 7.29, 7.62 and 7.97 ms with
+#: wrappers of 128, 203 and 264 rows, about 0.005 ms per row. So a class of 16 costs a 1-row step at
+#: most 0.08 ms. The choice of 16 and 64 is UNMEASURED against other ladders; each class holds
+#: FlashInfer's integer workspace per window class, memory the KV pool does not get.
+GRAPH_SINK_ROW_CLASSES = (16, 64)
+
+
+def graph_sink_classes(max_rows: int) -> tuple[int, ...]:
+    """The wrapper sizes built for decode graphs of up to ``max_rows`` rows, ascending."""
+    return tuple(c for c in GRAPH_SINK_ROW_CLASSES if c < max_rows) + (int(max_rows),)
+
+
+def graph_sink_rows(rows: int | None, max_rows: int) -> int:
+    """The smallest class that holds a bucket of ``rows`` rows; None is the largest."""
+    if rows is None:
+        return int(max_rows)
+    return next((c for c in graph_sink_classes(max_rows) if rows <= c), int(max_rows))
+
+
 class GptOssAttention(LlamaAttention):
     """Llama's q/k/v projection and RoPE, then sink + window attention over the paged cache.
 
@@ -927,6 +956,11 @@ class GptOssAttention(LlamaAttention):
         # The layer's index inside its class's cache when the KV cache has a window
         # ring (`WindowRingLayout.kv_index`); `TndGptOssForCausalLM.__init__` sets it.
         self.kv_index = layer_idx
+
+    def _fused_rope_default(self, device) -> bool:
+        """On for Hopper: gpt-oss-120b on 1x H100, 2026-12-24, an all-decode step took 8.64 ms
+        against 9.72 ms at 1 row and 15.24 against 16.57 ms at 16 rows. Other GPUs UNMEASURED."""
+        return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 9
 
     def forward(self, hidden_states, positions, kv_cache, slot_mapping, block_table, seq_lens,
                 query_start_loc, num_decodes, num_prefills, rotary, max_seq_len=0,
@@ -947,7 +981,7 @@ class GptOssAttention(LlamaAttention):
         runners = getattr(kv_cache, "_gpt_oss_sink_runners", None)
         if runners is not None:
             out = runners[self.window_left].run_only(
-                q.contiguous(), kv_cache, self.layer_idx, sink=self.sinks.float())
+                q.contiguous(), kv_cache, self.layer_idx, sink=self._sink_fp32())
         elif q.is_cuda:
             raise RuntimeError(
                 "gpt-oss attention on CUDA needs the FlashInfer sink runners that "
@@ -957,6 +991,20 @@ class GptOssAttention(LlamaAttention):
                 q, kv_cache, self.layer_idx, block_table, seq_lens, query_start_loc,
                 self.sinks, self.window_left, self.scaling)
         return self.o_proj(out.reshape(num_tokens, -1))
+
+    def _sink_fp32(self) -> torch.Tensor:
+        """The sink logits in fp32, converted once per loaded tensor on CUDA. The model holds them
+        in bf16, and a cast in every forward is one more kernel per layer in each decode graph. A
+        captured graph reads this tensor's address, so it stays on the module. A reload that moves
+        the parameter gives a new address and a new copy; the CPU path converts every call, since
+        tests write the parameter in place."""
+        s = self.sinks
+        if s.dtype == torch.float32 or not s.is_cuda:
+            return s.float()
+        key = (s.data_ptr(), s.dtype)
+        if getattr(self, "_sink_key", None) != key:
+            self._sink_copy, self._sink_key = s.detach().float(), key
+        return self._sink_copy
 
     def _ring_attention(self, q, k, v, kv_cache, ring, slot_mapping, block_table, seq_lens,
                         query_start_loc):
@@ -987,7 +1035,7 @@ class GptOssAttention(LlamaAttention):
                 "gpt-oss: the KV cache has a window ring but no step was bound "
                 "(TndGptOssForCausalLM.bind_window_ring runs before every forward)")
         runners = getattr(kv_cache, "_gpt_oss_sink_runners", None)
-        sink = self.sinks.float()
+        sink = self._sink_fp32()
         idx = self.kv_index
         if self.window_left < 0:
             # After a prefix hit the engine re-runs the hit's last blocks to refill the
@@ -1004,6 +1052,10 @@ class GptOssAttention(LlamaAttention):
                 self.window_left, self.scaling)
         wc = ring.cache
         nd = step.decode_tokens
+        if nd == q.shape[0] and not step.prefill_tokens and runners is not None:
+            # Decode rows only: the runner's output is the layer's output, with no copy into `out`.
+            _write_set_slots(idx, wc, k, v, step.window_slots)
+            return runners[self.window_left].run_only(q.contiguous(), wc, idx, sink=sink)
         out = torch.empty_like(q)
         if nd:
             _write_set_slots(idx, wc, k[:nd], v[:nd], step.window_slots[:nd])
@@ -1116,7 +1168,8 @@ class WindowRingStep:
     transient: PagedKVCache | None = None
     # The step's lengths on the host, for the sink runners' host plan (`prepare_step`):
     # ``seq_lens`` / ``qsl`` (every row, the block pool), ``decode_seq_lens`` (the ring),
-    # ``prefill_seq_lens`` / ``prefill_qsl`` (the step-local copy). None on a graph step.
+    # ``prefill_seq_lens`` / ``prefill_qsl`` (the step-local copy). A graph step has the first
+    # three, padded to its bucket (`GraphRingBuffers.fill`).
     host: dict | None = None
 
 
@@ -1161,7 +1214,13 @@ class GraphRingBuffers:
         first + live)`` of it fill buffer rows ``[0, live)`` (a split replay runs a slice of
         the batch per bucket). Rows ``[live, rows)`` get the seed values. ``step=None`` seeds
         all ``rows``: a capture, or a replay of dummy rows, writes no ring slot. Device copies
-        on the current stream only: no host sync, so it runs right before a replay."""
+        on the current stream only: no host sync, so it runs right before a replay.
+
+        The returned step carries the same lengths on the host (``WindowRingStep.host``), with 1
+        for each padded row, as the static inputs have it. `prepare_step` then plans from them.
+        Without them FlashInfer's plan() reads the device lengths back, and the host waits for
+        the replay before this one: 11.0 ms mean per plan, two plans per step (gpt-oss-120b,
+        1x H100)."""
         if rows > self.max_rows:
             raise ValueError(f"graph ring buffers hold {self.max_rows} rows; asked for {rows}")
         if step is None:
@@ -1181,6 +1240,15 @@ class GraphRingBuffers:
             self.slots[:live].copy_(step.window_slots[first:hi])
             self.table[:live].copy_(step.decode_table[first:hi])
             self.lens[:live].copy_(step.decode_seq_lens[first:hi])
+        # A bound step without host lengths plans from the device, as before.
+        bound = {} if step is None else (step.host or {})
+        host = None
+        if step is None or ("seq_lens" in bound and "decode_seq_lens" in bound):
+            host = {"qsl": np.arange(rows + 1, dtype=np.int32)}
+            for name in ("seq_lens", "decode_seq_lens"):
+                host[name] = np.ones(rows, dtype=np.int32)
+                if live:
+                    host[name][:live] = bound[name][first:first + live]
         if live < rows:
             self.slots[live:rows].fill_(-1)
             self.table[live:rows].zero_()
@@ -1188,7 +1256,7 @@ class GraphRingBuffers:
         return WindowRingStep(
             num_reqs=rows, num_tokens=rows, decode_tokens=rows, prefill_tokens=0,
             window_slots=self.slots[:rows], decode_table=self.table[:rows],
-            decode_seq_lens=self.lens[:rows], decode_qsl=self.qsl[:rows + 1])
+            decode_seq_lens=self.lens[:rows], decode_qsl=self.qsl[:rows + 1], host=host)
 
 
 def _prefill_transient_layout(rings, num_computed, num_new, ring_blocks: int, block_size: int,
@@ -1246,6 +1314,141 @@ class GptOssDecoderLayer(LlamaDecoderLayer):
         eps = getattr(config, "rms_norm_eps", 1e-5)
         self.input_layernorm = RMSNorm(config.hidden_size, eps=eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=eps)
+
+
+# Ring snapshots (`BlockManager::enable_ring_snapshots`): "1" turns them on. Off by
+# default because no run has measured them yet.
+RING_SNAPSHOT_SWITCH = "TND_RING_SNAPSHOTS"
+
+
+def ring_snapshot_switch() -> tuple[bool, str]:
+    """``(on, why)`` from `RING_SNAPSHOT_SWITCH`, for the start-up log line."""
+    raw = os.environ.get(RING_SNAPSHOT_SWITCH, "").strip()
+    if raw == "1":
+        return True, f"{RING_SNAPSHOT_SWITCH}=1"
+    if raw in ("", "0"):
+        return False, (f"{RING_SNAPSHOT_SWITCH} unset (default off: unmeasured)" if raw == ""
+                       else f"{RING_SNAPSHOT_SWITCH}=0")
+    raise ValueError(f"{RING_SNAPSHOT_SWITCH} must be 0 or 1, got {raw!r}")
+
+
+def host_available_bytes() -> int:
+    """Host memory the kernel says is available now (Linux ``MemAvailable``), else free pages."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    try:
+        return int(os.sysconf("SC_AVPHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
+    except (ValueError, OSError, AttributeError):
+        return 0
+
+
+# UNMEASURED: snapshot slots per request slot. One for the conversation's turn waiting to
+# return and one for the turn that runs now; the LRU takes the oldest beyond that.
+RING_SNAPSHOTS_PER_SEQ = 2
+# UNMEASURED: the share of available host memory the pinned snapshot buffer may take.
+RING_SNAPSHOT_HOST_SHARE = 0.25
+
+
+def ring_snapshot_slots(max_seqs: int, slot_bytes: int, host_bytes: int) -> int:
+    """Snapshot slots: `RING_SNAPSHOTS_PER_SEQ` per request slot, capped so the buffer stays
+    within `RING_SNAPSHOT_HOST_SHARE` of ``host_bytes``. 0 when not one slot fits."""
+    if max_seqs <= 0 or slot_bytes <= 0 or host_bytes <= 0:
+        return 0
+    cap = int(host_bytes * RING_SNAPSHOT_HOST_SHARE) // slot_bytes
+    return max(0, min(RING_SNAPSHOTS_PER_SEQ * int(max_seqs), cap))
+
+
+class RingSnapshotStore:
+    """Host copies of whole window rings, one per slot (`BlockManager::enable_ring_snapshots`).
+
+    ``ring_cache`` is the window ring pool, `tnd.kv_cache.WindowRingKV.cache.cache`:
+    ``[window layers, 2 (K, V), max_seqs * R, kv_heads, block_size, head_dim]``. Ring ``r`` is
+    blocks ``[r * R, r * R + R)``. A slot holds one ring: ``[window layers, 2, R, kv_heads,
+    block_size, head_dim]``, in the same block order, so saving ring ``a`` and restoring into
+    ring ``b`` keeps each position in the ring block the engine maps it to (logical block ``k``
+    lives in ring block ``k mod R`` of every ring).
+
+    Memory: the host buffer is allocated here, once, at start (pinned when ``pin``). The copies
+    read and write the ring and the host buffer directly: each ``[layer, K|V]`` ring slice is
+    contiguous, so a copy is one device-host transfer with no device staging tensor, and no
+    device memory is allocated while serving.
+
+    Order: `copy_for_batch` runs on the forward stream before the forward. A step's saves run
+    before its restores, and every copy is stream-ordered, so a restore of a slot saved in an
+    earlier (or the same) step reads the finished save."""
+
+    def __init__(self, ring_cache: torch.Tensor, ring_blocks: int, num_slots: int, *,
+                 pin: bool = True):
+        if ring_cache.dim() != 6 or ring_cache.shape[1] != 2:
+            raise ValueError(f"ring snapshots: unexpected ring pool shape {tuple(ring_cache.shape)}")
+        if ring_blocks <= 0 or ring_cache.shape[2] % ring_blocks != 0:
+            raise ValueError(f"ring snapshots: {ring_cache.shape[2]} ring blocks are not whole "
+                             f"rings of {ring_blocks}")
+        if num_slots <= 0:
+            raise ValueError("ring snapshots: num_slots must be > 0")
+        self.ring_cache = ring_cache
+        self.R = int(ring_blocks)
+        self.num_slots = int(num_slots)
+        lw, _, _, h, b, d = ring_cache.shape
+        self.host = torch.empty((self.num_slots, lw, 2, self.R, h, b, d), dtype=ring_cache.dtype,
+                                device="cpu", pin_memory=bool(pin))
+        self.saved = 0
+        self.restored = 0
+
+    @staticmethod
+    def slot_bytes(ring_cache: torch.Tensor, ring_blocks: int) -> int:
+        """Bytes of one snapshot: every window layer's K and V of R ring blocks."""
+        lw, _, _, h, b, d = ring_cache.shape
+        return int(lw * 2 * ring_blocks * h * b * d * ring_cache.element_size())
+
+    def _ring_slice(self, ring: int):
+        return slice(ring * self.R, ring * self.R + self.R)
+
+    def save(self, ring: int, slot: int) -> None:
+        src = self._ring_slice(ring)
+        for layer in range(self.ring_cache.shape[0]):
+            for kv in range(2):
+                self.host[slot, layer, kv].copy_(self.ring_cache[layer, kv, src], non_blocking=True)
+        self.saved += 1
+
+    def restore(self, ring: int, slot: int) -> None:
+        dst = self._ring_slice(ring)
+        for layer in range(self.ring_cache.shape[0]):
+            for kv in range(2):
+                self.ring_cache[layer, kv, dst].copy_(self.host[slot, layer, kv], non_blocking=True)
+        self.restored += 1
+
+    def copy_for_batch(self, batch: dict) -> tuple[int, int]:
+        """The copies the scheduler named in a served batch: ``ckpt_save_plane[row]`` is the
+        slot the row's ring is saved into, ``ckpt_restore_plane[row]`` the slot restored into
+        it (-1: none). A row's ring is its ``window_block_table`` row's first id // R. Saves
+        first, then restores. Returns ``(saved, restored)``."""
+        n = int(batch.get("num_reqs", 0) or 0)
+        saves, restores = batch.get("ckpt_save_plane"), batch.get("ckpt_restore_plane")
+        if n == 0 or saves is None or restores is None:
+            return 0, 0
+        saves = np.asarray(saves[:n])
+        restores = np.asarray(restores[:n])
+        save_rows = np.flatnonzero(saves >= 0)
+        restore_rows = np.flatnonzero(restores >= 0)
+        if save_rows.size == 0 and restore_rows.size == 0:
+            return 0, 0
+        wbt = batch.get("window_block_table")
+        if wbt is None:
+            raise RuntimeError("ring snapshots: the batch names a copy but has no "
+                               "window_block_table to find the row's ring")
+        first = np.asarray(wbt)[:n, 0] if np.asarray(wbt).ndim == 2 else \
+            np.asarray(wbt).reshape(n, -1)[:, 0]
+        for i in save_rows:
+            self.save(int(first[i]) // self.R, int(saves[i]))
+        for i in restore_rows:
+            self.restore(int(first[i]) // self.R, int(restores[i]))
+        return int(save_rows.size), int(restore_rows.size)
 
 
 class TndGptOssForCausalLM(TndLlamaForCausalLM):
@@ -1338,6 +1541,18 @@ class TndGptOssForCausalLM(TndLlamaForCausalLM):
             f"{max(self.window_lefts) + 1 if n_window else 0}, {self.num_layers - n_window} full), "
             f"{moe.num_experts} experts top-{moe.top_k}, heads {self.num_heads}:{self.num_kv_heads} "
             f"x {self.head_dim}, window KV ring {'on' if self.window_ring else 'off'}")
+
+    # Ring snapshots (`RingSnapshotStore`); None = off. Set by
+    # `GenerationModelRunner.enable_window_ring` when `RING_SNAPSHOT_SWITCH` is on.
+    ring_snapshots: "RingSnapshotStore | None" = None
+
+    def copy_state_checkpoints_for_batch(self, batch: dict, misses: list | None = None):
+        """The runner's step-copy hook (`GenerationModelRunner._copy_state_checkpoints`): the
+        ring snapshot copies the scheduler named (`RingSnapshotStore.copy_for_batch`). A
+        restore cannot miss here: admission pinned its slot in C++. Off: one attribute read."""
+        if self.ring_snapshots is None:
+            return 0, 0
+        return self.ring_snapshots.copy_for_batch(batch)
 
     def configure_spec_window_ring(self, max_spec_tokens: int):
         """Size the window ring for speculative verify rows of up to ``1 + max_spec_tokens``
@@ -1545,11 +1760,15 @@ class TndGptOssForCausalLM(TndLlamaForCausalLM):
             runners[window_left] = runner
         return runners
 
-    def _graph_sink_runners(self, kv_cache, max_num_seqs: int, max_blocks_per_seq: int) -> dict:
+    def _graph_sink_runners(self, kv_cache, max_num_seqs: int, max_blocks_per_seq: int,
+                            rows: int | None = None) -> dict:
         """The graph-mode sink runners, one per window class, built once and kept on `kv_cache`.
 
         `max_num_seqs` and `max_blocks_per_seq` are the decode graph runner's own: its largest
-        bucket and the engine's block-table width. One pair serves every bucket. In FlashInfer's
+        bucket and the engine's block-table width. ``rows`` is the bucket the step runs: a bucket
+        gets the pair of its size class (`graph_sink_rows`), because a wrapper's kernels walk every
+        row it was built for, used or not. A bucket always maps to the same class, so its captured
+        graph and every later plan use the same buffers. ``None`` is the largest class. In FlashInfer's
         graph mode (v0.6.13 `BatchPrefillWithPagedKVCacheWrapper.plan`) the batch size is fixed by
         the buffers (`max_num_seqs` rows; the runner pads unused rows with zero query tokens), and
         the first plan latches the total query tokens every later plan must not exceed. The plan
@@ -1572,22 +1791,27 @@ class TndGptOssForCausalLM(TndLlamaForCausalLM):
                     f"gpt-oss graph sink runners were built for {first.max_num_seqs} rows x "
                     f"{first.max_blocks_per_seq} blocks; asked for {max_num_seqs} x "
                     f"{max_blocks_per_seq} on the same kv_cache")
-            return runners
+            by_class = getattr(kv_cache, "_gpt_oss_graph_sink_by_class", None) or {}
+            return by_class.get(graph_sink_rows(rows, max_num_seqs), runners)
         if not decode_graph_enabled():
             raise RuntimeError(f"gpt-oss graph sink runners are not built with "
                                f"{DECODE_GRAPH_SWITCH}=0 (decode graphs switched off)")
-        runners = self._new_sink_runners(kv_cache, max_num_seqs=max_num_seqs,
-                                         max_blocks_per_seq=max_blocks_per_seq, graph=True)
         dev = self.embed_tokens.weight.device
-        bt = torch.zeros((max_num_seqs, 1), dtype=torch.int32, device=dev)
-        sl = torch.ones(max_num_seqs, dtype=torch.int32, device=dev)
-        qo = torch.arange(max_num_seqs + 1, dtype=torch.int32, device=dev)
-        for runner in runners.values():
-            runner.prepare(bt, sl, qo, scale=self.scaling)
-        logger.info("gpt-oss graph sink runners ready: window_left %s, %d rows x %d blocks",
-                    list(runners), max_num_seqs, max_blocks_per_seq)
-        kv_cache._gpt_oss_graph_sink_runners = runners
-        return runners
+        by_class = {}
+        for size in graph_sink_classes(max_num_seqs):
+            runners = self._new_sink_runners(kv_cache, max_num_seqs=size,
+                                             max_blocks_per_seq=max_blocks_per_seq, graph=True)
+            bt = torch.zeros((size, 1), dtype=torch.int32, device=dev)
+            sl = torch.ones(size, dtype=torch.int32, device=dev)
+            qo = torch.arange(size + 1, dtype=torch.int32, device=dev)
+            for runner in runners.values():
+                runner.prepare(bt, sl, qo, scale=self.scaling)
+            by_class[size] = runners
+        logger.info("gpt-oss graph sink runners ready: window_left %s, %s rows x %d blocks",
+                    list(runners), "/".join(map(str, by_class)), max_blocks_per_seq)
+        kv_cache._gpt_oss_graph_sink_runners = runners  # the last class: max_num_seqs rows
+        kv_cache._gpt_oss_graph_sink_by_class = by_class
+        return by_class[graph_sink_rows(rows, max_num_seqs)]
 
     @contextlib.contextmanager
     def graph_attention(self, kv_cache, max_num_seqs: int, max_blocks_per_seq: int, *,
@@ -1607,7 +1831,7 @@ class TndGptOssForCausalLM(TndLlamaForCausalLM):
             # The graph runners' index buffers hold max_num_seqs x max_blocks_per_seq pages.
             raise ValueError(f"window ring of {ring.ring_blocks} blocks is wider than the graph "
                              f"sink runners' {max_blocks_per_seq} blocks per row")
-        graph = self._graph_sink_runners(kv_cache, max_num_seqs, max_blocks_per_seq)
+        graph = self._graph_sink_runners(kv_cache, max_num_seqs, max_blocks_per_seq, rows)
         ring_ctx = (self.graph_ring_step(kv_cache, max_num_seqs, rows=rows, live=live)
                     if ring is not None else contextlib.nullcontext())
         with ring_ctx:
@@ -1650,6 +1874,9 @@ class TndGptOssForCausalLM(TndLlamaForCausalLM):
             raise ValueError(f"gpt-oss graph ring buffers were built for {bufs.max_rows} rows; "
                              f"asked for {max_rows} on the same kv_cache")
         eager = getattr(kv_cache, "_gpt_oss_ring_step", None)
+        if live is not None and eager is None:
+            # The buffers would hold dummy rows of length 1 for live requests.
+            raise RuntimeError("a decode graph replays live rows, but no window ring step is bound")
         if live is None:
             step = bufs.fill(int(rows))
         else:
@@ -1706,6 +1933,10 @@ class TndGptOssForCausalLM(TndLlamaForCausalLM):
                 runner.prepare(table, lens, qsl, scale=self.scaling,
                                **_host_plan(lens_cpu, None, host))
             else:
+                # A graph-mode prefill runner keeps the device plan: its host plan records no
+                # event, so it could rewrite FlashInfer's pinned work list while the copy of the
+                # step before is still queued (`FlashInferDecodeRunner._plan_from_host` waits).
+                host = host and not getattr(runner, "enable_cuda_graph", False)
                 runner.prepare(table, lens, qsl, scale=self.scaling,
                                **_host_plan(lens_cpu, qsl_cpu, host))
 
@@ -1716,8 +1947,8 @@ class TndGptOssForCausalLM(TndLlamaForCausalLM):
         # Window ring: the full class plans every row on the block pool (decode rows split off in
         # a mixed step); the window class plans its decode rows on the ring and its prefill rows
         # on the step's copy.
-        # An eager step's host lengths (`bind_window_ring`) plan every runner without a device
-        # read; a graph step (`GraphRingBuffers.fill`) has none and plans as before.
+        # The step's host lengths plan every runner without a device read: an eager step's from
+        # `bind_window_ring`, a graph step's from `GraphRingBuffers.fill`.
         step = kv_cache._gpt_oss_ring_step
         h = step.host or {}
         for window_left, runner in runners.items():
@@ -1866,6 +2097,22 @@ class TndGptOssForCausalLM(TndLlamaForCausalLM):
                         runner.prepare(bt, sl, qo, scale=self.scaling)
                     runner.run_only(q, cache, layer, sink=sink)
         torch.cuda.synchronize(dev)
+
+    def warm_kernel_variants(self, device, *, block_size: int, max_blocks_per_seq: int,
+                             max_rows: int, max_tokens: int) -> str:
+        """Compile, before the server is ready, the Triton variants of `route_permute` (up to
+        ``max_tokens`` tokens a step) and `argmax_rows` (up to ``max_rows`` sampled rows) that a
+        served step can launch (`GenerationModelRunner._warm_kernel_variants`). Neither kernel
+        depends on the pool's geometry. Returns the summary line."""
+        t0 = time.perf_counter()
+        moe = self.layers[0].mlp
+        route = moe_fused.warm_route_permute(
+            device, max_tokens=max_tokens, top_k=moe.top_k, num_experts=moe.num_experts,
+            hidden=moe.experts.hidden_size, dtype=self.embed_tokens.weight.dtype)
+        argmax = warm_argmax_rows(device, max_rows=max_rows, vocab=self.lm_head.out_features,
+                                  dtype=self.lm_head.weight.dtype)
+        return (f"kernel variant warm: {route} route_permute and {argmax} argmax_rows variants "
+                f"in {time.perf_counter() - t0:.1f}s")
 
     def forward(self, token_ids, positions, kv_cache, slot_mapping, block_table, seq_lens,
                 query_start_loc, num_decodes, num_prefills, max_seq_len=0, **kwargs):

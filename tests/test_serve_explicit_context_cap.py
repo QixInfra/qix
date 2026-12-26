@@ -39,9 +39,15 @@ class ExplicitContextCapTest(unittest.TestCase):
         cfg = _cfg(32768, {"type": "yarn", "factor": 4.0})
         self.assertEqual((8192, None), clamp_explicit_max_blocks_per_seq(8192, cfg, 16))
 
-    def test_no_declared_window_keeps_the_operator_value(self):
-        from tnd.serve import clamp_explicit_max_blocks_per_seq
+    def test_no_declared_window_is_held_to_the_models_default_table(self):
+        # With no max_position_embeddings, llama.py, deepseek.py and qwen3_x_moe.py build a
+        # 131,072-position table, so a cap inside it is kept and one past it is lowered.
+        from tnd.serve import ROPE_TABLE_DEFAULT_POSITIONS, clamp_explicit_max_blocks_per_seq
+        table_blocks = ROPE_TABLE_DEFAULT_POSITIONS // 16
         self.assertEqual((4096, None), clamp_explicit_max_blocks_per_seq(4096, _cfg(None), 16))
+        blocks, why = clamp_explicit_max_blocks_per_seq(table_blocks * 2, _cfg(None), 16)
+        self.assertEqual(table_blocks, blocks)
+        self.assertIn(f"Lowered to {table_blocks} blocks", why)
 
     def test_auto_config_reads_the_clamped_cap(self):
         # Auto-config divides the KV pool by a per-row length capped at this value; the raw

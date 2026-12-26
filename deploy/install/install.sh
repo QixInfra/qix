@@ -1,8 +1,8 @@
 #!/bin/sh
 # Install qix on a Linux x86_64 machine with an NVIDIA GPU.
 #
-#   curl -fsSL https://raw.githubusercontent.com/Iturintel/qix/main/deploy/install/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/Iturintel/qix/main/deploy/install/install.sh | sudo sh -s -- --service
+#   curl -fsSL https://raw.githubusercontent.com/Iturainfra/qix/main/deploy/install/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/Iturainfra/qix/main/deploy/install/install.sh | sudo sh -s -- --service
 #
 # What it does, in order (`--help` lists the options, docs/user/install-script.md explains them):
 #   1. checks the machine: Linux, x86_64, an NVIDIA driver that answers `nvidia-smi`;
@@ -30,10 +30,10 @@ defaults() {
   PYTHON_VERSION=3.12
   PACKAGE=iturai-qix
   MIN_DRIVER_MAJOR=525         # the oldest NVIDIA driver branch that runs CUDA 12 programs
-  DOCS_URL=https://github.com/Iturintel/qix/blob/main/docs/user/install-script.md
-  BUILD_URL=https://github.com/Iturintel/qix/blob/main/docs/user/build-from-source.md
-  INSTALL_DOCS_URL=https://github.com/Iturintel/qix/blob/main/docs/user/installation.md
-  PACKAGES_DOCS_URL=https://github.com/Iturintel/qix/blob/main/docs/user/linux-packages.md
+  DOCS_URL=https://github.com/Iturainfra/qix/blob/main/docs/user/install-script.md
+  BUILD_URL=https://github.com/Iturainfra/qix/blob/main/docs/user/build-from-source.md
+  INSTALL_DOCS_URL=https://github.com/Iturainfra/qix/blob/main/docs/user/installation.md
+  PACKAGES_DOCS_URL=https://github.com/Iturainfra/qix/blob/main/docs/user/linux-packages.md
   UNIT_PATH=/etc/systemd/system/qix.service
   ENV_DIR=/etc/qix
   ENV_PATH=/etc/qix/qix.env
@@ -108,6 +108,35 @@ run() {
   else
     "$@"
   fi
+}
+
+# progress LOG CMD...: on a terminal, run CMD with its output saved to LOG and shown on a single line, each output line
+# replacing the last; the line is cleared when CMD ends, so the caller prints the outcome. Under --dry-run, or when
+# stdout is not a terminal (a pipe, a CI log), run CMD as before, its output in full. Returns CMD's exit code.
+progress() {
+  progress_log=$1
+  shift
+  if [ "$DRY_RUN" = 1 ] || [ ! -t 1 ]; then
+    run "$@"
+    return
+  fi
+  progress_w=$(stty size </dev/tty 2>/dev/null | cut -d " " -f 2)
+  case "$progress_w" in ""|*[!0-9]*) progress_w=80 ;; esac
+  [ "$progress_w" -ge 20 ] || progress_w=80
+  progress_w=$((progress_w - 1))
+  { progress_rc=0; "$@" </dev/null 2>&1 || progress_rc=$?; echo "$progress_rc" >"$progress_log.rc"; } |
+    tee "$progress_log" | while IFS= read -r progress_line; do
+      printf '\r\033[K\033[2m%s\033[0m' "$(printf '%s' "$progress_line" | tr -d '\r' | cut -c "1-$progress_w")"
+    done
+  printf '\r\033[K'
+  progress_rc=$(cat "$progress_log.rc" 2>/dev/null || echo 1)
+  rm -f "$progress_log.rc"
+  return "$progress_rc"
+}
+
+# elapsed SECONDS: "2m 41s" or "41s".
+elapsed() {
+  if [ "$1" -ge 60 ]; then printf '%dm %02ds' $(($1 / 60)) $(($1 % 60)); else printf '%ds' "$1"; fi
 }
 
 # write_file PATH MODE: write stdin to PATH with MODE, or print it under --dry-run.
@@ -570,7 +599,28 @@ install_package() {
     # supplies what PyPI does not have (a test release of iturai-qix, for example).
     set -- "$@" --index-url "$INDEX_URL" --extra-index-url "$PYPI_SIMPLE"
   fi
-  run "$UV" pip install --python "$PREFIX/bin/python" "$@"
+  install_log="$STATE/install.log"
+  install_t0=$(date +%s)
+  install_rc=0
+  progress "$install_log" "$UV" pip install --python "$PREFIX/bin/python" "$@" || install_rc=$?
+  if [ "$install_rc" != 0 ]; then
+    if [ "$DRY_RUN" = 0 ] && [ -t 1 ]; then
+      tail -n 20 "$install_log" >&2
+      die "installing $PACKAGE failed (uv exited with $install_rc); the full output is in $install_log"
+    fi
+    exit "$install_rc"
+  fi
+  if [ "$DRY_RUN" = 0 ] && [ -t 1 ]; then
+    installed=$(sed -n 's/^Installed \([0-9][0-9]*\) package.*/\1/p' "$install_log" | tail -n 1)
+    installed_version=$("$PREFIX/bin/python" -c 'import importlib.metadata as m, sys; print(m.version(sys.argv[1]))' \
+      "$PACKAGE" 2>/dev/null) || installed_version=""
+    if [ -n "$installed" ]; then
+      say "installed $PACKAGE $installed_version ($installed packages) in $(elapsed $(( $(date +%s) - install_t0 )))"
+    else
+      say "$PACKAGE $installed_version is already installed"
+    fi
+    say "uv's full output: $install_log"
+  fi
   if [ "$DRY_RUN" = 0 ] && [ ! -x "$PREFIX/bin/qix-serve" ]; then
     die "the package installed no qix-serve in $PREFIX/bin; this is not a qix package"
   fi
@@ -812,7 +862,15 @@ run_doctor() {
     return 0
   fi
   say "running qix-doctor"
-  if ! "$doctor" </dev/null; then
+  if [ -t 1 ]; then
+    doctor_log="$STATE/doctor.log"
+    if progress "$doctor_log" "$doctor"; then
+      say "qix-doctor: no problems found (report: $doctor_log)"
+    else
+      cat "$doctor_log"
+      warn "qix-doctor found problems (listed above). qix is installed; fix them before serving."
+    fi
+  elif ! "$doctor" </dev/null; then
     warn "qix-doctor found problems (listed above). qix is installed; fix them before serving."
   fi
 }

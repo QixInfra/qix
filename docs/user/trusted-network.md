@@ -266,9 +266,10 @@ matters when an untrusted party can reach the socket or send requests.
    Anyone who can read the traffic between ranks reads the prompts and the cache keys.
 2. **`qix-serve` fetches `config.json` over the network.** When the model's `config.json` is not
    in the local Hugging Face cache, `qix-serve` runs `curl` against `HF_ENDPOINT` (default
-   `https://huggingface.co`) to fetch it (`csrc/serve_auto/model_config.cpp:110-119`). An `HF_TOKEN`,
-   when set, goes in the `Authorization` header. Set `HF_HUB_OFFLINE=1` to stop the fetch
-   (`csrc/serve_auto/model_config.cpp:106`); `qix-serve` then reads only the local cache.
+   `https://huggingface.co`) to fetch it (`csrc/serve_auto/model_config.cpp:129-138`). An `HF_TOKEN`,
+   when set, goes in the `Authorization` header. The offline switch stops the fetch
+   (`csrc/serve_auto/model_config.cpp:133`); `qix-serve` then reads only the local cache. See
+   "Offline: no outbound call" below.
 3. **A client can turn off the end-of-sequence stop.** The request body may set `ignore_eos` and
    `min_tokens` (`csrc/server/openai_schema.h:24`, `csrc/server/openai_schema.h:27`; parsed at
    `csrc/server/openai_schema.cpp:84-86` and `csrc/server/openai_schema.cpp:92`). With `ignore_eos`
@@ -281,6 +282,134 @@ matters when an untrusted party can reach the socket or send requests.
    peer address and no proxy header (above). Any local process, and any same-host proxy that
    forwards the route without `Forwarded`, `X-Forwarded-For` or `X-Real-IP`, can stop a rank from
    serving until `POST /wake_up`.
+
+## Offline: no outbound call
+
+By default the engine may call the model hub: to fetch a model that is not on disk, its
+`config.json` and its tokenizer files. One switch stops every such call. It has three spellings.
+They differ in one thing: only `--offline` also stops FlashInfer's own kernel-file download (below).
+
+- `--offline` on `qix-serve` or `python -m tnd.serve`;
+- `HF_HUB_OFFLINE=1` in the environment (the variable vLLM and SGLang also obey);
+- `TRANSFORMERS_OFFLINE=1`, its older spelling.
+
+A variable is on when its value is `1`, `true`, `yes` or `on`, in any letter case. `qix-serve`,
+the Python server and the Hugging Face libraries all read it that way
+(`csrc/serve_auto/model_config.cpp` `env_true`, `python/tnd/offline.py` `is_offline`).
+
+Either variable on is the switch, whatever the other one says. `huggingface_hub` alone reads the
+pair differently: a set `HF_HUB_OFFLINE` hides `TRANSFORMERS_OFFLINE`, so `HF_HUB_OFFLINE=0` with
+`TRANSFORMERS_OFFLINE=1` leaves it online. The engine does not leave that to the library. When the
+switch is on in any spelling, `qix-serve` and `python -m tnd.serve` rewrite both variables to `1`
+(and set `HF_HUB_DISABLE_TELEMETRY=1`) for the process and for every rank and router it starts,
+and flip the copy the libraries took at import (`python/tnd/offline.py` `apply`,
+`csrc/serve_auto/model_config.cpp` `apply_offline_flag`). A library caller (`tnd.LLM`) gets the
+same rewrite at the weight loader's first hub step.
+
+What the switch covers:
+
+| Outbound call | With the switch on | Code |
+|---|---|---|
+| `qix-serve`'s `curl` fetch of `config.json` | Not run. The hub cache is read. | `csrc/serve_auto/model_config.cpp:133` |
+| Weight and checkpoint download (`snapshot_download`) | Not called. The cached snapshot folder is read off disk. | `python/tnd/model_loader.py` (`_offline_model_path`) |
+| Tokenizer and config files for the HTTP server | Not called. The cached snapshot folder is read off disk. | `python/tnd/serve.py` (`_serve_tnd`) |
+| `config.json` read before torch loads | Cache only (`local_files_only`). | `python/tnd/serve.py` (`_read_config_json`) |
+| `transformers` loaders (`AutoConfig`, `AutoTokenizer`, `GenerationConfig`, the `.bin` fallback) | Cache only: the libraries obey the same two variables. | `python/tnd/tokenizer.py`, `python/tnd/model_loader.py`, `python/tnd/generation_config.py` |
+| The Hugging Face usage ping | Off. | `python/tnd/offline.py` |
+| The start-up install of FlashInfer's prebuilt kernels (`pip install flashinfer-python` from the package index and `flashinfer-jit-cache` from `https://flashinfer.ai/whl/`), which a start runs when the host has a GPU and FlashInfer but neither the prebuilt kernels nor a compiler | Not run, and no command is started. The log says the kernels were not installed, and the start then stops at the kernel check with the commands to run. Install them before the host goes offline. | `python/tnd/flashinfer_toolchain.py` (`fetch_prebuilt`) |
+| Checkpoint size lookups of `qix doctor` and the benchmark harness | Cache only: they call `huggingface_hub`, which obeys the same two variables, and report that the size is unknown. | `python/qix_doctor.py`, `python/tnd/harness/sizing.py` |
+
+The engine itself sends no telemetry and makes no version check, with the switch on or off. The
+table above is every outbound call the engine starts on its own; the kernel install is the only
+one that is not a model hub call.
+
+With the switch on, a file that is not on the machine stops the start at once, with an error that
+names the file. Nothing is retried:
+
+```text
+OfflineFileMissing: /srv/hf/hub/models--org--name/snapshots/<commit of main>/config.json: the
+config.json of 'org/name' at revision main is not on this machine, and the offline switch is on
+(--offline, or HF_HUB_OFFLINE=1 / TRANSFORMERS_OFFLINE=1), so it was not fetched.
+```
+
+The start-up report says what the process may call. `qix-serve` prints
+`settings: offline = on ...`, and each serving process logs one `auto-config: loading` line and
+puts the same facts under `loading` in the `auto-config: resolved` JSON:
+
+```text
+auto-config: loading offline=on outbound=none model files: 5 json, 12 safetensors; weight files read: 12 safetensors; pickle weights refused; trust-remote-code off
+```
+
+`model files` counts what sits in the model folder. `weight files read` counts the weight files
+the loader opened, by format; the JSON lists each one by path under `weight_files_read`, and the
+loader logs one `loading: weight files read: ...` line with every name when the load ends. Config
+and tokenizer files are JSON or text read by the Hugging Face libraries and are not listed one by
+one.
+
+`outbound` is empty with `--offline`, with one exception described below (a FlashInfer older than
+0.6.8). With `HF_HUB_OFFLINE=1` alone it can still name FlashInfer's kernel-file host. With the switch off, it names the model hub (`HF_ENDPOINT`, default
+`https://huggingface.co`) unless the model is a local directory, the package index and
+FlashInfer's wheel index when this process installed the prebuilt kernels from them, and
+FlashInfer's kernel-file host when `flashinfer-cubin` is not installed or is another release.
+
+How it is tested: `scripts/offline_netns_check.py` runs `qix-serve`'s config read, the start of
+`python -m tnd.serve` and the offline tests inside a network namespace with no route out, under
+`strace`, and fails on one connection attempt. On a machine with no GPU the start is
+counted up to the point where a GPU is needed. On a GPU host,
+`python3 scripts/offline_netns_check.py --build-dir build --model <folder> --expect-answer` also
+requires one answered completion.
+
+What the switch does not cover:
+
+- It is not a security mechanism. It is the plain offline mode other engines have. It does not
+  stop a plugin, or a library you added, from calling out. Use a firewall or a network namespace
+  with no route out when the host must be unable to reach the internet.
+- Addresses you configure are not outbound calls of the engine's choosing and stay as they are:
+  the rank-to-rank sockets above, the router's back ends, a plugin's own calls.
+- FlashInfer downloads its `trtllm-gen` kernel files at first use when the `flashinfer-cubin`
+  package is not installed or is another release than `flashinfer-python`. That download is made
+  inside FlashInfer, from
+  `https://edge.urm.nvidia.com/artifactory/sw-kernelinferencelibrary-public-generic-local`
+  (or `FLASHINFER_CUBINS_REPOSITORY`).
+  - `HF_HUB_OFFLINE=1` or `TRANSFORMERS_OFFLINE=1` alone does not stop it. The start-up report lists
+    the host under `outbound` and logs a warning.
+  - `--offline` stops it: it sets FlashInfer's own `FLASHINFER_NO_DOWNLOAD=1`. FlashInfer 0.6.8 and
+    later then raises an error that names the missing file. An older FlashInfer ignores it, and the
+    report still lists the host.
+  - Before you use `--offline` on a Blackwell GPU, start the server once without it and send one
+    request, so the files are on disk. When `flashinfer-cubin` is installed, FlashInfer stores them in that
+    package's folder, so this start needs write access there. Without them DeepSeek-V4 can fail at every request. Install
+    `flashinfer-cubin` only when it is the same release as `flashinfer-python`: the newest
+    `flashinfer-cubin` is 0.6.13, and FlashInfer refuses one of another release.
+  - This was read from FlashInfer's source; it has not been run on a GPU node.
+
+## File formats that can run code
+
+A pickle file can run code when it is loaded. `pytorch_model*.bin`, `*.pt`, `*.pth`, `*.ckpt` and
+`*.pkl` are pickle files. The engine reads safetensors, JSON and text by default and refuses a
+pickle weight file, naming the file and the flag (`python/tnd/load_policy.py`):
+
+```text
+UnsafeFormatRefused: /models/old/pytorch_model.bin: this is a pickle file, a format that can run
+code when it is loaded, so it was not read. qix reads safetensors by default. Convert the
+checkpoint to safetensors, or, if you trust the file, pass --allow-pickle-weights (or set
+TND_ALLOW_PICKLE_WEIGHTS=1) to read it.
+```
+
+| Format | Default | To allow |
+|---|---|---|
+| safetensors, JSON, text, tokenizer files | Read | |
+| Pickle weights (`pytorch_model*.bin` and the like) | Refused by name | `--allow-pickle-weights`, or `TND_ALLOW_PICKLE_WEIGHTS=1` |
+| Python files in a model folder (custom model or tokenizer code) | Not run, and not downloaded | `--trust-remote-code` |
+| The embedding projection file (`PoolingConfig.projection_path`) | Read as tensors only (`torch.load(..., weights_only=True)`); a file that names any other object is refused | none |
+
+Every model in [supported-models.md](supported-models.md) ships safetensors, so none of them
+needs either flag. The `auto-config: loading` line above reports the count of files of each
+format in the model folder and the state of both flags.
+
+`scripts/check_unsafe_load.py` fails when engine code under `python/`, `plugins/` or
+`integrations/` gains a `pickle.load`, a `torch.load` without `weights_only=True`, or another read
+of such a format.
 
 ## What to do
 
@@ -297,8 +426,11 @@ matters when an untrusted party can reach the socket or send requests.
   If a same-host proxy must reach the sleep routes on purpose, start the rank with
   `--sleep-remote`. Scrape `/metrics` from inside the private network.
 - Do not pass `--sleep-remote` on a rank whose port an untrusted host can reach.
-- Set `HF_HUB_OFFLINE=1` on hosts that must not reach the internet, after the model is in the
-  local cache.
+- Pass `--offline` on hosts that must not reach the internet, after the model is in the local cache
+  and one online start and one request have put FlashInfer's kernel files on disk. `HF_HUB_OFFLINE=1` alone leaves
+  FlashInfer's own download on.
+- Do not pass `--allow-pickle-weights` or `--trust-remote-code` for a model whose files you did
+  not make or check yourself.
 
 qix carries no auth mechanism of its own by design: the open engine has hooks, and the proxy or a
 plugin holds the policy.

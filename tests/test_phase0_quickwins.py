@@ -1,6 +1,6 @@
 """Phase 0 quick-wins validation (A1/A2/A4/A5/A7/B2 Python halves).
 
-Run on sapir-dev (torch + CUDA). GPU-free sections (rotary math, metrics) run
+Run on a machine with torch and CUDA. GPU-free sections (rotary math, metrics) run
 anywhere torch is importable; the sampler sections are gated on CUDA.
 
     python -m pytest tests/test_phase0_quickwins.py -v

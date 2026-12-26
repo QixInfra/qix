@@ -366,14 +366,21 @@ def decode_graph_fill_below(rungs: tuple[int, ...], kv_bytes_per_row: int, graph
 
 
 def _padding_order(cands, anchors) -> list[int]:
-    """``cands`` in the order the ladder rule values them: each next rung is the one that
-    removes the most padded rows given the rungs before it and ``anchors`` (``(m - p) *
-    (n - m)`` for neighbours ``p < m < n``, batch sizes taken as even, UNMEASURED), ties to
-    the smaller rung. A rung with no recorded neighbour above it holds rows nothing else
-    does: first."""
+    """``cands`` in the order they are worth a recording slot: each next rung is the one that
+    removes the most padding given the rungs before it and ``anchors``, ties to the smaller.
+
+    Padding is counted as a share of the batch: ``n - m`` empty rows weigh ``(n - m) / r`` in
+    a batch of ``r`` live rows, so a rung ``m`` between neighbours ``p < m < n`` is worth
+    ``(n - m) * (1/(p+1) + ... + 1/m)``. 4 empty rows double a batch of 4 and add 3 % to one
+    of 150, so small rungs still come early, and a wide gap above them outweighs the last odd
+    sizes below. How often each size occurs is not known at load (UNMEASURED). A rung with no
+    recorded neighbour above it holds rows nothing else does: first."""
     import bisect
     chosen = sorted({int(a) for a in anchors})
     left = sorted({int(c) for c in cands} - set(chosen))
+    inv = [0.0]                                    # inv[r] = 1/1 + ... + 1/r
+    for r in range(1, (left[-1] if left else 0) + 1):
+        inv.append(inv[-1] + 1.0 / r)
     out: list[int] = []
     while left:
         best, best_gain = None, -1.0
@@ -381,7 +388,7 @@ def _padding_order(cands, anchors) -> list[int]:
             i = bisect.bisect_left(chosen, m)
             p = chosen[i - 1] if i > 0 else 0
             n = chosen[i] if i < len(chosen) else None
-            gain = float("inf") if n is None else float((m - p) * (n - m))
+            gain = float("inf") if n is None else (n - m) * (inv[m] - inv[p])
             if gain > best_gain:
                 best, best_gain = m, gain
         out.append(best)
@@ -397,14 +404,14 @@ def decode_graph_ladder_within_slots(below: tuple[int, ...], above: tuple[int, .
     `decode_graph_ladder` ``above``) that fit the ``free_slots`` recording slots left in the
     graph planner's decode family, and the rest.
 
-    Every rung at or below 128 is kept before any rung above it: small batches carry most
-    decode steps (gpt-oss-120b, 1x H100, 2026-12-08: 3-10 rows were 85 % of 25,109 steps).
-    Inside each group the rungs are taken in the rule's own order (`_padding_order`: the one
-    that removes the most padding first), so a trimmed ladder still spreads over the gaps.
+    One order over the whole range (`_padding_order`), so the slots go where a batch would
+    pad most. Until 2026-12-25 every rung at or below 128 came first. On gpt-oss-120b, 1x
+    H100, those took every slot, no rung between 128 and the top 228 was recorded, and steps
+    of about 150 rows replayed 228: on average 60 empty rows a step. This order leaves 2 on
+    the same batch sizes (computed, not timed).
     ``anchors``: the buckets the family recorded already. Both tuples sorted. Pure: no
     torch, no device."""
-    order = _padding_order(below, anchors)
-    order += _padding_order(above, tuple(anchors) + tuple(order))
+    order = _padding_order(tuple(below) + tuple(above), anchors)
     n = max(0, int(free_slots))
     return tuple(sorted(order[:n])), tuple(sorted(order[n:]))
 
@@ -443,7 +450,7 @@ def _v1_bank_unfit_reason(runner) -> str | None:
 
     The v1 kernel's dynamic shared memory grows with the decode graph's block-table width
     (``runner.max_blocks_per_seq``), which is the same for every bucket. When it is over the
-    device's opt-in cap, every v1 capture fails with the same TORCH_CHECK (sm_120
+    device's opt-in cap, every v1 capture fails with the same TORCH_CHECK (sm_120,
     131,584 B needed, 101,376 B allowed). `capture_all` / `capture_bucket` read this once and
     skip the bank instead of failing and logging each bucket. None when the bank does not run
     `paged_attention_v1` (the model plans its own attention; a head/block size v1 does not
@@ -516,6 +523,56 @@ def _rope_cache_len(model: nn.Module) -> int | None:
 
 #: The bitmask argument of a `populate` that copies no bitmask (see `CUDAGraphRunner.run`).
 _NO_BITMASK = torch.empty(0, dtype=torch.int32)
+
+
+def greedy_pick(logits: torch.Tensor, bitmasks: torch.Tensor, eos_ids: torch.Tensor,
+                has_eos: bool, next_tokens: torch.Tensor, finished: torch.Tensor,
+                require_mask: bool = False) -> None:
+    """The masked argmax of each row of ``logits`` into ``next_tokens`` (int32), and whether it is
+    an end token into ``finished`` (int32 0/1). Bit 1 of ``bitmasks`` allows a token.
+
+    The decode graph runs it inside its capture (`CUDAGraphRunner._forward_and_sample`), and the
+    late grammar mask runs it again, eagerly, over the rows whose mask came after the replay
+    (`GenerationModelRunner.forward_apply_mask`). ``fused_greedy_sample`` does all three in one
+    kernel. Without it, ``apply_grammar_penalty`` masks ``logits`` IN PLACE, then argmax and the
+    end-token test run as torch ops. With neither kernel the graph samples unmasked, as before
+    this function existed; ``require_mask=True`` raises instead."""
+    n = int(logits.shape[0])
+    if _cops.available("fused_greedy_sample"):
+        _cops.fused_greedy_sample(logits, bitmasks, eos_ids, next_tokens, finished)
+        return
+    if _cops.available("apply_grammar_penalty"):
+        _cops.apply_grammar_penalty(logits, bitmasks)
+    elif require_mask:
+        raise RuntimeError("the late grammar mask needs fused_greedy_sample or "
+                           "apply_grammar_penalty; neither kernel is loaded")
+    picked = logits.argmax(dim=-1).to(torch.int32)
+    if has_eos:
+        done = (picked.unsqueeze(1) == eos_ids.unsqueeze(0)).any(dim=1)
+    else:
+        done = torch.zeros(n, dtype=torch.bool, device=logits.device)
+    next_tokens[:n].copy_(picked)
+    finished[:n].copy_(done.to(torch.int32))
+
+
+def _logits_record(per_req: torch.Tensor) -> tuple:
+    """Where a captured graph leaves its logits: address, shape, strides, dtype, element size,
+    device. No tensor is kept, so the graph pool can hand the memory to the next capture."""
+    return (int(per_req.data_ptr()), tuple(per_req.shape), tuple(per_req.stride()),
+            per_req.dtype, int(per_req.element_size()), per_req.device)
+
+
+def _logits_view(record: tuple) -> torch.Tensor:
+    """A tensor over the memory `_logits_record` names, which does not own that memory.
+
+    Built through ``__cuda_array_interface__`` (`tnd.kv_host_tier._CudaArray`): the tensor keeps
+    the small interface object alive, not the pool block. Its content is the logits of the
+    graph's last replay until another graph of the same pool replays (`tnd.graph_pool`)."""
+    from tnd.kv_host_tier import _CudaArray
+    ptr, shape, stride, dtype, elsize, device = record
+    span = 1 + sum((s - 1) * st for s, st in zip(shape, stride) if s > 0)
+    raw = torch.as_tensor(_CudaArray(ptr, (span * elsize,), "|u1"), device=device)
+    return raw.view(dtype).as_strided(shape, stride)
 
 #: The graph inputs, in the order the capture seeds them.
 GRAPH_INPUT_NAMES = ("token_ids", "positions", "slot_mapping", "block_table", "seq_lens",
@@ -979,39 +1036,30 @@ class CUDAGraphRunner:
         logits = self.model(**forward_kwargs, **self._capture_spec_kwargs(bucket))
         # For decode bucket, num_tokens == bucket
         per_req = logits[:bucket]
+        self._note_capture_logits(per_req)
+        # Masking + argmax + EOS check (`greedy_pick`). Both kernels take fp32 / fp16 / bf16
+        # logits, so no cast is needed at the boundary.
+        greedy_pick(per_req, self._u32_logit_bitmasks[:bucket], self._eos_ids_const,
+                    self._has_eos, self._static_next_tokens[:bucket],
+                    self._static_finished_i32[:bucket])
 
-        # v25.5: both fused_greedy_sample and apply_grammar_penalty bindings
-        # now dispatch on logits.scalar_type() and accept fp32 / fp16 / bf16.
-        # No cast needed at the boundary.
+    def _note_capture_logits(self, per_req: torch.Tensor) -> None:
+        """Inside a capture: remember where this graph leaves its logits (`_logits_record`), for
+        `_capture_graph` to attach to the graph. Outside a capture (the warm-ups): nothing."""
+        if per_req.is_cuda and torch.cuda.is_current_stream_capturing():
+            self._capture_logits = _logits_record(per_req)
 
-        # NVIDIA Optimized Fused Path: Masking + Argmax + EOS Check in one kernel
-        if _cops.available("fused_greedy_sample"):
-            _cops.fused_greedy_sample(
-                per_req,
-                self._u32_logit_bitmasks[:bucket],
-                self._eos_ids_const,
-                self._static_next_tokens[:bucket],
-                self._static_finished_i32[:bucket],
-            )
-        else:
-            # Fallback (non-NVIDIA or older build)
-            if _cops.available("apply_grammar_penalty"):
-                _cops.apply_grammar_penalty(
-                    per_req, self._u32_logit_bitmasks[:bucket]
-                )
-
-            # argmax → int32 next_tokens
-            next_tokens = per_req.argmax(dim=-1).to(torch.int32)
-            
-            # EOS finished-mask
-            if self._has_eos:
-                finished = (next_tokens.unsqueeze(1) ==
-                            self._eos_ids_const.unsqueeze(0)).any(dim=1)
-            else:
-                finished = torch.zeros(bucket, dtype=torch.bool, device=self.device)
-            
-            self._static_next_tokens[:bucket].copy_(next_tokens)
-            self._static_finished_i32[:bucket].copy_(finished.to(torch.int32))
+    @contextlib.contextmanager
+    def _capture_graph(self, graph):
+        """`graph_capture` into this runner's pool, then the graph carries where its logits are
+        (``graph.tnd_logits``, `_note_capture_logits`). The late grammar mask reads them after a
+        replay (`run`'s ``late_mask``)."""
+        self._capture_logits = None
+        with graph_capture(graph, pool=self._pool):
+            yield
+        graph.tnd_logits = self._capture_logits
+        graph.tnd_logits_view = None
+        self._capture_logits = None
 
     def _advance_sample_rng(self, bucket: int) -> None:
         """Advance capture-safe Philox-4x32-10 offsets before a sampling replay."""
@@ -1065,6 +1113,7 @@ class CUDAGraphRunner:
         """
         logits = self.model(**forward_kwargs, **self._capture_spec_kwargs(bucket))
         per_req = logits[:bucket]
+        self._note_capture_logits(per_req)
 
         if _cops.available("fused_sample"):
             if temperature is None:
@@ -1307,8 +1356,9 @@ class CUDAGraphRunner:
         """For a model that plans its own attention: mount its graph-mode runners and plan them
         on the first `bucket` rows of the static int64 buffers, for the capture or replay inside
         the block. The plan runs on the current stream, before the graph. The runners are sized
-        by this runner's largest bucket (`max_batch_size`) and block-table width, and one pair
-        serves every bucket (`TndGptOssForCausalLM._graph_sink_runners` says why that is safe).
+        by the bucket's row class, up to this runner's largest bucket (`max_batch_size`), and by the
+        block-table width; one pair serves every bucket of a class
+        (`TndGptOssForCausalLM._graph_sink_runners` says why that is safe).
 
         ``live = (first, n)``: a replay of rows ``[first, first + n)`` of the step the model
         runner bound (gpt-oss's window ring copies those rows into its persistent ring buffers,
@@ -1379,7 +1429,7 @@ class CUDAGraphRunner:
             # Capture into the shared pool. v24 captures forward + greedy sample
             # as one graph; the static outputs are next_tokens / finished_i32.
             graph = torch.cuda.CUDAGraph()
-            with graph_capture(graph, pool=self._pool):
+            with self._capture_graph(graph):
                 self._forward_and_sample(bucket, **forward_kwargs)
 
         self._graphs[bucket] = graph
@@ -1434,7 +1484,7 @@ class CUDAGraphRunner:
 
             # Capture into the shared pool
             graph = torch.cuda.CUDAGraph()
-            with graph_capture(graph, pool=self._pool):
+            with self._capture_graph(graph):
                 self._forward_and_sample(bucket, **forward_kwargs)
             self._graphs_cascade[bucket] = graph
         finally:
@@ -1540,7 +1590,7 @@ class CUDAGraphRunner:
             torch.cuda.synchronize()
 
             graph = torch.cuda.CUDAGraph()
-            with graph_capture(graph, pool=self._pool):
+            with self._capture_graph(graph):
                 self._forward_and_sample(bucket, **forward_kwargs)
 
             self._graphs_fi[bucket] = graph
@@ -1644,7 +1694,7 @@ class CUDAGraphRunner:
             torch.cuda.synchronize()
 
             graph = torch.cuda.CUDAGraph()
-            with graph_capture(graph, pool=self._pool):
+            with self._capture_graph(graph):
                 self._forward_and_sample(bucket, **forward_kwargs)
 
             self._graphs_mla[bucket] = graph
@@ -1732,7 +1782,7 @@ class CUDAGraphRunner:
             torch.cuda.synchronize()
 
             graph = torch.cuda.CUDAGraph()
-            with graph_capture(graph, pool=self._pool):
+            with self._capture_graph(graph):
                 self._forward_and_sample_with_temp(
                     bucket, temperature, top_p, top_k, min_p, **forward_kwargs,
                 )
@@ -1812,7 +1862,7 @@ class CUDAGraphRunner:
             torch.cuda.synchronize()
 
             graph = torch.cuda.CUDAGraph()
-            with graph_capture(graph, pool=self._pool):
+            with self._capture_graph(graph):
                 self._forward_and_sample_with_temp(
                     bucket, temperature, top_p, top_k, min_p, **forward_kwargs,
                 )
@@ -1876,7 +1926,7 @@ class CUDAGraphRunner:
         # (corrupts in-flight KV) and which segfaulted under Python 3.12.
         # Isolating each family's failures lets FlashInfer/MLA warm up
         # normally regardless of whether the v1 family can warm up at all.
-        # The v1 bank's smem need is the same for every bucket: decide it once
+        # The v1 bank's smem need is the same for every bucket: decide it once,
         # log one line, and skip the bank rather than fail and warn per bucket.
         v1_unfit = (_v1_bank_unfit_reason(self) if self._mla_template is None else None)
         if v1_unfit is not None and not getattr(self, "_v1_unfit_logged", False):
@@ -2029,6 +2079,7 @@ class CUDAGraphRunner:
         _dummy_rows: bool = False,
         grammar_active: bool | None = None,
         block_table_cols: int | None = None,
+        late_mask: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Populate static buffers, replay graph, return next_tokens + finished.
 
@@ -2063,6 +2114,13 @@ class CUDAGraphRunner:
                 whole step (gpt-oss's window ring) and needs the offset.
             _dummy_rows: every row is a dummy (`measure_replay_costs`); such a model seeds
                 its own per-step state instead of reading the bound step's.
+            late_mask: some rows get their grammar mask after this replay
+                (`GenerationModelRunner.forward_apply_mask`). The step replays one bucket,
+                never the planner's split: each piece of a split overwrites the logits of
+                the piece before (the buckets share one pool), and the second pick needs
+                every row's. After the replay ``self.late_logits`` is a view of the replayed
+                graph's logits, ``[num_reqs, vocab]``, that owns no memory: it holds this
+                step's logits until the next replay of a graph of the same pool.
 
         Returns:
             (next_tokens, finished_i32): each shape [num_reqs] int32 view of
@@ -2098,7 +2156,7 @@ class CUDAGraphRunner:
         # token per row, no in-flight tokens, no cascade; the sampling graphs do not
         # split): each piece is this same call on a slice of the rows.
         if (_bucket is None and plan is not None and sampling_cohort is None
-                and in_flight is None and not cascade_active
+                and in_flight is None and not cascade_active and not late_mask
                 and (bool(flashinfer_active), bool(mla_active)) == self._plan_bank):
             self.last_route = 2             # graph_family.RECUP: the smallest bucket that holds it
             cover = tuple(self._slot_bucket[s] for s in plan.decode_pieces())
@@ -2231,6 +2289,14 @@ class CUDAGraphRunner:
             t = torch.from_numpy(a)
             return t if t.is_contiguous() else t.contiguous()
 
+        late_record = None
+        if late_mask:
+            # Checked before any copy, so a refusal leaves the step to the eager path whole.
+            late_record = getattr(graphs[bucket], "tnd_logits", None)
+            if late_record is None:
+                raise RuntimeError(
+                    f"CUDA-graph bucket {bucket} recorded no logits address; the late "
+                    f"grammar mask cannot read this replay. Run the step eager.")
         logit_bitmasks_cpu = self._bitmask_to_copy(logit_bitmasks_cpu, grammar_active)
         # C++ populate fuses all H2D copies onto the current stream.
         self._buffers.populate(
@@ -2366,10 +2432,64 @@ class CUDAGraphRunner:
                     self.kv_cache._mla_runner = original_mla_runner
                     self._mla_runners[bucket]._plan_valid = False
 
+        if late_record is not None:
+            g = graphs[bucket]
+            if g.tnd_logits_view is None:       # built once per graph, outside any capture
+                g.tnd_logits_view = _logits_view(late_record)
+            self.late_logits = g.tnd_logits_view[:num_reqs]
         return (
             self._static_next_tokens[:num_reqs],
             self._static_finished_i32[:num_reqs],
         )
+
+    def repick(self, logits: torch.Tensor, num_reqs: int, sampling_cohort) -> None:
+        """Pick the step's tokens again, eagerly, from ``logits`` (``[num_reqs, vocab]``),
+        into the static outputs the last `run` returned views of.
+
+        The penalised served step replays the decode graph with ``late_mask=True``,
+        takes the logits it left behind (``self.late_logits``), applies the penalties, and
+        picks here with the same tail the graph ran: the masked argmax for a greedy step
+        (`greedy_pick`, under the step's device grammar bitmask), ``fused_sample`` over the
+        cohort or per-row buffers `run` filled for a sampling step, or the torch chain when
+        that kernel is absent. The graph's own pick is overwritten. Nothing is captured."""
+        n = int(num_reqs)
+        out_tok = self._static_next_tokens[:n]
+        out_fin = self._static_finished_i32[:n]
+        masks = self._u32_logit_bitmasks[:n]
+        if sampling_cohort is None:
+            greedy_pick(logits, masks, self._eos_ids_const, self._has_eos, out_tok, out_fin)
+            return
+        rows_mode = sampling_cohort == ROW_SAMPLING_COHORT
+        if rows_mode:
+            temps, top_ps, top_ks, min_ps = (self._row_temperature[:n], self._row_top_p[:n],
+                                             self._row_top_k_i32[:n], self._row_min_p[:n])
+        else:
+            temps, top_ps, top_ks, min_ps = (self._cohort_temperature[:n], self._cohort_top_p[:n],
+                                             self._cohort_top_k_i32[:n], self._cohort_min_p[:n])
+        if _cops.available("fused_sample"):
+            _cops.fused_sample(logits, masks, temps, top_ks, top_ps, min_ps,
+                               self._sample_seeds[:n], self._sample_offsets[:n],
+                               self._eos_ids_const, out_tok, out_fin)
+            return
+        if _cops.available("apply_grammar_penalty"):
+            _cops.apply_grammar_penalty(logits, masks)
+        if not rows_mode:
+            t, tp, tk, mp = sampling_cohort
+            temps = torch.full((n,), float(t), dtype=torch.float32, device=logits.device)
+            top_ps = torch.full((n,), float(tp), dtype=torch.float32, device=logits.device)
+            top_ks = torch.full((n,), int(tk), dtype=torch.long, device=logits.device)
+            min_ps = torch.full((n,), float(mp), dtype=torch.float32, device=logits.device)
+        else:
+            top_ks = self._row_top_k[:n]
+        picked = sample_rows_tokens(
+            torch.nan_to_num(logits.float(), nan=0.0, posinf=1e4, neginf=-1e4),
+            temps, top_ps, top_ks, min_ps).to(torch.int32)
+        if self._has_eos:
+            done = (picked.unsqueeze(1) == self._eos_ids_const.unsqueeze(0)).any(dim=1)
+        else:
+            done = torch.zeros(n, dtype=torch.bool, device=logits.device)
+        out_tok.copy_(picked)
+        out_fin.copy_(done.to(torch.int32))
 
     def _run_split(self, cover, tok, pos, slot, bt, sl, qsl, si, bitmasks, fi, mla,
                    spec=None):
@@ -2471,7 +2591,7 @@ class CUDAGraphRunner:
         calls then replay the captured graph alone, under the same plan: dummy rows give the
         same plan on every replay, and the decode-step price is the replay's device time,
         not the host's planning. Before this, each timed call re-ran `run`; gpt-oss's sink
-        runners plan a graph step from device lengths, so each plan waited for the stream,
+        runners then planned a graph step from device lengths, so each plan waited for the stream,
         no timing could be proven GPU-bound, and `gpu_ms` ran all its tries with a growing
         pre-roll (1x H100: 78 s for 64 buckets, 13 runs per bucket)."""
         from tnd.graph_fit import time_replays
@@ -2667,10 +2787,10 @@ class CUDAGraphRunner:
         if not below and not above:
             return
         # THE SLOT CAP. One planner family holds `planner_slot_cap` recordings (64); past
-        # that `load_next` hands out nothing and says nothing, largest saving first, so the
-        # small rungs that carry the traffic were the ones left out (gpt-oss-120b, 1x H100,
+        # that `load_next` hands out nothing and says nothing (gpt-oss-120b, 1x H100,
         # 2026-12-08: 9 + 47 + 31 = 87 asked, 3, 5, 6, 7, 9... never recorded). Ask for no
-        # more than the free slots, the rungs at or below 128 first, and name the rest.
+        # more than the free slots, the rungs that save the largest share of padding first
+        # (`decode_graph_ladder_within_slots`), and name the rest.
         cap = graph_family.planner_slot_cap(host.planner)
         try:
             used = len(graph_family.planner_recorded_rows(host.planner, fam))
