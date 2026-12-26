@@ -10,8 +10,8 @@ PersistentVolumeClaim for the cache and a ClusterIP Service on port 8000. The ma
 renders with its default values and `model=Qwen/Qwen2.5-7B-Instruct`, without the labels and annotations only
 Helm adds and without the `helm test` pod.
 
-The pod pulls the public image `ghcr.io/iturainfra/qix:0.1.4-cu12` (the tag is the chart's `appVersion` plus
-`-cu12`, and the `image:` line of the manifest). `0.1.4-cu12` is not published yet: until it is, add
+The pod pulls the public image `ghcr.io/iturainfra/qix:0.1.5-cu12` (the tag is the chart's `appVersion` plus
+`-cu12`, and the `image:` line of the manifest). `0.1.5-cu12` is not published yet: until it is, add
 `--set image.tag=0.1.3-cu12` to the Helm command, or write `0.1.3-cu12` in the manifest's `image:` line. No login is needed. The image is about 10 GB compressed, so the
 first start spends minutes on the pull. For another release, set `image.tag`. The chart is not published to a
 chart repository; it is used from a copy of the repository (below).

@@ -1,7 +1,7 @@
 # Cloud recipes
 
 Each recipe starts qix on one rented GPU with one command or one form, and serves the OpenAI API on port 8000.
-Every recipe runs the same container image, `ghcr.io/iturainfra/qix:0.1.4-cu12`, and reads the same settings.
+Every recipe runs the same container image, `ghcr.io/iturainfra/qix:0.1.5-cu12`, and reads the same settings.
 That tag is not published yet: use `0.1.3-cu12` in its place until it is. The files are in
 [`deploy/recipes/`](https://github.com/Iturainfra/qix/tree/main/deploy/recipes) of the repository.
 
@@ -75,7 +75,7 @@ sky down qix                    # stop paying
   VM mounted at `/cache`.
 - The container runs as your VM user's uid, so it can write `~/qix-cache`. The settings reach it through a file,
   `~/.qix.env` (mode 600), so they survive the `sudo docker` fallback.
-- `--image-id docker:ghcr.io/iturainfra/qix:0.1.4-cu12` (running the task inside the image, as on Kubernetes or RunPod)
+- `--image-id docker:ghcr.io/iturainfra/qix:0.1.5-cu12` (running the task inside the image, as on Kubernetes or RunPod)
   is not supported. SkyPilot installs its runtime inside such a container with root or sudo, and the qix image runs
   as uid 1000 without sudo.
 - For a gated model, add `--secret HF_TOKEN`; SkyPilot reads the value from your shell and hides it in its output.

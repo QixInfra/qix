@@ -4,7 +4,7 @@ The qix container image runs the server with one command on any x86_64 Linux mac
 driver and the NVIDIA Container Toolkit. The image is `linux/amd64` only. Nothing else is installed on the machine:
 the image holds Python, torch, the CUDA libraries and qix.
 
-The image is on GitHub Container Registry as `ghcr.io/iturainfra/qix:<version>-cu12`; pulling it needs no login. `0.1.4-cu12` is not published yet: use `0.1.3-cu12` until it is. The
+The image is on GitHub Container Registry as `ghcr.io/iturainfra/qix:<version>-cu12`; pulling it needs no login. `0.1.5-cu12` is not published yet: use `0.1.3-cu12` until it is. The
 download is about 10.1 GB compressed (4 min 14 s on one test machine). Pin the version tag rather than `latest`
 ([Tags](#tags)).
 
@@ -125,7 +125,7 @@ port published on `127.0.0.1`:
 QIX_MODEL=Qwen/Qwen2.5-7B-Instruct docker compose -f deploy/docker/compose.yaml up -d
 ```
 
-The file uses `ghcr.io/iturainfra/qix:0.1.4-cu12`. Compose reads `QIX_MODEL` for every command, so `docker compose ps`
+The file uses `ghcr.io/iturainfra/qix:0.1.5-cu12`. Compose reads `QIX_MODEL` for every command, so `docker compose ps`
 and `docker compose down` stop with an interpolation error unless `QIX_MODEL` is set too.
 
 ## The cache volume and file owners
@@ -138,13 +138,13 @@ directory (`-v /srv/qix-cache:/cache`) must be writable by uid `1000`, or run th
 
 | Tag | What it holds |
 |---|---|
-| `ghcr.io/iturainfra/qix:<version>-cu12` | one release, for example `0.1.4-cu12`, on CUDA 12.9: `iturai-qix==<version>` from PyPI |
+| `ghcr.io/iturainfra/qix:<version>-cu12` | one release, for example `0.1.5-cu12`, on CUDA 12.9: `iturai-qix==<version>` from PyPI |
 | `ghcr.io/iturainfra/qix:latest` | meant to be the newest release |
 
 Every image is at `ghcr.io/iturainfra/qix`, 0.1.3 included. An address with another owner is from one of the
-repository's earlier names and does not pull. There is no image for 0.1.0 or 0.1.2.
+repository's earlier names and does not pull. There is no image for 0.1.0, 0.1.2 or 0.1.4.
 
-Each image from 0.1.4 on carries a signed build provenance attestation:
+Each image from 0.1.5 on carries a signed build provenance attestation:
 `gh attestation verify oci://ghcr.io/iturainfra/qix:<tag> --owner Iturainfra`. The command refuses the 0.1.3 image,
 which was built under an earlier name.
 

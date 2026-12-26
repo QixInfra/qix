@@ -21,7 +21,7 @@ What is published today, checked 2026-12-25:
 - The `.deb` and `.rpm` packages, on the GitHub release v0.1.3. v0.1.4 has none.
 - The container image `ghcr.io/iturainfra/qix`, tags `0.1.3-cu12` and `latest`. Both hold release 0.1.3 from the
   same commit, but they are different builds: `latest` was built on 2026-12-08 and `0.1.3-cu12` on 2026-12-10.
-  `0.1.4-cu12` is not published yet.
+  Release 0.1.4 has no image, and `0.1.5-cu12` is not published yet.
 - One Google Cloud machine image, in family `qix` of project `iturai-qix-images`
   ([cloud-images.md](cloud-images.md)).
 

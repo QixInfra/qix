@@ -17,7 +17,7 @@ type: Custom**:
 
 | Field | Value |
 |---|---|
-| Container URL | `ghcr.io/iturainfra/qix:0.1.4-cu12` |
+| Container URL | `ghcr.io/iturainfra/qix:0.1.5-cu12` |
 | Container port | `8000` |
 | Health route | `/health` |
 | Container arguments | empty: the image's entry point starts `qix-serve` |
