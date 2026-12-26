@@ -103,7 +103,7 @@ spec:
         runAsUser: 1000
       containers:
         - name: qix
-          image: "ghcr.io/iturainfra/qix:0.1.4-cu12"
+          image: "ghcr.io/iturainfra/qix:0.1.5-cu12"
           imagePullPolicy: IfNotPresent
           envFrom:
             - configMapRef:
