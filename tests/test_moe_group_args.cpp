@@ -32,6 +32,13 @@ TEST(MoeGroupArgs, EachExpertPointsAtItsOwnRowsWeightsAndScales) {
   EXPECT_EQ(e0.rows, 3);
   EXPECT_EQ(e0.x_elem, 0);
   EXPECT_EQ(e0.w_byte, 0);
+  // gpt-oss-120b down on sm_90: the kernel's N and K are 2944 and the scales are
+  // stored at them; the weights and x keep 2880.
+  const auto down = group_view(offsets.data(), 2, 2944, 2944, kBits, kGroup, 2880, 2880, 2880);
+  EXPECT_EQ(down.w_byte, 2 * int64_t{2880} * 2880 / 2);
+  EXPECT_EQ(down.scale_elem, 2 * (2944 / kGroup) * int64_t{2944});
+  EXPECT_EQ(down.x_elem, 3 * 2880);
+  EXPECT_EQ(down.out_elem, 3 * 2944);
 }
 
 // Boundary: an expert with no rows is an empty group, and a decreasing pair (a

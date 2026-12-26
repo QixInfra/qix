@@ -242,7 +242,7 @@ configure() {
 image() {
     img=$(value_of QIX_IMAGE "$RUN_ENV")
     [ -n "$img" ] || img=$(value_of QIX_IMAGE "$IMAGE_FILE")
-    printf '%s\n' "${img:-ghcr.io/iturintel/qix:latest}"
+    printf '%s\n' "${img:-ghcr.io/iturainfra/qix:latest}"
 }
 
 doctor() {

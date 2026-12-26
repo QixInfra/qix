@@ -112,7 +112,7 @@ MIN_GLIBC = (2, 28)
 MIN_PYTHON = (3, 10)
 # setup.py CUDA_DEPENDENCIES: the range a CUDA wheel requires (tests/test_doctor.py checks they agree).
 # The ceiling is the newest release with prebuilt cu128 kernels. FlashInfer 0.7 has not been measured on a GPU
-#, so 0.7 or later is a WARN.
+# so 0.7 or later is a WARN.
 FLASHINFER_FLOOR = "0.6.13"
 FLASHINFER_CEILING = "0.6.18"
 FLASHINFER_UNSUPPORTED = "0.7"

@@ -2,9 +2,9 @@
 # Written by oss/prepare_public.py from the private repository (oss/public-mkdocs.yml).
 site_name: qix
 site_description: A quick inference engine. Tunes itself to your GPU, layer by layer.
-site_url: https://iturintel.github.io/qix/
-repo_url: https://github.com/Iturintel/qix
-repo_name: Iturintel/qix
+site_url: https://iturainfra.github.io/qix/
+repo_url: https://github.com/Iturainfra/qix
+repo_name: Iturainfra/qix
 edit_uri: edit/main/docs/user/
 docs_dir: docs/user
 strict: true

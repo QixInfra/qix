@@ -1,7 +1,7 @@
 #!/bin/sh
 # qix container entrypoint: turn the qix settings into qix-serve flags, check the machine, then exec the server.
 #
-#   docker run --gpus all -p 8000:8000 -v qix:/cache ghcr.io/iturintel/qix Qwen/Qwen2.5-7B-Instruct [qix-serve flags]
+#   docker run --gpus all -p 8000:8000 -v qix:/cache ghcr.io/iturainfra/qix Qwen/Qwen2.5-7B-Instruct [qix-serve flags]
 #
 # The settings every qix channel shares (docs/user/container.md):
 #   QIX_MODEL       Hugging Face id or local path. The first argument, when it is not a flag, sets it too.
@@ -19,7 +19,7 @@
 # An image without `qix-doctor` skips the check. QIX_SKIP_DOCTOR=1 skips it too.
 #
 # If the first argument is a command found on PATH and has no `/` (bash, qix-doctor, python), it runs instead of
-# the server: `docker run --rm -it ghcr.io/iturintel/qix bash`.
+# the server: `docker run --rm -it ghcr.io/iturainfra/qix bash`.
 set -eu
 set -f  # no file-name expansion anywhere: QIX_ARGS words are never globs
 
@@ -111,8 +111,8 @@ qix-entrypoint: no model given.
 
 Pass a Hugging Face model id or a local path as the first argument, or set QIX_MODEL:
 
-  docker run --gpus all -p 8000:8000 -v qix:/cache ghcr.io/iturintel/qix Qwen/Qwen2.5-7B-Instruct
-  docker run --gpus all -p 8000:8000 -v qix:/cache -e QIX_MODEL=Qwen/Qwen2.5-7B-Instruct ghcr.io/iturintel/qix
+  docker run --gpus all -p 8000:8000 -v qix:/cache ghcr.io/iturainfra/qix Qwen/Qwen2.5-7B-Instruct
+  docker run --gpus all -p 8000:8000 -v qix:/cache -e QIX_MODEL=Qwen/Qwen2.5-7B-Instruct ghcr.io/iturainfra/qix
 
 A gated model also needs -e HF_TOKEN=<your token>. More: docs/user/container.md in the qix repository.
 EOF

@@ -12,7 +12,8 @@
 # prune hook are replaced by a fixed config from `configs.py` (which keeps upstream's
 # Blackwell + Triton < 3.8 two-warp rule). One line changed so the interpreter runs the kernel:
 # the chunk loop variable is cast with `tl.cast(i_t, tl.int64)` instead of `i_t.to(tl.int64)`
-# (the same operation when compiled).
+# (the same operation when compiled). Added (TND, 2026-12-24): `PREFETCH` loads each chunk's u and
+# g one chunk ahead (`configs.fwd_h`); off, the kernel is upstream's.
 
 import torch
 import triton
@@ -58,6 +59,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     SAVE_NEW_VALUE: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    PREFETCH: tl.constexpr = False,
 ):
     pid = tl.program_id(0).to(tl.int64)
     NV = tl.cdiv(V, BV)
@@ -147,12 +149,37 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
                 m_h0_4 = m_k4[:, None] & m_v[None, :]
                 b_h4 += tl.load(p_h0_4, mask=m_h0_4, other=0.0).to(tl.float32)
 
+    if PREFETCH:
+        # TND: u and g of chunk 0. See the loop.
+        o_tn = tl.arange(0, BT).to(tl.int64)
+        m_tn = o_tn < T
+        b_u_next = tl.load(v + o_tn[:, None] * (HV*V) + o_v[None, :], mask=m_tn[:, None] & m_v[None, :], other=0.0)
+        if USE_G:
+            # A zero-length row (a graph's filler row) has no last token: the mask skips the read.
+            b_g_last_next = tl.load(g + tl.minimum(T - 1, BT - 1).to(tl.int64) * HV, mask=T > 0, other=0.0)
+            b_g_next = tl.load(g + o_tn * HV, mask=m_tn, other=0.0)
+
     # main recurrence
     for i_t in range(NT):
         # TND: tl.cast, not i_t.to(): under TRITON_INTERPRET=1 the loop variable is a Python int.
         i_t_int64 = tl.cast(i_t, tl.int64)
         o_t = i_t_int64 * BT + tl.arange(0, BT)
         m_t = o_t < T
+        if PREFETCH:
+            # TND: u and g feed no `tl.dot`, so Triton's pipeliner does not prefetch them. Loaded
+            # where they are used, each waits a full memory round trip on this program's serial
+            # path, twice a chunk. Here each is loaded one chunk ahead, so the wait overlaps this
+            # chunk's work. Past the row's last chunk the masks read nothing (the g_last index
+            # clamps to the row's last token).
+            b_u_cur = b_u_next
+            o_tn = o_t + BT
+            m_tn = o_tn < T
+            b_u_next = tl.load(v + o_tn[:, None] * (HV*V) + o_v[None, :], mask=m_tn[:, None] & m_v[None, :], other=0.0)
+            if USE_G:
+                b_g_last_cur = b_g_last_next
+                b_g_cur = b_g_next
+                b_g_last_next = tl.load(g + tl.minimum(T - 1, i_t_int64 * BT + 2 * BT - 1).to(tl.int64) * HV)
+                b_g_next = tl.load(g + o_tn * HV, mask=m_tn, other=0.0)
         if STATE_V_FIRST:
             p_h1 = h + i_t_int64 * HV*K*V + o_v[:, None] * K + o_k1[None, :]
             m_h1 = m_v[:, None] & m_k1[None, :]
@@ -204,8 +231,11 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_w = w + o_t[:, None] * (HV*K) + o_k4[None, :]
             b_w = tl.load(p_w, mask=m_t[:, None] & m_k4[None, :], other=0.0)
             b_v = tl.dot(b_w, b_h4.to(b_w.dtype), b_v)
-        p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
-        b_v = tl.load(p_v, mask=m_t[:, None] & m_v[None, :], other=0.0) - b_v
+        if PREFETCH:
+            b_v = b_u_cur - b_v
+        else:
+            p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
+            b_v = tl.load(p_v, mask=m_t[:, None] & m_v[None, :], other=0.0) - b_v
 
         if SAVE_NEW_VALUE:
             p_v = v_new + o_t[:, None] * (HV*V) + o_v[None, :]
@@ -213,9 +243,13 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
         last_idx = min((i_t + 1) * BT, T) - 1
         if USE_G:
-            b_g_last = tl.load(g + last_idx.to(tl.int64) * HV).to(tl.float32)
-            p_g = g + o_t * HV
-            b_g = tl.load(p_g, mask=m_t, other=0.0).to(tl.float32)
+            if PREFETCH:
+                b_g_last = b_g_last_cur.to(tl.float32)
+                b_g = b_g_cur.to(tl.float32)
+            else:
+                b_g_last = tl.load(g + last_idx.to(tl.int64) * HV).to(tl.float32)
+                p_g = g + o_t * HV
+                b_g = tl.load(p_g, mask=m_t, other=0.0).to(tl.float32)
             b_v = b_v * tl.where(m_t, exp2(b_g_last - b_g), 0)[:, None]
             b_g_last = exp2(b_g_last)
         if USE_GK:

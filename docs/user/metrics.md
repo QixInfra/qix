@@ -17,6 +17,9 @@ A host without the `tnd-metrics` group and the `/run/tnd` directory records no r
 its ranks emit none of the `vllm:` families. Only the `.deb` packaging creates those two. Such a
 rank still emits the token counters and the out-of-memory counters.
 
+A rank with an add-on that listens to engine events also emits the
+[event queue counters](#event-queue-counters).
+
 `/metrics` has no authentication. See [trusted-network.md](trusted-network.md).
 
 Terms used on this page:
@@ -53,8 +56,16 @@ carries `engine="0"` and `model_name="<served model id>"`.
 The three histograms count successful requests only. The bucket bounds are vLLM's
 (`csrc/server/engine_metrics_page.h:119`, `csrc/server/engine_metrics_page.h:129`, `csrc/server/engine_metrics_page.h:138`).
 
-These seven are the only `vllm:` families the server writes. vLLM families that qix does not
-emit:
+The server also writes `vllm:cache_config_info`, a gauge fixed at 1 (`render_cache_config_prometheus` in
+`csrc/server/prom_render.cpp`). A router reads its labels to learn the engine's KV layout:
+
+| Label | Meaning |
+|---|---|
+| `block_size` | tokens per KV block: 16 by default, 128 on V4 |
+| `num_gpu_blocks` | KV blocks in the pool; left out when the process does not record request metrics |
+| `engine` | `"0"`; the node router replaces it with the copy index |
+
+It has no `model_name` label, as in vLLM. vLLM families that qix does not emit:
 
 | vLLM family | What qix has instead |
 |---|---|
@@ -146,6 +157,105 @@ Rendered by `ServeLoop::oom_prometheus` (`csrc/server/serve_loop.cpp:2795`). The
 | `tnd_forward_oom_total` | counter | steps whose model forward ran out of GPU memory; the server kept serving |
 | `tnd_forward_oom_requeued_rows_total` | counter | rows of those steps put back in the waiting queue |
 | `tnd_forward_oom_failed_rows_total` | counter | rows of those steps that failed |
+
+### Grammar compile counters
+
+The structured-output compiler counts what its limits and its compile lanes did
+([configuration.md](configuration.md#limits-on-structured-output-requests)). A lane is a queue of compiles: `short` holds
+compiles estimated as quick, `long` holds those estimated as slow. Rendered by `GrammarCompilerService::prometheus`
+(`csrc/server/grammar_compiler.cpp`), which the `/metrics` handler calls (`csrc/server/http_server.cpp`).
+
+**A rank renders these families only when structured output is on** (the start-up line `structured output ON`). Each
+series carries `model_name`. Every counter counts since the process started.
+
+| Family | Type | Extra labels | Meaning |
+|---|---|---|---|
+| `tnd_grammar_compile_waiting` | gauge | `lane` = `short` or `long` | compiles waiting for a compile slot |
+| `tnd_grammar_compile_running` | gauge | `lane` = `short`, `long` or `recounted` | compiles running. `recounted`: compiles estimated as quick that ran past 1 s; they hold no slot |
+| `tnd_grammar_compile_admitted_total` | counter | `lane` = `short` or `long` | compiles that got a slot |
+| `tnd_grammar_compile_refusals_total` | counter | `reason`, below | compiles not run |
+| `tnd_grammar_compile_gate_errors_total` | counter | | calls of the compile gate (a plugin) that threw; the compile ran anyway |
+| `tnd_grammar_compile_recounts_total` | counter | | compiles estimated as quick that ran past 1 s and were recounted |
+| `tnd_grammar_compile_cache_lookups_total` | counter | `result` = `hit`, `miss` or `joined` | requests with a grammar. `hit`: compiled before, no slot taken. `miss`: this request compiled it. `joined`: it waited for the compile another request had started |
+
+The `reason` label of `tnd_grammar_compile_refusals_total`, with the status the client got:
+
+| `reason` | Status | When |
+|---|---|---|
+| `run_cost` | `400` | the estimated cost of a row of optional items is past `TND_GRAMMAR_MAX_RUN_COST` |
+| `compile_cost` | `400` | the estimated cost of the whole constraint is past `TND_GRAMMAR_MAX_COMPILE_COST` |
+| `text_size` | `400` | a text is past `TND_GRAMMAR_MAX_TEXT_BYTES`, or a JSON schema is past `TND_GRAMMAR_MAX_SCHEMA_BYTES` |
+| `unreadable` | `400` | the estimate could not read a text that XGrammar would have compiled |
+| `queue_full_short` | `503` | the short lane's queue is full (`TND_GRAMMAR_MAX_WAITING_SHORT`) |
+| `queue_full_long` | `503` | the long lane's queue is full (`TND_GRAMMAR_MAX_WAITING_LONG`); a slow compile past half of the HTTP workers got no slot within 1 s; or a request would join a slow compile past that half after the compile had had its place for 1 s |
+| `deadline` | `503` | the request's `X-Request-Deadline-Ms` passed while it waited for a slot |
+| `gate` | the gate's own status, `429` by default | the compile gate (a plugin) refused the compile |
+
+`queue_full_long` counts compiles and the requests refused before they joined one, not every `503` of the long lane.
+When a slow compile past the half gets no slot within 1 s, the requests that had joined it get the same `503`. Each of
+them counts once in `tnd_grammar_compile_cache_lookups_total{result="joined"}` and not in `queue_full_long`. A request
+refused before it joins (the last case of `queue_full_long` above) counts in `queue_full_long` and in no `result` of
+`tnd_grammar_compile_cache_lookups_total`.
+
+When the rank records request metrics, a refused request also counts once in `tnd_request_failures_total`
+(`render_failure_prometheus`, `csrc/server/prom_render.cpp`), by `error_code`: `400` for a limit, `503` for a full
+queue, `timeout` for a passed deadline, and the gate's status for a gate refusal (`unknown` for a `429`).
+
+### Event queue counters
+
+An add-on that listens to engine events (an `EVENTS` provider, see [plugins.md](plugins.md)) collects
+them from queues the engine owns. The engine counts what it wrote to each queue, what it lost and
+what still waits. These five families show those counts, so an operator can see loss and backlog
+without asking the add-on. Rendered by `render_events_prometheus` (`csrc/server/prom_render.cpp`)
+from `EventBus::stats` (`csrc/plugin_host/events.cpp`), last on the page.
+
+**A rank renders these families only when an add-on subscribed to at least one event class.** With
+no such add-on the page has none of these lines.
+
+The only label is `class`: `security`, `admin`, `usage`, `fault` or `operations`. A class the add-on
+did not subscribe to has no series. There is no `model_name` label and no tenant label.
+
+| Family | Type | Meaning |
+|---|---|---|
+| `tnd_events_written_total` | counter | event records the engine produced for the class, lost ones included |
+| `tnd_events_lost_total` | counter | event records lost: the class's queue was full, or the fault hand-off was |
+| `tnd_events_waiting` | gauge | records written and not yet collected by the add-on |
+| `tnd_events_queue_size` | gauge | the most records the class's queue holds; fixed at start from the running config |
+| `tnd_events_seconds_since_collected` | gauge | seconds since the add-on last collected the class |
+
+How to read them:
+
+- **Records that reached the queue** are `tnd_events_written_total - tnd_events_lost_total`. The
+  difference is never negative. The two counts are not read at one instant, so while records are
+  being written the difference can be short by the few writes in flight during the scrape.
+- **Both counters start at 0 when the add-on attaches**, which happens once, at start.
+- **`tnd_events_waiting` counts a record until the add-on's collection call has returned with it.** An
+  add-on stuck inside that call still shows the records it was handed. **`operations` is the
+  exception:** its gauge is the records still in the ring, and a record leaves the ring when the
+  collection call takes it. So an add-on stuck inside that call can show `operations` waiting 0 until
+  the engine writes more. Use `tnd_events_seconds_since_collected` to see a stuck add-on.
+- **`tnd_events_seconds_since_collected` restarts when a collection call ends** that took a record of
+  the class, or found none waiting. An idle server whose add-on keeps collecting stays near 0. Before
+  the first collection it counts from the moment the add-on attached.
+- **A full `usage` queue refuses new requests with `503`; it loses no record.** A request holds its
+  place in the `usage` queue from admission, before its record exists. Those held places are not in
+  `tnd_events_waiting`, so that gauge can read below `tnd_events_queue_size` while requests are
+  refused. `tnd_events_lost_total{class="usage"}` does not count those refusals.
+- **Behind the node router** each series also carries `tnd_copy="<index>"`, which the router adds
+  ([How a copy's series are labelled](#how-a-copys-series-are-labelled)).
+
+#### Alert to set
+
+Alert when either of these holds for any class:
+
+- **Any loss:** `increase(tnd_events_lost_total[5m]) > 0`.
+- **No collection for more than 60 seconds:** `tnd_events_seconds_since_collected > 60`.
+
+The second rule fires when the add-on has stopped collecting, has hung inside a collection call, or
+never started. Then `tnd_events_waiting` climbs to `tnd_events_queue_size`. After that the
+`security`, `admin` and `usage` classes block or refuse the action they record (the add-on chooses
+which), and `fault` and `operations` records are lost. The 60 seconds is a suggested starting value,
+not a measured one.
 
 ## Refused requests
 

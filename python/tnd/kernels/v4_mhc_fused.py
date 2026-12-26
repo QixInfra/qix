@@ -1039,7 +1039,7 @@ def _choice(name: str, raw, choices, default: int) -> int:
     return v
 
 
-# THE MEASURED TILE (F2 of): per (hidden size D
+# THE MEASURED TILE (F2 of): per (hidden size D,
 # form), the `(BLOCK_M, num_warps)` that timed fastest at the largest
 # calibration row counts (`calibrate_tile`, run at model load after
 # `calibrate_tiled`). The env flags and the explicit arguments override it;

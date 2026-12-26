@@ -383,7 +383,8 @@ class GatesTest(unittest.TestCase):
     def test_kernel_refuses_cpu_tensors(self):
         c = _arena("overlap", 4, 0)
         mod = _module("overlap")
-        with self.assertRaises(RuntimeError):
+        # Under TRITON_INTERPRET=1 (/kernel-preflight) the kernel takes CPU tensors on purpose.
+        with mock.patch.dict(os.environ, {"TRITON_INTERPRET": "0"}), self.assertRaises(RuntimeError):
             cp.compressor_feed(c, 1, torch.zeros(1, 4, dtype=torch.long), torch.tensor([4]),
                                torch.tensor([4]), torch.zeros(4, 32), torch.zeros(4, 32), mod.ape,
                                mod.norm.weight, mod.norm.eps, FREQS, RD, False)

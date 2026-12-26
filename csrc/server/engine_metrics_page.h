@@ -61,9 +61,11 @@ inline constexpr char kUnknownModelName[] = "unknown";
 // ---------------------------------------------------------------------------
 // Terminal counter slots (ABI §1.3)
 //
-// Four success slots then ten failure slots. Producers exist today (grep of
-// csrc, 2026-11-25) for 0, 1, 3, 4, 6, 7, 9, 10, 11 and 12; the rest are
-// pre-exposed at zero and no behaviour is added merely to make one nonzero.
+// Four success slots then ten failure slots. Every slot has a producer except
+// 2 (tool_calls) and 8 (retired), by a grep of csrc on 2026-12-26. Slots 5
+// (404) and 13 (unknown) are produced only for a compile the gate refused
+// (http_server.cpp, grammar_timeout_slot). A slot with no producer is exposed
+// at zero, and no behaviour is added merely to make one nonzero.
 // ---------------------------------------------------------------------------
 
 enum class TerminalSlot : uint32_t {
@@ -89,7 +91,9 @@ enum class TerminalSlot : uint32_t {
                                  // deadline passed while the request waited
                                  // (ServeLoop::expire_deadlines; HTTP 503)
   kFailedCancelled = 10,         // failed{error_code="cancelled"}
-  kFailedOom = 11,               // failed{error_code="oom"} — no producer
+  kFailedOom = 11,               // failed{error_code="oom"}: a row of a step
+                                 // whose forward ran out of GPU memory and
+                                 // failed (ServeLoop::recover_forward_oom_)
   kFailedEngineUnavailable = 12, // failed{error_code="engine_unavailable"}
   kFailedUnknown = 13,           // failed{error_code="unknown"}
 };

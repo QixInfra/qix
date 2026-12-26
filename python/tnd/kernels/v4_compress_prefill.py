@@ -35,7 +35,7 @@ A second entry point, `compressor_feed`, is the same work for SEGMENTS that star
 anywhere -- chunk 2+ of a chunked prefill, a prefix-cache suffix, a decode row --
 seeded from the fp32 ring the earlier tokens left. It replaces the torch chain
 `V4PagedCompressor.feed_chunk` + `finish_entry` + `write_entries_at` behind
-``TND_V4_FEED_FUSED=1``. Its torch twin
+``TND_V4_FEED_FUSED=1``. Its torch twin,
 `compressor_feed_torch`, runs on the CPU and is what the tests pin to the serial
 reference `V4PagedCompressor._feed_chunk_serial`.
 """

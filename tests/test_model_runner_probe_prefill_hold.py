@@ -86,6 +86,28 @@ def test_the_probe_keeps_its_prefill_runner_and_counts_it_back():
     src = inspect.getsource(R._measure_memory)
     i_hold, i_rel = src.index("hold = self._prefill_graph_runner"), src.index("self._release_kv()\n            self._probe_prefill_hold = hold")
     assert i_hold < i_rel
-    assert "u1 - u2 - probe_bytes + hold_res" in src
+    assert "u1 - u2 - (0 if pinned else probe_bytes) + hold_res" in src
+    # The hold lets the probe's KV cache go before `_release_kv`.
+    assert src.index("hold.detach_pool()") < i_rel
     assert "held0 - hold_alloc" in src
     assert "self._drop_probe_prefill_hold()" in inspect.getsource(R._setup_graphs)
+
+
+def test_the_kept_runner_lets_the_probe_cache_go():
+    # The kept runner referenced the probe's KV cache and its FlashInfer template, so
+    # `_release_kv` freed neither (0.91 GiB on one RTX 5070, 2026-12-20). `detach_pool`
+    # drops both and keeps the per-bucket runners that the bisection needed.
+    import gc
+    import weakref
+
+    class Cache:
+        pass
+    cache, template, runners = Cache(), Cache(), {128: object()}
+    r = object.__new__(pcg.PrefillCUDAGraphRunner)
+    r.kv_cache, r._fi_prefill_template, r._fi_prefill_runners = cache, template, runners
+    ref = weakref.ref(cache)
+    del cache
+    r.detach_pool()
+    gc.collect()
+    assert ref() is None and r._fi_prefill_template is None
+    assert r._fi_prefill_runners is runners

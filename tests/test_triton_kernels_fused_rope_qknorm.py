@@ -67,3 +67,85 @@ def test_fused_qkv_norm_rope_matches_eager(dtype, tol):
     torch.testing.assert_close(got_q, want_q, atol=tol, rtol=tol)
     torch.testing.assert_close(got_k, want_k, atol=tol, rtol=tol)
     assert torch.equal(got_v, want_v)
+
+
+def _gated_eager(qkv, hq, hk, d, rd, qw, kw, eps, rope, positions):
+    """The eager path of `Qwen3XGatedAttention._project_qkv` (qwen3_x_moe.py) before the
+    fused kernel: split the q/gate pairs, zero-centred norms (``1 + w`` in fp32, rounded
+    once), RoPE on the first ``rd`` dims of every head, the rest passed through."""
+    t = qkv.shape[0]
+    qg, k, v = qkv.split([2 * hq * d, hk * d, hk * d], dim=-1)
+    q, gate = qg.reshape(t, hq, 2 * d).chunk(2, dim=-1)
+
+    def norm(x, w):
+        xf = x.float()
+        return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+                * (1.0 + w.float())).to(x.dtype)
+
+    q = norm(q.reshape(-1, d), qw).view(t, hq, d)
+    k = norm(k.reshape(-1, d), kw).view(t, hk, d)
+    q_rot, k_rot = rope(q[..., :rd].contiguous(), k[..., :rd].contiguous(), positions)
+    q = torch.cat([q_rot, q[..., rd:]], dim=-1)
+    k = torch.cat([k_rot, k[..., rd:]], dim=-1)
+    return q, k, v.reshape(t, hk, d), gate.reshape(t, hq * d)
+
+
+@pytest.mark.parametrize("dtype,tol", [(torch.float32, 1e-5), (torch.bfloat16, 2e-2)])
+def test_fused_gated_qkv_norm_partial_rope_matches_eager(dtype, tol):
+    """Qwen3.6-35B-A3B full-attention geometry: 16 q heads with their gates, 2 KV heads,
+    head_dim 256, RoPE on 64 dims. Tolerance as the Qwen3 test above; v and the gate are
+    bit-equal (a copy and a view)."""
+    from tnd.kernels.triton_kernels import fused_gated_qkv_norm_rope_split
+    from tnd.rotary_embedding import RotaryEmbedding
+
+    hq, hk, d, rd, t, eps = 16, 2, 256, 64, 5, 1e-6
+    gen = torch.Generator().manual_seed(1)
+    width = (2 * hq + 2 * hk) * d
+    qkv = (torch.randn(t, width + 64, generator=gen) * 3.0).to(dtype)[:, :width].to(DEVICE)
+    # The checkpoint stores w and the norm multiplies by 1 + w; the kernel takes 1 + w.
+    qw = (torch.rand(d, generator=gen) - 0.5).to(dtype).to(DEVICE)
+    kw = (torch.rand(d, generator=gen) - 0.5).to(dtype).to(DEVICE)
+    positions = torch.tensor([0, 1, 37, 1000, 4095], dtype=torch.long, device=DEVICE)
+    rope = RotaryEmbedding(rd, max_position=4096, base=10_000_000.0).to(DEVICE)
+
+    want_q, want_k, want_v, want_g = _gated_eager(qkv, hq, hk, d, rd, qw, kw, eps, rope,
+                                                  positions)
+    got_q, got_k, got_v, got_g = fused_gated_qkv_norm_rope_split(
+        qkv, hq, hk, d, rd, qw.float() + 1.0, kw.float() + 1.0, eps, eps,
+        rope.cos_cached, rope.sin_cached, positions)
+
+    for got in (got_q, got_k, got_v):
+        assert got.dtype == dtype and got.is_contiguous()
+    torch.testing.assert_close(got_q, want_q, atol=tol, rtol=tol)
+    torch.testing.assert_close(got_k, want_k, atol=tol, rtol=tol)
+    # The pass-through dims carry the rounded norm: the same rounding as eager, up to the
+    # sum-of-squares order.
+    torch.testing.assert_close(got_q[..., rd:], want_q[..., rd:], atol=tol, rtol=tol)
+    assert torch.equal(got_v, want_v)
+    assert got_g.shape == (t, hq, d) and got_g.data_ptr() == qkv.data_ptr() + d * qkv.element_size()
+    assert torch.equal(got_g.reshape(t, hq * d), want_g)
+    with pytest.raises(ValueError):     # a rotary dim wider than the head: the eager path runs
+        fused_gated_qkv_norm_rope_split(qkv, hq, hk, d, 2 * d, qw.float() + 1.0,
+                                        kw.float() + 1.0, eps, eps, rope.cos_cached,
+                                        rope.sin_cached, positions)
+
+
+@pytest.mark.parametrize("dtype,tol", [(torch.float32, 1e-5), (torch.bfloat16, 2e-2)])
+def test_sigmoid_gate_mul_reads_the_strided_gate_view(dtype, tol):
+    """The output gate on the strided ``[T, heads, D]`` view of the projection row equals
+    eager ``x * torch.sigmoid(gate)`` on its contiguous copy, within one rounding of the
+    storage dtype (``tl.sigmoid`` and torch's sigmoid may differ in the last bit)."""
+    from tnd.kernels.triton_kernels import sigmoid_gate_mul
+
+    hq, hk, d, t = 16, 2, 256, 3
+    gen = torch.Generator().manual_seed(2)
+    qkv = (torch.randn(t, (2 * hq + 2 * hk) * d, generator=gen) * 4.0).to(dtype).to(DEVICE)
+    gate = qkv[:, : 2 * hq * d].unflatten(-1, (hq, 2, d))[:, :, 1]
+    x = torch.randn(t, hq * d, generator=gen).to(dtype).to(DEVICE)
+
+    got = sigmoid_gate_mul(x, gate)
+    want = x * torch.sigmoid(gate.reshape(t, hq * d))
+    assert got.dtype == dtype and got.is_contiguous() and got.shape == (t, hq * d)
+    torch.testing.assert_close(got, want, atol=tol, rtol=tol)
+    with pytest.raises(ValueError):     # a gate of another shape: the eager ops run
+        sigmoid_gate_mul(x, gate[:, :-1])

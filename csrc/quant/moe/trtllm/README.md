@@ -61,7 +61,7 @@ refused every gpt-oss shape before they were in place):
 
 | need | where qix provides it |
 |---|---|
-| **Prebuilt TMA descriptors.** For a grouped kernel `can_implement` refuses null `ptr_A_prebuilt_tma_desc` / `ptr_B_prebuilt_tma_descs`. The mainloop never builds its own: it loads weights through one 3D descriptor indexed by the group (`a_l_coord = current_group_idx_`) and activations through `ptr_B_prebuilt_tma_descs + group`. | `build_tma_descriptors` in `../moe_grouped_gemm.cuh`: a device kernel, one warp per expert, patches the adapter's own template descriptors (address, extents, strides) and publishes them with a release fence. No host sync, so a CUDA graph captures it. |
+| **Prebuilt TMA descriptors.** For a grouped kernel `can_implement` refuses null `ptr_A_prebuilt_tma_desc` / `ptr_B_prebuilt_tma_descs`. The mainloop never builds its own: it loads weights through one 3D descriptor indexed by the group (`a_l_coord = current_group_idx_`) and activations through `ptr_B_prebuilt_tma_descs + group`. | `prepare_groups` in `../moe_grouped_gemm.cuh`: a device kernel, one warp per expert, patches the adapter's own template descriptors (address, extents, strides) and publishes them with a release fence. No host sync, so a CUDA graph captures it. |
 | **Fold-block scales.** Scales are bulk-copied in 64-row × 128-K blocks of 256 bytes, byte `fm*16 + ms*4 + g` holding row `16*ms + fm`, group `g` (`SmemLayoutWeightScaleExpanded`). | `prepare_mxfp4_for_sm90` in `python/tnd/kernels/moe_gemm.py`, once at load. |
 | **K and N in multiples of 128.** `can_implement` wants `K % 128 == 0` and `N % TileM == 0`. | The same load step zero-pads the weights (gpt-oss: 2880 → 2944); x keeps 2880 and TMA zero-fills the rest. |
 

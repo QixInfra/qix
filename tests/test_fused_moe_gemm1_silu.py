@@ -209,18 +209,23 @@ class BitwiseParityGpuTest(unittest.TestCase):
 
 @unittest.skipUnless(_HAVE_STACK, _WHY)
 class ActFp8GateTest(unittest.TestCase):
-    """Phase 4b (W8A8) host-side contracts. The arm is OPT-IN: it changes
-    numerics (per-128-group e4m3 activations — stock block-FP8's W8A8 —
-    where TND's default is W8A16), so the default may flip only after the
-    accuracy + sibling-parity reads."""
+    """W8A8 host-side contracts. W8A8 changes numerics (per-128-group e4m3
+    activations, as stock block-FP8 engines run), so auto turns it on only for
+    the capability it is measured on, and the variable always wins."""
 
-    def test_default_is_off(self):
+    def test_auto_is_on_for_hopper_only_and_the_variable_wins(self):
+        from tnd import config
         from tnd.kernels.fused_moe_triton import act_fp8_enabled
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("TND_MOE_ACT_FP8", None)
-            self.assertFalse(act_fp8_enabled())
-        with mock.patch.dict(os.environ, {"TND_MOE_ACT_FP8": "1"}):
-            self.assertTrue(act_fp8_enabled())
+        self.addCleanup(config._auto_expert_act_fp8.cache_clear)
+        for cap, want in (((9, 0), True), ((8, 9), False), ((10, 0), False), (None, False)):
+            config._auto_expert_act_fp8.cache_clear()
+            with mock.patch("torch.cuda.is_available", return_value=cap is not None), \
+                    mock.patch("torch.cuda.get_device_capability", return_value=cap), \
+                    mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("TND_MOE_ACT_FP8", None)
+                self.assertEqual(act_fp8_enabled(), want, cap)
+                os.environ["TND_MOE_ACT_FP8"] = "0" if want else "1"
+                self.assertEqual(act_fp8_enabled(), not want, cap)
 
     def test_launch_gate_names_each_refusal(self):
         import torch
@@ -271,7 +276,7 @@ class ActFp8GateTest(unittest.TestCase):
         # wedge off for the process).
         import inspect
         from tnd.kernels import fused_moe_triton as m
-        src = inspect.getsource(m.fused_experts_fp8)
+        src = inspect.getsource(m.fused_experts_fp8) + inspect.getsource(m._act_fp8_for_shape)
         for reason in ("device below sm_89", "-aligned", "W8A8 rides it",
                        "non-contiguous activations"):
             self.assertIn(reason, src)

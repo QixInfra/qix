@@ -129,6 +129,32 @@ class IndexValidationTest(unittest.TestCase):
         batch = _batch(token_ids=[1], positions=[10**6], block_table=[[0]])
         self.validate(batch, max_position=0)  # inert; other checks still ran
 
+    def test_the_runner_bounds_ids_by_the_embedding_and_answers_by_the_tokenizer(self):
+        """gpt-oss: 201,088 embedding rows, 200,019 tokens. An id between them has a row, so the
+        check lets it pass; the model is told not to answer one."""
+        try:
+            from tnd.model_runner import GenerationModelRunner as Runner
+        except ImportError as e:
+            self.skipTest(f"torch is not installed: {e}")
+        from tnd.models.gpt_oss import TndGptOssForCausalLM
+        from tnd.models.llama import TndLlamaForCausalLM
+        from tnd.models.qwen3_x_moe import TndQwen3XMoeForCausalLM
+        for model in (TndGptOssForCausalLM, TndQwen3XMoeForCausalLM):   # both pad their output layer
+            self.assertTrue(hasattr(model, "token_count"), model)
+            self.assertIs(model.compute_logits, TndLlamaForCausalLM.compute_logits)
+        from types import SimpleNamespace as NS
+        runner = NS(_engine_vocab_size=200019, eos_token_ids=[200002, 200012],
+                    config=NS(vocab_size=201088), model=NS(token_count=None))
+        one = dict(positions=[0], block_table=[[0]])
+        Runner._validate_batch_indices(runner, _batch(token_ids=[200097], **one))
+        with self.assertRaises(BatchIndexError):
+            Runner._validate_batch_indices(runner, _batch(token_ids=[201088], **one))
+        Runner._bound_answer_ids(runner)
+        self.assertEqual(runner.model.token_count, 200019)
+        runner.eos_token_ids = [200500]   # a stop id past the tokenizer stays reachable
+        Runner._bound_answer_ids(runner)
+        self.assertEqual(runner.model.token_count, 200501)
+
 
 if __name__ == "__main__":
     unittest.main()

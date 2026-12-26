@@ -36,7 +36,7 @@ classifiers = [
 ]
 # Every third-party module the `from tnd import LLM` and `python -m tnd.serve`
 # paths import, found by installing the wheel into a fresh venv and running
-# them, not by guessing
+# them, not by guessing:
 #   numpy            tnd/engine.py at module scope; `import tnd.serve`
 #   torch            every model path (tnd/config.py, tnd/llm.py, ...)
 #   transformers     tnd/llm.py:34 at module scope (AutoConfig); model_loader.py,
@@ -96,7 +96,7 @@ metrics = ["prometheus_client"]
 profiles = ["pyyaml"]
 
 [project.urls]
-Homepage = "https://github.com/Iturintel/qix"
-Documentation = "https://iturintel.github.io/qix/"
-Source = "https://github.com/Iturintel/qix"
-Issues = "https://github.com/Iturintel/qix/issues"
+Homepage = "https://github.com/Iturainfra/qix"
+Documentation = "https://iturainfra.github.io/qix/"
+Source = "https://github.com/Iturainfra/qix"
+Issues = "https://github.com/Iturainfra/qix/issues"

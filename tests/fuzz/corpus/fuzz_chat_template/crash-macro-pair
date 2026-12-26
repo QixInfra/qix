@@ -1,0 +1,3 @@
+{% macro a(n) %}{{ b(n) }}{% endmacro %}{% macro b(n) %}{{ a(n) }}{% endmacro %}{{ a(1) }}
+---FUZZ---
+{"model": "m", "messages": [{"role": "system", "content": "You are terse."}, {"role": "user", "content": "hi"}], "max_tokens": 16, "temperature": 0.7, "top_p": 0.9, "stream": true, "stream_options": {"include_usage": true}, "stop": ["\n\n", "END"], "seed": 7}

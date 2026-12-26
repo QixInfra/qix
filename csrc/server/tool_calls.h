@@ -70,13 +70,11 @@ void check_tool_request(const ChatCompletionRequest& r, ToolFormat format);
 
 // Throws std::invalid_argument (the chat handler answers 400) for a client's
 // structured-output constraint (`response_format`, `structured_outputs`) this
-// server cannot place in the reply:
-//   - `format` is kHarmony: the grammar constrains the reply from its first
-//     token, and a Harmony reply opens with channel markup, so the JSON would
-//     land outside `content`;
-//   - `format` is kDeepseekV4 and the request is in thinking mode
-//     (dsv4_options_from_request): the reply opens with reasoning up to
-//     `</think>`, so the JSON would land in `reasoning_content`.
+// server cannot place in the reply: `format` is kDeepseekV4 and the request is
+// in thinking mode (dsv4_options_from_request). That reply opens with reasoning
+// up to `</think>`, so the JSON would land in `reasoning_content`.
+// A Harmony reply is served: its grammar starts at the `final` channel
+// (GrammarState::constrain_answer_only), which is `content`.
 // A request with no constraint never throws. The forced tool choice's own
 // grammar is refused for both formats by check_tool_request.
 void check_structured_output_request(const ChatCompletionRequest& r, ToolFormat format);

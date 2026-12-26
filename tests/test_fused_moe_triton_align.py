@@ -20,7 +20,11 @@ same random ``topk_ids``:
   The fused arm must run exactly when ``numel <= limit`` and the outputs must be
   bit-equal to the legacy constexpr stages on both sides of it;
 * the limit rule itself and the ``TND_MOE_ALIGN_FUSED_MAX_SLOTS`` override
-  (no kernel, no device).
+  (no kernel, no device);
+* the CUDA op ``tnd_paged::moe_align`` (``csrc/moe/moe_align.cu``, one launch):
+  bit-equal to the fused Triton kernel up to 1,024 slots and 256 experts, also
+  replayed from a CUDA graph (CUDA device and a build with the op); and its
+  wrapper's limits, which raise before any launch (torch only, no device).
 
 Runs on a CPU under ``TRITON_INTERPRET=1`` (the kernel-preflight container) or
 on a CUDA device. Skips when Triton is not importable.
@@ -219,6 +223,137 @@ class SizeDispatchRuleTest(unittest.TestCase):
         for raw in ("-1", "1.5", "many", "1_000", "\u00b2"):
             with mock.patch.dict(os.environ, {env: raw}), self.assertRaisesRegex(ValueError, env):
                 fmt._moe_align_fused_max_slots_from_env()
+
+
+@unittest.skipUnless(_DEVICE == "cuda", _WHY or "the CUDA op needs a CUDA device")
+class CudaAlignOpTest(unittest.TestCase):
+    """``tnd._cuda_ops.moe_align`` against ``_moe_align_fused(naive_ok=False)``."""
+
+    @mock.patch.object(fmt, "_cuda_align_on", lambda: False)   # the reference stays Triton
+    def test_cuda_op_matches_fused_triton(self):
+        import tnd.sampler  # noqa: F401  (loads libtnd_paged_cuda.so)
+        from tnd import _cuda_ops
+        if not _cuda_ops.moe_align_ready():
+            self.skipTest("this build has no tnd_paged::moe_align")
+        gen = torch.Generator().manual_seed(20261224)
+        for num_experts in (256, 128):
+            for bm in (16, 32, 64, 128):
+                for rows in (1, 30, 128):     # 8, 240 and 1,024 slots at top-8
+                    ids = torch.stack([torch.randperm(num_experts, generator=gen)[:8]
+                                       for _ in range(rows)]).to(torch.int32).cuda()
+                    pad = ids.reshape(-1).clone()
+                    pad[(torch.rand(pad.shape, generator=gen) < 0.25).cuda()] = num_experts
+                    for arg in (ids, pad):
+                        ctx = f"E={num_experts} bm={bm} numel={arg.numel()}"
+                        want = fmt._moe_align_fused(arg, bm, num_experts, naive_ok=False)
+                        got = _cuda_ops.moe_align(arg, bm, num_experts)
+                        n = int(want[2][0])
+                        self.assertTrue(torch.equal(got[2], want[2]), f"{ctx}: num_post")
+                        self.assertTrue(torch.equal(got[0], want[0]), f"{ctx}: sorted_ids")
+                        self.assertEqual(got[1].shape, want[1].shape, f"{ctx}: expert_ids shape")
+                        self.assertTrue(torch.equal(got[1][: n // bm], want[1][: n // bm]),
+                                        f"{ctx}: expert_ids")
+        empty = _cuda_ops.moe_align(torch.empty(0, dtype=torch.int32, device="cuda"), 16, 256)
+        self.assertEqual(int(empty[2][0]), 0)
+        self.assertTrue(bool((empty[0] == 0).all()), "numel 0: every row holds 0")
+        # Captured once, replayed on new ids: no host read inside the op.
+        ids = torch.zeros(240, dtype=torch.int32, device="cuda")
+        _cuda_ops.moe_align(ids, 16, 256)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = _cuda_ops.moe_align(ids, 16, 256)
+        fresh = torch.randint(0, 257, (240,), generator=gen, dtype=torch.int32).cuda()
+        ids.copy_(fresh)
+        graph.replay()
+        want = fmt._moe_align_fused(fresh, 16, 256, naive_ok=False)
+        n = int(want[2][0])
+        self.assertTrue(torch.equal(out[2], want[2]), "graph replay: num_post")
+        self.assertTrue(torch.equal(out[0], want[0]), "graph replay: sorted_ids")
+        self.assertTrue(torch.equal(out[1][: n // 16], want[1][: n // 16]),
+                        "graph replay: expert_ids")
+
+
+@unittest.skipUnless(fmt is not None, _WHY)
+class CudaAlignFamilyTest(unittest.TestCase):
+    """The CUDA sort is on for Hopper only, and only in a build that has the op."""
+
+    def test_only_hopper_with_the_op_takes_it(self):
+        from tnd import _cuda_ops
+        try:
+            for cap, built, want in (((9, 0), True, True), ((9, 0), False, False),
+                                     ((10, 0), True, False), ((10, 3), True, False),
+                                     ((12, 0), True, False), (None, True, False)):
+                fmt._cuda_align_on.cache_clear()
+                with mock.patch.object(fmt, "_device_capability", lambda cap=cap: cap):
+                    with mock.patch.object(_cuda_ops, "moe_align_ready",
+                                           lambda built=built: built):
+                        self.assertEqual(fmt._cuda_align_on(), want, f"{cap} built={built}")
+        finally:
+            fmt._cuda_align_on.cache_clear()
+
+
+class CudaAlignLimitsTest(unittest.TestCase):
+    """The wrapper refuses a call past the launch limits; no op, no device."""
+
+    def test_limits_raise_before_launch(self):
+        try:
+            import torch as _torch
+            from tnd import _cuda_ops
+        except Exception as exc:  # noqa: BLE001
+            self.skipTest(f"torch unavailable: {exc}")
+        ids = _torch.zeros(8, dtype=_torch.int32)
+        self.assertEqual((_cuda_ops.MOE_ALIGN_MAX_SLOTS, _cuda_ops.MOE_ALIGN_MAX_EXPERTS),
+                         (1024, 256), "the values of csrc/moe/moe_align.h")
+        for args, msg in (
+                ((_torch.zeros(1025, dtype=_torch.int32), 16, 256), "1025 routed slots"),
+                ((ids, 16, 257), "num_experts"),
+                ((ids, 16, 0), "num_experts"),
+                ((ids, 0, 256), "block_size"),
+                ((ids.long(), 16, 256), "int32")):
+            with self.assertRaisesRegex(ValueError, msg):
+                _cuda_ops.moe_align(*args)
+
+
+@unittest.skipUnless(_DEVICE, _WHY)
+class TopkSumGatedTest(unittest.TestCase):
+    """``_reduce_topk_into`` (Qwen3.6's top-k sum + gated shared expert, one launch) against
+    the separate launches it replaces: ``torch.sum``, the gate ``F.linear``, ``torch.sigmoid``,
+    ``torch.addcmul``."""
+
+    def test_one_launch_matches_the_separate_launches(self):
+        import torch.nn.functional as F
+        if _DEVICE == "cpu":
+            # Triton 3.4's interpreter truncates fp32 -> bf16; the card rounds to nearest even.
+            sys.path.insert(0, str(REPO / "tests"))
+            from test_gdn_decode_fused import _interpreter_bf16_rtne_shim
+            _interpreter_bf16_rtne_shim()
+        g = torch.Generator().manual_seed(5)
+        K, top_k = 2048, 8                       # Qwen3.6-35B-A3B: hidden 2048, top-8
+        for T in (1, 30, 67):
+            def rnd(*shape, std=1.0):
+                return (torch.randn(*shape, generator=g) * std).to(torch.bfloat16).to(_DEVICE)
+            cache3 = rnd(T, top_k, K, std=0.05)
+            x, w = rnd(T, K), rnd(1, K, std=K ** -0.5)
+            shared = rnd(T, K + 64, std=0.05)[:, :K]     # a row stride other than K
+            logit = F.linear(x, w)                       # [T, 1], the gate Linear's output
+            want = torch.addcmul(torch.sum(cache3, dim=1), torch.sigmoid(logit), shared)
+            got = torch.empty_like(want)
+            fmt._reduce_topk_into(got, cache3, x, shared, w)
+            diff = (got.float() - want.float()).abs()
+            same = (got == want).float().mean().item()
+            # The fp32 slot sums and the gate's dot may add in another order than torch and
+            # BLAS: one bf16 step in the routed sum, one in the gate (the gate is in (0, 1)).
+            bound = 2 ** -7 * (torch.sum(cache3.float(), 1).abs() + shared.float().abs()) + 1e-6
+            self.assertTrue(bool((diff <= bound).all()),
+                            f"T={T}: max diff {diff.max().item():.3g}, bit-equal {same:.4f}")
+            plain = torch.empty_like(want)
+            fmt._reduce_topk_into(plain, cache3, x)
+            self.assertTrue(torch.equal(plain, torch.sum(cache3, dim=1)), f"T={T} plain sum")
+        with self.assertRaisesRegex(ValueError, "dtypes differ"):
+            fmt._reduce_topk_into(got, cache3, x, shared, w.float())
+        with self.assertRaisesRegex(ValueError, "without"):
+            fmt._reduce_topk_into(got, cache3, x, shared_gate=w)
 
 
 if __name__ == "__main__":

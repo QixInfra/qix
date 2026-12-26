@@ -10,7 +10,8 @@
 # fla/ops/gated_delta_rule/chunk_fwd.py. Forward only: `ChunkGatedDeltaRuleFunction` (autograd),
 # its backward, context parallelism (`cp_context`), `disable_recompute`, the Ascend branch and
 # the deprecated `transpose_state_layout` / `head_first` arguments are dropped. The public
-# function calls the forward pipeline directly, so it never records an autograd graph.
+# function calls the forward pipeline directly, so it never records an autograd graph. TND
+# (2026-12-24): the intra-chunk solve runs with `store_A=False`; nothing in the forward reads A.
 
 import torch
 import triton
@@ -71,6 +72,7 @@ def chunk_gated_delta_rule_fwd(
         chunk_size=chunk_size,
         chunk_indices=chunk_indices,
         use_graph=use_graph,
+        store_A=False,
     )
     h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
         k=k,

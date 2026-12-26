@@ -18,6 +18,7 @@
 #include "csrc/core/block_manager.h"
 #include "csrc/core/indexed_priority_queue.h"
 #include "csrc/core/kv_demand.h"
+#include "csrc/core/output_reserve.h"
 #include "csrc/core/prompt_memory_budget.h"
 #include "csrc/core/spec_proposer.h"
 
@@ -187,6 +188,11 @@ struct RequestState {
     // waiting queue (add_request). A preemption keeps it, so a request that
     // is put back keeps its age. The score gate's wait cap counts from here.
     int64_t queued_step = 0;
+    // Opt-in cohort co-admission: the step a cohort candidate was first
+    // admitted ahead of this waiting request; -1 = never. The defer cap
+    // (SchedulerCore::cohort_max_defer_steps) counts from here, and an
+    // admission resets it.
+    int64_t cohort_first_defer_step = -1;
     // The step from which this request is due whatever the scheduler's own
     // bound says (SchedulerCore::set_request_wait_budget_steps). -1 = none.
     int64_t due_step = -1;
@@ -220,6 +226,18 @@ struct RequestState {
     // (ScheduleResult::save_plane), so the model copies the slot into it before
     // that row's forward. Cleared when it is handed out or no longer matches.
     int32_t ckpt_save_due = 0;
+    // Ring snapshots (BlockManager::enable_ring_snapshots). ring_snap_tokens:
+    // the fast-forward chose to resume at a snapshot ending there (0: the
+    // back-off). ring_snap_slot: the slot admission pinned for the restore,
+    // handed to the request's first row (ScheduleResult::restore_plane); -1
+    // for none. ring_snap_missed: a restore found its snapshot gone; the next
+    // fast-forward takes the back-off. ring_snap_save_due: the last prompt
+    // row was handed out; the next row (starting at the prompt end) names the
+    // save slot (ScheduleResult::save_plane).
+    int32_t ring_snap_tokens = 0;
+    int32_t ring_snap_slot = -1;
+    bool ring_snap_missed = false;
+    bool ring_snap_save_due = false;
     // turn_tail_tokens() when this request was added: the cut (cut_to_save_edge)
     // and the turn-end class (turn_end_edge_) read this copy, so a later
     // measurement cannot move one without the other.
@@ -296,6 +314,13 @@ struct RequestState {
         RESTORED_READY
     };
     Status status;
+    // The serve loop can deliver this request's token mask after its step's
+    // forward was launched (add_request's grammar_late_mask): it holds a
+    // grammar and samples greedy, with no logprobs and no penalty, so the
+    // runner can pick its token again under a mask that arrives late. Read by
+    // schedule() only while set_grammar_late_mask is on. Sits in the padding
+    // after `status`, so sizeof(RequestState) does not grow.
+    bool grammar_late_mask = false;
     // Resume target: prompt + output at the request's last preemption, set by
     // SchedulerCore::preempt_lowest_priority; 0 for a request never preempted.
     // A resumed request replays that many tokens before it samples again, so
@@ -430,6 +455,14 @@ struct ScheduleResult {
     // tokens. Copies run before restores: a plane named here can be named by
     // a restore only from a later schedule(). Stale with checkpoints off.
     std::vector<int32_t> save_plane;
+    // Edge saves on (BlockManager::enable_state_edge_saves): the plane the
+    // model writes during this row's forward, -1 for none, and the row tokens
+    // from its start to the saved edge (a positive multiple of chunk_tokens,
+    // less than the row's length; 0 when the plane is -1). Only a prompt row
+    // that finishes its prompt and starts on a block edge carries one. Written
+    // by hand_restore_planes_ with state checkpoints on, stale otherwise.
+    std::vector<int32_t> edge_plane;
+    std::vector<int32_t> edge_tokens;
     // true for a row of more than one token that carries no drafts (a prompt
     // chunk or a resume replay). A verify row (spec_k > 0) is a decode row.
     std::vector<bool> is_prefill;
@@ -486,6 +519,8 @@ struct ScheduleResult {
         req_slot.resize(max_num_seqs);
         restore_plane.resize(max_num_seqs);
         save_plane.resize(max_num_seqs);
+        edge_plane.resize(max_num_seqs);
+        edge_tokens.resize(max_num_seqs);
         is_prefill.resize(max_num_seqs);
         emits_token.resize(max_num_seqs);
         spec_k.resize(max_num_seqs);
@@ -514,9 +549,49 @@ struct ScheduleResult {
 //
 //   step_ms = a + b*P + c*D
 //
-// by weighted least squares. A sample k steps old carries weight 0.99^k, so
-// the fit follows a load that changes; the weights sum to about 100, so the
-// fit remembers roughly the last 100 steps.
+// by weighted least squares. Older samples lose weight so the fit follows a
+// cost that changes.
+//
+// Two memories, one per kind of step. A sample loses weight only when a newer
+// sample of its own kind arrives. A prompt step (P > 0) multiplies the weight
+// of every older prompt step by 0.99; a decode-only step (P = 0) does the same
+// to every older decode-only step. So a prompt sample k prompt steps old
+// carries 0.99^k, whatever number of decode-only steps ran in between. The
+// fit solves the sum of both memories. Each memory's weights sum to about 100
+// (1 / (1 - 0.99)), the same as the single memory this replaced.
+//
+// Why two. A decode-only step has P = 0 and W = 0, so it tells the fit nothing
+// about b or d. Only prompt steps carry them. With one memory, every step aged
+// every sample, so a run of decode-only steps erased what b and d were learned
+// from. One gpt-oss run on 1x H100
+// had 1,016 prompt steps and 120,993 decode-only steps,
+// 119 per prompt step. One gap leaves the older prompt samples at 0.99^119 =
+// 0.30 of their weight, so b and d rested on about two prompt steps. d then
+// took either sign (-31.29 and -5.24 ms per 1k rows per 1k depth were logged),
+// and depth_ready() (which needs d >= 0) was false in about 25 of 31 log
+// lines. PrefillBudgetModelTest.DepthFitStaysReadyThroughLongDecodeRuns
+// replays that mix: with one memory d strays to several times its true value
+// between prompt steps; with two the test holds it within 20 %. The replay
+// does not explain the whole log: with one memory it is not ready in 5 % of
+// its checks, against about 80 % of that run's log lines. Whether two
+// memories keep the fit ready on a served run is UNMEASURED.
+//
+// What stays true. Decode-only steps still teach a and c: they fill most of
+// the a and c entries of the sums. Both memories still forget, so the fit
+// follows a changed cost (PrefillBudgetModelTest.DepthFitFollowsADoubledRowCost).
+// The price, from a CPU replay on 2026-12-23 with 4,096 prompt rows and 32
+// decode rows as the predicted step:
+//   - When b doubles or halves, the predicted prompt step is back within 10 %
+//     after 137 to 182 prompt steps. One memory took 22 to 29 where only 5
+//     decode-only steps separate two prompt steps, and never settled at 119.
+//   - Until then the old prompt samples also pull on a and c, so the predicted
+//     decode step (a + c*32) is off by up to 8.3 %; one memory kept it at 0.5 %.
+// In exchange, on a steady load at 119 decode-only steps per prompt step, the
+// worst error of the predicted prompt step falls from 109 % to 0.5 %.
+//
+// The depth-free fit gets the same split:
+// its b is learned from prompt steps only too, and with one memory it swung
+// by a factor of 1.8 over the same replay.
 //
 // choose() turns the fit into a budget: the largest captured chunk size
 // (bucket) whose predicted step time, next to this step's decode rows, stays
@@ -526,7 +601,7 @@ struct ScheduleResult {
 // The depth term. A prompt chunk costs more the deeper in its context it
 // starts: DeepSeek-V4-Flash on B300, 16,384 prompt rows took 436 ms at 65K
 // tokens of context, 810 ms at 131K and 1,360 ms at 262K (autobench run
-//, ROUTE_COST lines). The straight line through those three
+// ROUTE_COST lines). The straight line through those three
 // points misses each by at most 6.4 %, so the cost is taken as linear in
 // depth. A second fit, fed by observe_at_depth(), adds one column:
 //
@@ -545,7 +620,8 @@ struct ScheduleResult {
 // engine lock.
 class PrefillBudgetModel {
 public:
-    // Weight kept by every older sample when a new one arrives.
+    // Weight kept by every older sample of the same kind (prompt step or
+    // decode-only step) when a new sample of that kind arrives.
     static constexpr double kForget = 0.99;
     // Samples needed before choose() trusts the fit.
     static constexpr int64_t kMinSamples = 16;
@@ -568,13 +644,8 @@ public:
         }
         const double x[3] = {1.0, static_cast<double>(prefill_tokens) / kPScale,
                              static_cast<double>(decode_rows) / kDScale};
-        for (int i = 0; i < 3; ++i) {
-            for (int j = 0; j < 3; ++j)
-                s_[i][j] = kForget * s_[i][j] + x[i] * x[j];
-            r_[i] = kForget * r_[i] + x[i] * step_ms;
-        }
         ++samples_;
-        solved_ = solve_normal_<3>(s_, r_, theta_);
+        solved_ = add_and_solve_<3>(sums3_, kind_(prefill_tokens), x, step_ms, theta_);
     }
 
     // Add one step together with its depth work W (prefill_depth_work of the
@@ -592,14 +663,9 @@ public:
         const double x[4] = {1.0, static_cast<double>(prefill_tokens) / kPScale,
                              static_cast<double>(decode_rows) / kDScale,
                              depth_work / kWScale};
-        for (int i = 0; i < 4; ++i) {
-            for (int j = 0; j < 4; ++j)
-                s4_[i][j] = kForget * s4_[i][j] + x[i] * x[j];
-            r4_[i] = kForget * r4_[i] + x[i] * step_ms;
-        }
         if (depth_work > 0.0)
             ++depth_samples_;
-        solved4_ = solve_normal_<4>(s4_, r4_, theta4_);
+        solved4_ = add_and_solve_<4>(sums4_, kind_(prefill_tokens), x, step_ms, theta4_);
     }
 
     // Samples accepted by observe() since construction.
@@ -831,14 +897,45 @@ private:
         return true;
     }
 
-    double s_[3][3] = {};    // forgetting-weighted sum of x * x^T
-    double r_[3] = {};       // forgetting-weighted sum of x * step_ms
+    // One memory: the forgetting-weighted sums of x * x^T and x * step_ms
+    // over the samples of one kind.
+    template <int N>
+    struct Sums {
+        double s[N][N] = {};
+        double r[N] = {};
+    };
+    // The memory a sample belongs to: 1 for a step with prompt rows, 0 for a
+    // decode-only step (see "Two memories" above the class).
+    static int kind_(int32_t prefill_tokens) { return prefill_tokens > 0 ? 1 : 0; }
+
+    // Ages memory `kind` by kForget, adds the sample (x, y) to it, and solves
+    // the normal equations of both memories summed. The other memory is not
+    // touched. Returns solve_normal_'s result.
+    template <int N>
+    static bool add_and_solve_(Sums<N> (&memories)[2], int kind, const double (&x)[N],
+                               double y, double (&theta)[N]) {
+        Sums<N>& own = memories[kind];
+        for (int i = 0; i < N; ++i) {
+            for (int j = 0; j < N; ++j)
+                own.s[i][j] = kForget * own.s[i][j] + x[i] * x[j];
+            own.r[i] = kForget * own.r[i] + x[i] * y;
+        }
+        double s[N][N];
+        double r[N];
+        for (int i = 0; i < N; ++i) {
+            for (int j = 0; j < N; ++j)
+                s[i][j] = memories[0].s[i][j] + memories[1].s[i][j];
+            r[i] = memories[0].r[i] + memories[1].r[i];
+        }
+        return solve_normal_<N>(s, r, theta);
+    }
+
+    Sums<3> sums3_[2];       // the depth-free fit's memories, by kind_()
     double theta_[3] = {};   // a, b * kPScale, c * kDScale
     bool solved_ = false;
     int64_t samples_ = 0;
-    // The depth fit: the same sums over x = (1, P, D, W), scaled.
-    double s4_[4][4] = {};
-    double r4_[4] = {};
+    // The depth fit: the same memories over x = (1, P, D, W), scaled.
+    Sums<4> sums4_[2];
     double theta4_[4] = {};  // a, b * kPScale, c * kDScale, d * kWScale
     bool solved4_ = false;
     int64_t depth_samples_ = 0;
@@ -907,6 +1004,138 @@ struct DecodeHold {
             last_emit_ns = now;
         prev_prompt = prompt;
     }
+};
+
+// O(1) prefix-cohort index keying waiting and running GENERATE requests by the
+// chain hash at block depth K (block_hash_{lo,hi}[K - 1]).
+// Lives in this header so it stays inside the scheduler ownership glob
+// (`csrc/core/scheduler_core.*`, docs/IMPLEMENTATION.md).
+//
+// Each CohortBucket counts RUNNING requests with that key and holds an
+// intrusive doubly-linked FIFO list of WAITING request indices backed by a
+// flat vector indexed by req_idx (zero per-node heap allocations). A cohort is
+// active when running_count > 0 && waiting_count > 0; active keys sit in a
+// swap-pop vector so Phase 2 detects co-admission candidates in O(1).
+//
+// Empty buckets (running_count == 0 && waiting_count == 0) are erased at once
+// so memory stays proportional to live requests.
+class PrefixCohortIndex {
+public:
+    struct Key {
+        uint64_t lo = 0;
+        uint64_t hi = 0;
+        bool operator==(const Key& o) const { return lo == o.lo && hi == o.hi; }
+    };
+    struct KeyHash {
+        size_t operator()(const Key& k) const {
+            return static_cast<size_t>(k.lo ^ (k.hi * 0x9e3779b97f4a7c15ULL));
+        }
+    };
+
+    void add_waiting(int32_t req_idx, Key key);
+    void remove_waiting(int32_t req_idx);
+    void add_running(int32_t req_idx, Key key);
+    void remove_running(int32_t req_idx);
+    void on_admit(int32_t req_idx, Key key) {
+        remove_waiting(req_idx);
+        add_running(req_idx, key);
+    }
+    void on_preempt(int32_t req_idx, Key key) {
+        remove_running(req_idx);
+        add_waiting(req_idx, key);
+    }
+
+    bool has_active_waiter() const { return !active_keys_.empty(); }
+    bool is_waiting_in_active_cohort(int32_t req_idx) const;
+    int32_t active_cohort_count() const { return static_cast<int32_t>(active_keys_.size()); }
+    int32_t tracked_cohort_count() const { return static_cast<int32_t>(buckets_.size()); }
+    int32_t total_running_tracked() const { return total_running_; }
+    int32_t total_waiting_tracked() const { return total_waiting_; }
+
+    // Picks the oldest waiting request in an active running cohort accepted by
+    // `accept(req_idx)`. Returns -1 when none matches.
+    template <typename Pred>
+    int32_t pick_active_waiter(Pred&& accept) const {
+        for (const Key& k : active_keys_) {
+            auto it = buckets_.find(k);
+            if (it == buckets_.end())
+                continue;
+            for (int32_t cur = it->second.wait_head; cur >= 0; cur = nodes_[cur].next) {
+                if (accept(cur))
+                    return cur;
+            }
+        }
+        return -1;
+    }
+
+    int32_t running_count(Key key) const {
+        auto it = buckets_.find(key);
+        return it == buckets_.end() ? 0 : it->second.running_count;
+    }
+    int32_t waiting_count(Key key) const {
+        auto it = buckets_.find(key);
+        return it == buckets_.end() ? 0 : it->second.waiting_count;
+    }
+    bool contains_waiting(int32_t req_idx) const {
+        return req_idx >= 0 && static_cast<size_t>(req_idx) < nodes_.size() &&
+               nodes_[req_idx].in_waiting;
+    }
+    bool contains_running(int32_t req_idx) const {
+        return req_idx >= 0 && static_cast<size_t>(req_idx) < nodes_.size() &&
+               nodes_[req_idx].in_running;
+    }
+
+    void clear() {
+        buckets_.clear();
+        active_keys_.clear();
+        nodes_.clear();
+        total_running_ = 0;
+        total_waiting_ = 0;
+    }
+
+private:
+    struct Bucket {
+        int32_t running_count = 0;
+        int32_t wait_head = -1;
+        int32_t wait_tail = -1;
+        int32_t waiting_count = 0;
+        int32_t active_pos = -1;  // index in active_keys_, or -1
+    };
+    struct Node {
+        Key key{};
+        int32_t prev = -1;
+        int32_t next = -1;
+        bool in_waiting = false;
+        bool in_running = false;
+    };
+
+    void ensure_node_(int32_t req_idx) {
+        if (req_idx >= static_cast<int32_t>(nodes_.size()))
+            nodes_.resize(static_cast<size_t>(req_idx) + 1);
+    }
+    void sync_active_(const Key& key, Bucket& b) {
+        const bool want = (b.running_count > 0 && b.waiting_count > 0);
+        if (want && b.active_pos < 0) {
+            b.active_pos = static_cast<int32_t>(active_keys_.size());
+            active_keys_.push_back(key);
+        } else if (!want && b.active_pos >= 0) {
+            const int32_t pos = b.active_pos;
+            const int32_t last = static_cast<int32_t>(active_keys_.size()) - 1;
+            if (pos != last) {
+                const Key moved = active_keys_[last];
+                active_keys_[pos] = moved;
+                buckets_.find(moved)->second.active_pos = pos;
+            }
+            active_keys_.pop_back();
+            b.active_pos = -1;
+        }
+    }
+
+    absl::flat_hash_map<Key, Bucket, KeyHash> buckets_;
+    std::vector<Key> active_keys_;
+    std::vector<Node> nodes_;
+    int32_t total_running_ = 0;
+    int32_t total_waiting_ = 0;
 };
 
 // The depth work W of one scheduled step, the depth column of
@@ -1074,7 +1303,8 @@ public:
     // PromptMemoryBudget::decide(need, pool): the largest rung whose measured
     // transient fits the device memory left after the KV pool takes what the
     // engine needs now. need = max(blocks held by live requests, KvDemand's
-    // returning conversations in blocks); pool = the blocks the engine has.
+    // returning conversations in blocks, the blocks the fit cap last refused a
+    // waiting request for: fit_wait_need_); pool = the blocks the engine has.
     // The decision's want_blocks is the growth the model runner maps at the
     // next forward (prompt_memory_decision()). Applied after L2 and before the
     // memory and OOM caps, which still bound it. An empty ladder: off, and
@@ -1492,8 +1722,67 @@ public:
                      int32_t num_spec_tokens = 0,
                      uint64_t extra_key_lo = 0, uint64_t extra_key_hi = 0,
                      int32_t eos_floor = 0, int64_t deadline_ms = 0,
-                     int32_t priority = 0);
+                     int32_t priority = 0, bool grammar_late_mask = false);
     void abort_request(uint64_t req_id);
+
+    // DEFERRED TOKEN MASK (async serve loop). On: a grammar request whose
+    // RequestState::grammar_late_mask is set is scheduled while its token is in
+    // flight, and the assembler leaves its mask row all ones and lists it as
+    // deferred (AssembledBatch::mask_deferred_rows). The serve loop fills that
+    // mask after the fold of the token in flight and hands it to the forward
+    // (AsyncForwardFns::apply_mask). Off (default): such a request waits one
+    // step, as before. The serve loop turns it on only when its forward takes a
+    // late mask.
+    void set_grammar_late_mask(bool on) { grammar_late_mask_ok_ = on; }
+    bool grammar_late_mask() const { return grammar_late_mask_ok_; }
+    // The grammar of the request at index `req_idx` when that request is still
+    // `req_id`, still running and still holds a grammar; nullptr otherwise (a
+    // request that finished or was aborted dropped its grammar). The serve
+    // loop's late mask fill reads it, after the fold.
+    GrammarState* live_grammar(int32_t req_idx, uint64_t req_id) const {
+        if (req_idx < 0 || req_idx >= static_cast<int32_t>(requests_.size())) return nullptr;
+        const RequestState& r = requests_[req_idx];
+        if (r.req_id != req_id || r.status != RequestState::RUNNING) return nullptr;
+        return r.grammar_state.get();
+    }
+
+    // ---- Opt-in bounded prefix-cohort co-admission (Track A PR 2) ----
+    // Off by default (cohort_coadmission_enabled_ == false): zero behavioral
+    // change, zero hash lookups, zero extra heap reorders. When enabled, Phase 2
+    // selects a waiting request that joins an active running prefix cohort
+    // (keyed at block depth K = depth_blocks) ahead of a non-cohort head, until
+    // that head has waited max_defer_steps (W_cohort) or is aged/due. Waiting
+    // heap priorities are never rewritten, so steady queues keep 0 reorders (F6).
+    // Defaults are UNMEASURED until GPU A/B runs on target hardware.
+    static constexpr int32_t kDefaultCohortDepthBlocks = 1;    // UNMEASURED
+    static constexpr int32_t kDefaultCohortMaxDeferSteps = 4;  // UNMEASURED
+    void set_cohort_coadmission(bool enabled,
+                                int32_t depth_blocks = kDefaultCohortDepthBlocks,
+                                int32_t max_defer_steps = kDefaultCohortMaxDeferSteps);
+    bool cohort_coadmission_enabled() const { return cohort_coadmission_enabled_; }
+    int32_t cohort_depth_blocks() const { return cohort_depth_blocks_; }
+    int32_t cohort_max_defer_steps() const { return cohort_max_defer_steps_; }
+    const PrefixCohortIndex& cohort_index() const { return cohort_index_; }
+    struct CohortCoadmissionStats {
+        bool enabled = false;
+        int32_t depth_blocks = kDefaultCohortDepthBlocks;
+        int32_t max_defer_steps = kDefaultCohortMaxDeferSteps;
+        int32_t active_cohorts = 0;
+        int32_t tracked_cohorts = 0;
+        int64_t cohort_admits = 0;
+        int64_t defer_cap_hits = 0;
+    };
+    CohortCoadmissionStats cohort_coadmission_stats() const {
+        CohortCoadmissionStats s;
+        s.enabled = cohort_coadmission_enabled_;
+        s.depth_blocks = cohort_depth_blocks_;
+        s.max_defer_steps = cohort_max_defer_steps_;
+        s.active_cohorts = cohort_index_.active_cohort_count();
+        s.tracked_cohorts = cohort_index_.tracked_cohort_count();
+        s.cohort_admits = cohort_coadmitted_;
+        s.defer_cap_hits = cohort_defer_cap_hits_;
+        return s;
+    }
 
     // Policy registration
     void set_policy(SchedulerPolicy policy) { policy_ = std::move(policy); }
@@ -1557,36 +1846,45 @@ public:
     //
     // Output reservation (observed output, on by default). The output term of
     // the need is not max_output_tokens but
-    //   reserve = min(max_output_tokens, max(kFitOutFloorTokens,
-    //                                        kFitOutMultiple * estimate))
-    // (max_output_tokens <= 0 = no client cap: the min drops that term), where
-    // `estimate` is fit_output_estimate(): an exponential moving average of
-    // the output length of finished GENERATE requests, weight 1/8 per finish
-    // (about the last 8 to 16 finishes dominate; O(1) per finish, one double).
-    // A request that finishes by abort does not feed it (its length says
-    // nothing about the reply). Before the first finish the estimate is
-    // kFitOutInitTokens. The multiple (2) and the floor are a bound chosen so
-    // most replies fit their reservation; they are not a measured optimum.
+    //   reserve = min(max_output_tokens, OutputReserve::reserve(rows))
+    // (max_output_tokens <= 0 = no client cap: the min drops that term).
+    // OutputReserve (csrc/core/output_reserve.h) learns the mean and spread of
+    // the output length of finished GENERATE requests and reserves
+    // mean + z x spread / sqrt(rows), so the promised sum covers the sum of
+    // the answers. `rows` is the rows the fit cap counts plus this one. A
+    // request that finishes by abort does not feed it (its length says
+    // nothing about the reply). Before the first finish fit_output_estimate()
+    // is kFitOutInitTokens and the reserve is 2 x kFitOutInitTokens.
     // A resumed (preempted) request reserves at least the output it already
     // has. A running request whose blocks outgrow its reservation raises it
     // where its blocks are extended (Phase 1), so running_need_blocks() never
     // counts less than the blocks the running set holds.
     // set_fit_observed_output(false) restores the old rule:
     // blocks(prompt + max_output_tokens).
+    //
+    // Rows end at different times. running_need_blocks() adds up finished
+    // lengths, as if every running row ended on the same step. A row that is
+    // nearly done gives its blocks back before a new row has grown, so the
+    // pool never holds that sum once the rows are out of step. When the sum
+    // refuses a request, fit_others_ asks for the peak instead: it lets every
+    // row grow one token per step, lets each leave at its reserved length, and
+    // takes the largest total on the way. A row at or past its reserve counts
+    // as never leaving, because its end is unknown. Rows that started together
+    // peak at the sum, so a burst is admitted as before. The peak is asked for
+    // only after the sum refuses: a request the sum admits is admitted, and a
+    // pool that never fills never pays for the walk.
     static constexpr int32_t kFitOutInitTokens = 512;
     static constexpr int32_t kFitOutFloorTokens = 64;
-    static constexpr double kFitOutMultiple = 2.0;
-    static constexpr double kFitOutEmaWeight = 1.0 / 8.0;
     void set_fit_cap(bool on) { fit_cap_ = on; }
     bool fit_cap() const { return fit_cap_; }
     void set_fit_observed_output(bool on) { fit_observed_output_ = on; }
     bool fit_observed_output() const { return fit_observed_output_; }
-    // Output tokens per finished GENERATE request (EMA, see above);
+    // Output tokens per finished GENERATE request (moving mean, see above);
     // kFitOutInitTokens before the first finish.
-    double fit_output_estimate() const {
-        return fit_out_finishes_ > 0 ? fit_out_ema_ : double(kFitOutInitTokens);
-    }
-    int64_t fit_output_finishes() const { return fit_out_finishes_; }
+    double fit_output_estimate() const { return fit_reserve_.mean(); }
+    // Moving standard deviation of the same lengths.
+    double fit_output_spread() const { return fit_reserve_.spread(); }
+    int64_t fit_output_finishes() const { return fit_reserve_.finishes(); }
     // Output tokens the fit cap reserves for a request with this client cap
     // (max_output_tokens <= 0 = none) under the current estimate.
     int32_t fit_output_reserve(int32_t max_output_tokens) const;
@@ -2275,11 +2573,29 @@ private:
     static bool fit_cap_over_(int64_t others, int64_t need, int64_t pool) {
         return others > 0 && others + need > pool;
     }
+    // The `others` of fit_cap_over_ for `cand`, which asks `need` blocks:
+    // running_need_blocks_ while the sum fits beside `extra` (linger, pins),
+    // else the running rows' share of the expected peak (see set_fit_cap,
+    // "Rows end at different times"). Never below the blocks the running rows'
+    // tokens fill now, never above running_need_blocks_. `cand` null = any
+    // request.
+    int64_t fit_others_(const RequestState* cand, int64_t need, int64_t extra) const;
+    // The two halves of the peak, split so arrival_preempt_can_admit_ sorts
+    // once and walks once per victim. fit_peak_load_ lists the running rows,
+    // the longest remaining first. fit_peak_walk_ returns `others`, leaving out
+    // the running_ positions marked in fit_skip_scratch_.
+    void fit_peak_load_() const;
+    int64_t fit_peak_walk_(const RequestState* cand, int64_t need) const;
     // Fit cap bookkeeping (see set_fit_cap).
     int32_t need_blocks_(const RequestState& req) const;
+    // The same with `rows` rows sharing the pool, req included: the reserve
+    // rises as rows leave (OutputReserve).
+    int32_t need_blocks_at_(const RequestState& req, int32_t rows) const;
+    int32_t fit_output_reserve_at_(int32_t max_output_tokens, int32_t rows) const;
     void fit_admit_(RequestState& req) {
         req.fit_need_blocks = need_blocks_(req);
         running_need_blocks_ += req.fit_need_blocks;
+        ++fit_rows_;
     }
     // Raise req's reservation to the blocks it holds now (no-op if already
     // at least that). Called after its blocks are extended.
@@ -2292,12 +2608,11 @@ private:
         }
     }
     void fit_observe_finish_(const RequestState& req) {
-        const double n = double(req.num_output_tokens);
-        fit_out_ema_ = fit_out_finishes_ == 0
-            ? n : fit_out_ema_ + kFitOutEmaWeight * (n - fit_out_ema_);
-        ++fit_out_finishes_;
+        fit_reserve_.observe(req.num_output_tokens);
     }
     void fit_release_(RequestState& req) {
+        if (req.fit_need_blocks > 0)
+            --fit_rows_;
         running_need_blocks_ -= req.fit_need_blocks;
         req.fit_need_blocks = 0;
     }
@@ -2452,9 +2767,35 @@ private:
     // (apply_decode_hold_) and before the host tier's copy lists are handed over,
     // so a spill that a save's take_plane causes rides in the same step's
     // lists, ahead of the save (HostTierCopies rule 7).
-    void hand_restore_planes_();
+    //
+    // Edge saves (BlockManager::enable_state_edge_saves): `edge_rows` is true
+    // when this step's prompt rows went through state_chunk (no chunk buckets,
+    // no atomic prefill). A row that finishes its prompt from a block edge was
+    // not cut; it reserves a plane for the deepest edge E inside it
+    // (edge_save_tokens_) and names it in result_.edge_plane.
+    void hand_restore_planes_(bool edge_rows);
+    // Edge saves: the token count E of the edge a prompt row of `n` tokens from
+    // `start` saves inside itself: the last edge at or before the row end minus
+    // the request's turn tail, moved back to start plus a multiple of
+    // chunk_tokens. Returns `start` when no such edge lies past the start.
+    int32_t edge_save_tokens_(int32_t start, int32_t n, int32_t tail, int32_t chunk) const {
+        const int32_t edge = std::max(0, start + n - std::max(0, tail)) / block_size_ * block_size_;
+        if (edge <= start) return start;
+        return start + (edge - start) / chunk * chunk;
+    }
     // Scratch of hand_restore_planes_: the rows given a save plane this call.
     std::vector<int32_t> save_rows_;
+    // Ring snapshots: the same hand-out for the window ring's host snapshots
+    // (BlockManager::enable_ring_snapshots). Each row's pending restore slot
+    // goes to result_.restore_plane, and the first row after a request's last
+    // prompt row names its save slot in result_.save_plane. Unpins the
+    // previous schedule's slots first. Called where hand_restore_planes_ is.
+    void hand_ring_snapshots_();
+    // Ring snapshots, admission: after allocate_slots gave `req` its ring,
+    // pin the snapshot the fast-forward chose (ring_snap_tokens), or count a
+    // back-off. False when the snapshot is gone: the caller undoes the
+    // admission and sets ring_snap_missed, so the retry takes the back-off.
+    bool attach_ring_snapshot_(int32_t req_idx, RequestState& req);
   public:
     // State checkpoints: the size of a prompt row that starts at `start` and
     // would finish its prompt with `num_new` tokens, cut so it ends on the
@@ -2477,6 +2818,24 @@ private:
     static int32_t cut_to_save_edge(int32_t start, int32_t num_new,
                                     int32_t block_size, bool checkpoints_on,
                                     int32_t tail = 0);
+    // State checkpoints: the size of a prompt chunk of `num_new` tokens from `start`
+    // when the prompt still owes `owed`. A chunk that finishes the prompt goes through
+    // cut_to_save_edge. An earlier chunk is cut to its last block edge, because only a
+    // chunk that ends on an edge saves its state. Decode rows or a second prompt in the
+    // step leave a budget that is no multiple of block_size, and without this cut every
+    // later full-budget chunk of that prompt missed the edge too. Run of 2026-12-23
+    // (1x H100, Qwen3.6-35B-A3B, 25k prompts, c16): 20 mid-prompt states saved over 64
+    // prompts, with 0 planes evicted. The cut leaves fewer than block_size tokens of the
+    // step's budget unused.
+    //
+    // `edge_chunk` > 0 (edge saves on, BlockManager::state_edge_chunk_tokens):
+    // a chunk that finishes the prompt from a block edge is not cut. The model
+    // saves the state at an edge inside the row instead (hand_restore_planes_),
+    // so the tail no longer costs one more step. A chunk from an unaligned start
+    // falls back to the cut.
+    static int32_t state_chunk(int32_t start, int32_t num_new, int32_t owed,
+                               int32_t block_size, bool checkpoints_on, int32_t tail,
+                               int32_t edge_chunk = 0);
     // State checkpoints: the turn tail, the number of tokens at the end of a
     // prompt that the next turn of the same conversation renders differently.
     // A chat template appends a generation prompt (Qwen3.6:
@@ -2607,10 +2966,34 @@ private:
     bool fit_cap_ = false;
     int64_t running_need_blocks_ = 0;
     int64_t fit_cap_refusals_ = 0;
+    // The blocks the last admission pass needed to admit the request the fit
+    // cap refused: the blocks already promised plus that request's (the two
+    // sides of fit_cap_over_). 0 when that pass refused nothing. It is part of
+    // kv_need_blocks() while a request still waits, so the KV pool grows into
+    // the prompt margin for requests that wait for KV room. Before 2026-12-24
+    // only returning conversations (KvDemand) could ask for that growth: a load
+    // of unrelated requests never did. On gpt-oss-120b, 1x H100 80 GB, 119 rows
+    // filled the 314,368-token pool, the first token waited 24.6 s (p50), and
+    // 1.01 GiB the pool was allowed to take stayed unmapped.
+    // The served effect of the growth is UNMEASURED.
+    int64_t fit_wait_need_ = 0;
     int64_t draft_reserve_estimate_tokens_ = 0;
     bool fit_observed_output_ = true;
-    double fit_out_ema_ = 0.0;
-    int64_t fit_out_finishes_ = 0;
+    OutputReserve fit_reserve_;
+    // Rows whose need running_need_blocks_ counts (fit_admit_ .. fit_release_).
+    int32_t fit_rows_ = 0;
+    // One running row in the peak walk: output tokens left to its reserve
+    // (kFitStays = at or past it), tokens it holds now, position in running_.
+    struct FitPeakRow {
+        int64_t left;
+        int64_t tokens;
+        int32_t pos;
+    };
+    static constexpr int64_t kFitStays = INT64_MAX;
+    // Scratch of the peak walk, reused so a check does not allocate. Mutable
+    // for waiting_head_admissible, which EngineCore calls under its lock.
+    mutable std::vector<FitPeakRow> fit_peak_scratch_;
+    mutable std::vector<uint8_t> fit_skip_scratch_;
     int32_t lpm_age_steps_ = 0;
     bool lpm_hold_ = false;
     std::vector<int32_t> lpm_holders_;  // request indices with lpm_hold set
@@ -2800,6 +3183,16 @@ private:
     // with a token in flight out of the step, so its token mask is never one
     // token stale. 0 (no structured-output request) leaves schedule() as it was.
     int32_t num_grammar_requests_ = 0;
+    // set_grammar_late_mask: grammar rows with a token in flight run with a
+    // deferred mask instead of waiting.
+    bool grammar_late_mask_ok_ = false;
+    // Whether a grammar request with a token in flight may still run this
+    // step (schedule(), the hold below hold_grammar). One step in flight only
+    // (placeholders == 1): then one unknown token stands between the grammar's
+    // state and the row's mask. Either that token cannot change the mask
+    // (GrammarState::stays_free_for_one_token), or the serve loop delivers the
+    // mask late (set_grammar_late_mask and RequestState::grammar_late_mask).
+    bool grammar_row_runs_ahead_(const RequestState& req) const;
     // Drop a request's grammar and its count. Called where the request can no
     // longer be assembled (finish, abort) and before its slot is reused.
     void drop_grammar_(RequestState& req) {
@@ -2838,6 +3231,26 @@ private:
     // (off / nullptr by default).
     std::unique_ptr<NgramSuffixProposer> spec_proposer_;
     std::unique_ptr<SpecBudgetGovernor> spec_governor_;
+
+    // Opt-in prefix-cohort index and co-admission state (off by default).
+    bool cohort_key_for_(const RequestState& req, PrefixCohortIndex::Key& out) const;
+    void rebuild_cohort_index_();
+    void cohort_on_add_waiting_(int32_t req_idx, const RequestState& req);
+    void cohort_on_remove_waiting_(int32_t req_idx);
+    void cohort_on_add_running_(int32_t req_idx, const RequestState& req);
+    void cohort_on_remove_running_(int32_t req_idx);
+    void cohort_on_admit_(int32_t req_idx, RequestState& req);
+    void cohort_close_pass_();
+    void cohort_reopen_pass_();
+    void cohort_note_deferral_(int32_t head_idx);
+    bool cohort_coadmission_enabled_ = false;
+    int32_t cohort_depth_blocks_ = kDefaultCohortDepthBlocks;
+    int32_t cohort_max_defer_steps_ = kDefaultCohortMaxDeferSteps;
+    int64_t cohort_coadmitted_ = 0;
+    int64_t cohort_defer_cap_hits_ = 0;
+    PrefixCohortIndex cohort_index_;
+    // True once a cohort candidate failed in this schedule(): no more picks.
+    bool cohort_pass_closed_ = false;
 };
 
 } // namespace tnd

@@ -2,6 +2,7 @@
 
 #include "csrc/server/serve_loop.h"
 #include "csrc/server/log_tags.h"
+#include "csrc/server/request_id.h"
 #include "csrc/server/ep_row_shape.h"
 #include "csrc/plugin_host/events.h"
 
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -543,7 +545,11 @@ ServeLoop::ServeLoop(ServeConfig cfg, ForwardSampleFn forward, DecodeFn decode,
     const char *tp = std::getenv("TND_TP_WORLD_SIZE");
     const bool tp_on = tp != nullptr && tp[0] != '\0' && std::atoi(tp) > 1;
     // Words per mask row: the host buffer's (BatchAssembler, from vocab_size)
-    // and the mask kernels' (apply_grammar_penalty.cu, from the logits width).
+    // and the logits' own. The mask kernels read the mask at the mask's row
+    // width and never allow a logit column past it, so logits wider
+    // than the tokenizer (LM-head padding: Qwen) are served. Logits
+    // narrower than the mask by a word or more are still refused: the grammar
+    // could then allow only tokens that have no logit.
     const int host_words = (cfg_.vocab_size + 31) / 32;
     const int kernel_words = (cfg_.logits_width + 31) / 32;
     if (cfg_.num_spec_tokens > 0) {
@@ -564,11 +570,11 @@ ServeLoop::ServeLoop(ServeConfig cfg, ForwardSampleFn forward, DecodeFn decode,
       grammar_refusal_ = "structured output (response_format, structured_outputs) is not "
                          "available: the launcher did not state the model's logits width "
                          "(it states it only when the token-mask kernel is loaded)";
-    } else if (kernel_words != host_words) {
+    } else if (kernel_words < host_words) {
       grammar_refusal_ =
           "structured output (response_format, structured_outputs) is not supported for this "
           "model: its logits are " + std::to_string(cfg_.logits_width) + " wide (" +
-          std::to_string(kernel_words) + " mask words per row) and its tokenizer has " +
+          std::to_string(kernel_words) + " mask words per row), narrower than its tokenizer's " +
           std::to_string(cfg_.vocab_size) + " tokens (" + std::to_string(host_words) +
           " words per row)";
     }
@@ -877,6 +883,39 @@ ServeLoop::ServeLoop(ServeConfig cfg, ForwardSampleFn forward, DecodeFn decode,
       if (want_hold) {
         engine_.set_lpm_hold(true);
         std::fprintf(stderr, TND_TAG_SCHED_ADMIT "[tnd] LPM hold ENABLED\n");
+      }
+    }
+    // Opt-in bounded prefix-cohort co-admission. Default OFF
+    // so behavior is bit-identical to develop unless TND_COHORT_COADMISSION=1.
+    // Depth and deferral cap defaults are UNMEASURED until GPU A/B runs.
+    if (const char *cc = std::getenv("TND_COHORT_COADMISSION"); cc && cc[0] == '1') {
+      if (!cfg_.enable_caching) {
+        std::fprintf(stderr,
+                     TND_TAG_SCHED_ADMIT "[tnd] TND_COHORT_COADMISSION=1 IGNORED: "
+                     "prefix caching is off\n");
+      } else {
+        const bool depth_set = env_set("TND_COHORT_DEPTH_BLOCKS");
+        const long depth = depth_set
+                               ? env_int("TND_COHORT_DEPTH_BLOCKS")
+                               : SchedulerCore::kDefaultCohortDepthBlocks;
+        if (depth_set && depth <= 0) {
+          std::fprintf(stderr,
+                       TND_TAG_SCHED_ADMIT "[tnd] TND_COHORT_DEPTH_BLOCKS=%ld "
+                       "clamped to 1\n",
+                       depth);
+        }
+        const long max_defer = env_set("TND_COHORT_MAX_DEFER_STEPS")
+                                   ? env_int("TND_COHORT_MAX_DEFER_STEPS")
+                                   : SchedulerCore::kDefaultCohortMaxDeferSteps;
+        const int32_t eff_depth = static_cast<int32_t>(
+            std::max<long>(1, std::min<long>(depth, 1L << 20)));
+        const int32_t eff_defer = static_cast<int32_t>(
+            std::max<long>(0, std::min<long>(max_defer, 1L << 20)));
+        engine_.set_cohort_coadmission(true, eff_depth, eff_defer);
+        std::fprintf(stderr,
+                     TND_TAG_SCHED_ADMIT "[tnd] prefix cohort co-admission ENABLED "
+                     "(depth=%d blocks, max_defer=%d steps, UNMEASURED)\n",
+                     eff_depth, eff_defer);
       }
     }
   }
@@ -1341,9 +1380,21 @@ SubmitResult ServeLoop::submit(std::vector<int32_t> prompt_tokens,
   // short requests on 1x RTX 5090 (Qwen3-8B, 512 in + 128 out, develop
   // 141c840): the cap was 84 and 44 of 128 got 503, though all 128 fit the
   // pool many times over.
-  const int64_t need = queue_blocks_for(static_cast<int64_t>(prompt_tokens.size()),
-                                        sp.max_new_tokens, cfg_.block_size,
-                                        cfg_.max_blocks_per_seq);
+  int64_t need = queue_blocks_for(static_cast<int64_t>(prompt_tokens.size()),
+                                  sp.max_new_tokens, cfg_.block_size,
+                                  cfg_.max_blocks_per_seq);
+  // A request that named no max_tokens carries the whole output room
+  // (output_room), which is a ceiling, not a length. It counts as its prompt
+  // plus one block: its reply's length is unknown, and the scheduler, not this
+  // check, places it when blocks are free. On 1x RTX 5070 (Qwen2.5-3B, a fresh
+  // server), counting the ceiling refused 195 of 512 such requests, and
+  // counting one session (the pool's share per row, 15 blocks) refused 263 of
+  // 512 and 80 of 256; the same burst with max_tokens 128 got no 503.
+  if (!sp.output_limit_given) {
+    const int64_t one_block = std::max(1, cfg_.block_size);
+    need = std::min(need, queue_blocks_for(static_cast<int64_t>(prompt_tokens.size()), one_block,
+                                           cfg_.block_size, cfg_.max_blocks_per_seq));
+  }
   const int64_t blocks_ahead = never_placed_blocks_.load(std::memory_order_relaxed);
   const int64_t held = held_blocks_.load(std::memory_order_relaxed);
   if (cap > 0 && ahead >= cap && blocks_ahead + need > held) {
@@ -1397,6 +1448,7 @@ SubmitResult ServeLoop::submit(std::vector<int32_t> prompt_tokens,
     p.ctx->req_id = id;
   }
   admit_queue_.push(std::move(p));
+  admit_queued_.store(static_cast<int64_t>(admit_queue_.size()), std::memory_order_relaxed);
   never_placed_.fetch_add(1, std::memory_order_relaxed);
   never_placed_blocks_.fetch_add(need, std::memory_order_relaxed);
   cv_.notify_one();
@@ -1519,18 +1571,17 @@ bool kv_admission_auto_on(bool enable_caching) {
 }
 
 // The settings the Python sampler applies to a whole batch at once on its
-// scalar path: temperature, top_p, top_k, min_p, the three penalties, logprobs.
-// When every row of a step agrees on these, the step is "uniform" and is
-// sampled exactly as it was before per-row sampling existed (one
-// SamplingParams, CUDA graph included). seed, ignore_eos, max_new_tokens,
-// min_tokens and stop strings are per row on every path and are not compared.
+// scalar path: temperature, top_p, top_k, min_p, logprobs. When every row of a
+// step agrees on these, the step is "uniform" and is sampled exactly as it was
+// before per-row sampling existed (one SamplingParams, CUDA graph included).
+// seed, ignore_eos, max_new_tokens, min_tokens and stop strings are per row on
+// every path and are not compared. Neither are the three penalties: they travel
+// per row (RowSampling), so a step mixing repetition 1.0 and 1.1 stays
+// uniform for temperature and top-p.
 bool ServeLoop::same_batch_sampling(const ServerSamplingParams &a,
                                     const ServerSamplingParams &b) {
   return a.temperature == b.temperature && a.top_p == b.top_p &&
-         a.top_k == b.top_k && a.min_p == b.min_p &&
-         a.repetition_penalty == b.repetition_penalty &&
-         a.frequency_penalty == b.frequency_penalty &&
-         a.presence_penalty == b.presence_penalty && a.logprobs == b.logprobs;
+         a.top_k == b.top_k && a.min_p == b.min_p && a.logprobs == b.logprobs;
 }
 
 void ServeLoop::admit_one(Pending &p) {
@@ -1557,7 +1608,8 @@ void ServeLoop::admit_one(Pending &p) {
     const bool allow_non_greedy = spec_non_greedy_verify_enabled();
     const char *why = p.grammar
                           ? "a grammar (structured output) constrains its tokens"
-                          : p.sp.no_draft_reason(allow_non_greedy);
+                          : p.sp.no_draft_reason(allow_non_greedy,
+                                                 forward_applies_penalties_);
     if (why != nullptr) {
       spec_k = 0;
       ++spec_no_draft_;
@@ -1575,6 +1627,11 @@ void ServeLoop::admit_one(Pending &p) {
                      static_cast<unsigned long long>(spec_admitted_));
     }
   }
+  // Structured output on the async loop: a greedy grammar request with no
+  // logprobs and no penalty can take its mask after its step's launch
+  // (AsyncForwardFns::apply_mask): the runner picks its token again under that
+  // mask. Read before the grammar is moved into the engine.
+  const bool grammar_late_mask = p.grammar != nullptr && p.sp.no_draft_reason(false) == nullptr;
   engine_.add_request_raw(p.req_id, p.tokens.data(),
                           static_cast<int32_t>(p.tokens.size()),
                           p.sp.max_new_tokens, TaskType::GENERATE,
@@ -1587,7 +1644,8 @@ void ServeLoop::admit_one(Pending &p) {
                           // finish below it; a request that ignores EOS never
                           // finishes on EOS, so it has none.
                           p.sp.ignore_eos ? 0 : p.sp.min_tokens, deadline_ms,
-                          p.ctx ? p.ctx->priority : 0); // request priority; 0 = FCFS
+                          p.ctx ? p.ctx->priority : 0, // request priority; 0 = FCFS
+                          grammar_late_mask);
   ReqState st;
   DecodeStreamFns stream;
   if (decode_stream_factory_)
@@ -1611,7 +1669,31 @@ void ServeLoop::admit_one(Pending &p) {
     ev_admit_(p.req_id, p.ctx ? p.ctx->tenant_id : 0); // null ctx = the zero context: no tenant
   st.prompt_tokens = p.tokens.size();
   st.first_block_key = first_block_key(p.tokens.data(), p.tokens.size());
+  // A penalised request keeps its whole prompt: its penalty slot is seeded from
+  // it (fill_penalty_rows_), never from the batch's token_ids, which leave out
+  // what the prefix cache served and what later chunks carry.
+  if (p.sp.penalties_active()) {
+    st.penalised = true;
+    st.penalty_hist = p.tokens;
+    st.penalty_prompt_len = static_cast<uint32_t>(p.tokens.size());
+  }
   states_.emplace(p.req_id, std::move(st));
+}
+
+int ServeLoop::output_room(int64_t prompt_tokens) const {
+  int64_t total = std::numeric_limits<int32_t>::max();
+  const int64_t seq_capacity =
+      static_cast<int64_t>(cfg_.max_blocks_per_seq) * cfg_.block_size;
+  if (seq_capacity > 0)
+    total = std::min(total, seq_capacity);
+  const int64_t bs = std::max(1, cfg_.block_size);
+  const int64_t ceiling_blocks = engine_.kv_pool_ceiling_blocks();
+  if (ceiling_blocks > 0)
+    total = std::min(total, ceiling_blocks * bs);
+  if (atomic_prefill_)
+    total = std::min(total, static_cast<int64_t>(cfg_.max_num_tokens) - cfg_.max_num_seqs + 1);
+  const int64_t room = total - std::max<int64_t>(0, prompt_tokens);
+  return room > 0 ? static_cast<int>(room) : 0;
 }
 
 std::string ServeLoop::length_refusal(int64_t prompt_tokens, int max_new_tokens) const {
@@ -1659,6 +1741,7 @@ void ServeLoop::admit_pending() {
       batch.push_back(std::move(admit_queue_.front()));
       admit_queue_.pop();
     }
+    admit_queued_.store(0, std::memory_order_relaxed);
   }
 
   // Every request that passes the capacity checks is admitted. Its sampling
@@ -1706,8 +1789,10 @@ void ServeLoop::admit_pending() {
     const std::string why =
         length_refusal(static_cast<int64_t>(p.tokens.size()), p.sp.max_new_tokens);
     if (!why.empty()) {
-      std::fprintf(stderr, TND_TAG_SERVE_REQUEST "[tnd] REJECT req %llu: %s\n",
-                   static_cast<unsigned long long>(p.req_id), why.c_str());
+      std::fprintf(stderr, TND_TAG_SERVE_REQUEST "[tnd] REJECT req %llu%s: %s\n",
+                   static_cast<unsigned long long>(p.req_id),
+                   request_id_field(p.sink ? p.sink->request_id : std::string()).c_str(),
+                   why.c_str());
       finish_pending(p, TerminalSlot::kFailed400, "prompt_too_long");
       continue;
     }
@@ -1761,6 +1846,7 @@ void ServeLoop::drain_cancellations() {
       admit_queue_.pop();
     }
     admit_queue_.swap(keep);
+    admit_queued_.store(static_cast<int64_t>(admit_queue_.size()), std::memory_order_relaxed);
   }
 
   for (auto &p : cancelled)
@@ -1792,10 +1878,11 @@ void ServeLoop::expire_deadlines() {
     r.retry_after_ms = retry_after_ms_(r.waited_ms);
     engine_.abort_request(rid); // frees the waiting request's blocks
     std::fprintf(stderr,
-                 TND_TAG_SERVE_REQUEST "[tnd] QUEUE TIMEOUT req %llu: waited %llu ms, past its %llu ms "
+                 TND_TAG_SERVE_REQUEST "[tnd] QUEUE TIMEOUT req %llu%s: waited %llu ms, past its %llu ms "
                  "deadline (X-Request-Deadline-Ms); %llu requests were ahead; "
                  "answered 503, Retry-After %llu ms\n",
                  static_cast<unsigned long long>(rid),
+                 request_id_field(st.sink ? st.sink->request_id : std::string()).c_str(),
                  static_cast<unsigned long long>(r.waited_ms),
                  static_cast<unsigned long long>(r.deadline_ms),
                  static_cast<unsigned long long>(r.requests_ahead),
@@ -1865,7 +1952,7 @@ void ServeLoop::process_finished() {
 // Per-row sampling settings for batch_, in batch-row order. See step_once()
 // for the contract (pad rows neutral, a real row with no state throws, step_sp_
 // is the first real row's settings with seed -1 and ignore_eos false).
-void ServeLoop::fill_rows(RowSampling &rows) {
+void ServeLoop::fill_rows(RowSampling &rows, const ScheduleResult *sched) {
   const int32_t n_rows = batch_.num_reqs;
   const bool have_rows = (n_rows > 0 && batch_.req_ids != nullptr);
   if (!have_rows)
@@ -1924,6 +2011,11 @@ void ServeLoop::fill_rows(RowSampling &rows) {
     step_sp_ = *first;
     step_sp_.seed = -1;
     step_sp_.ignore_eos = false;
+    // Penalties travel per row (fill_penalty_rows_); the step's shared settings
+    // carry none, so the scalar sampler never applies row 0's to every row.
+    step_sp_.repetition_penalty = 1.0f;
+    step_sp_.frequency_penalty = 0.0f;
+    step_sp_.presence_penalty = 0.0f;
   }
   rows.seeds = row_seeds_.data();
   rows.temperature = row_temperature_.data();
@@ -1932,6 +2024,145 @@ void ServeLoop::fill_rows(RowSampling &rows) {
   rows.min_p = row_min_p_.data();
   rows.ignore_eos = row_ignore_eos_.data();
   rows.uniform = uniform;
+  fill_penalty_rows_(rows, sched);
+}
+
+// PENALTY ROWS. Each penalised request owns one slot of the runner's
+// PenaltyState while it runs. The GPU adds each token the step samples into the
+// row's slot, so on the async loop step k+1 sees step k's token without the host
+// having collected it. The host keeps the same history in penalty_hist (prompt,
+// then every streamed token) only to seed a slot: on the request's first
+// penalised row, or after its slot was evicted, or after its row was undone (a
+// step out of memory, a state restore that missed).
+//
+// A step with no penalised row pays the loop over its rows and one compare per
+// row (`penalised`), nothing else: the arrays stay null and the bridge deletes
+// the keys.
+void ServeLoop::fill_penalty_rows_(RowSampling &rows, const ScheduleResult *sched) {
+  const int32_t n_rows = batch_.num_reqs;
+  ++penalty_fill_seq_;
+  int32_t first_pen = -1;
+  for (int32_t i = 0; i < n_rows && first_pen < 0; ++i) {
+    auto it = states_.find(batch_.req_ids[i]);
+    if (it != states_.end() && it->second.penalised)
+      first_pen = i;
+  }
+  if (first_pen < 0)
+    return;
+  const size_t need = static_cast<size_t>(n_rows);
+  if (row_pen_slot_.size() < need) {
+    row_pen_slot_.resize(need, -1);
+    row_pen_rep_.resize(need, 1.0f);
+    row_pen_freq_.resize(need, 0.0f);
+    row_pen_pres_.resize(need, 0.0f);
+  }
+  if (penalty_num_slots_ == 0) {
+    // Fixed at the first penalised step: the runner sizes its state by it. The
+    // async loop needs twice the rows: a slot is evictable only when its request
+    // is in neither the step being filled nor the one in flight, and each holds
+    // up to max_num_seqs rows.
+    const int32_t rows_cap = std::max(1, cfg_.max_num_seqs);
+    penalty_num_slots_ = async_on_ ? 2 * rows_cap : rows_cap;
+    penalty_free_.clear();
+    for (int32_t s = 0; s < penalty_num_slots_; ++s)
+      penalty_free_.push_back(s);
+    std::make_heap(penalty_free_.begin(), penalty_free_.end(), std::greater<int32_t>());
+  }
+  // An intermediate prompt chunk samples a token nobody sees: it must not reach
+  // the counts, so its row gets no slot.
+  pen_no_emit_.clear();
+  if (sched != nullptr) {
+    for (int32_t k = 0; k < sched->num_scheduled; ++k)
+      if (!sched->emits_token[k])
+        pen_no_emit_.push_back(sched->req_ids[k]);
+  }
+  pen_seed_slot_.clear();
+  pen_seed_plen_.clear();
+  pen_seed_off_.assign(1, 0);
+  pen_seed_tok_.clear();
+  int32_t pen_rows = 0;
+  for (int32_t i = 0; i < n_rows; ++i) {
+    const size_t k = static_cast<size_t>(i);
+    row_pen_slot_[k] = -1;
+    row_pen_rep_[k] = 1.0f;
+    row_pen_freq_[k] = 0.0f;
+    row_pen_pres_[k] = 0.0f;
+    if (i < first_pen)
+      continue;
+    const uint64_t rid = batch_.req_ids[i];
+    auto it = states_.find(rid);
+    if (it == states_.end() || !it->second.penalised)
+      continue; // a pad row, or a request without a penalty
+    if (!pen_no_emit_.empty() &&
+        std::find(pen_no_emit_.begin(), pen_no_emit_.end(), rid) != pen_no_emit_.end())
+      continue;
+    ReqState &st = it->second;
+    if (st.penalty_slot < 0) {
+      st.penalty_slot = take_penalty_slot_(rid);
+      pen_seed_slot_.push_back(st.penalty_slot);
+      pen_seed_plen_.push_back(static_cast<int32_t>(st.penalty_prompt_len));
+      pen_seed_tok_.insert(pen_seed_tok_.end(), st.penalty_hist.begin(), st.penalty_hist.end());
+      pen_seed_off_.push_back(static_cast<int32_t>(pen_seed_tok_.size()));
+    }
+    st.penalty_last_fill = penalty_fill_seq_;
+    row_pen_slot_[k] = st.penalty_slot;
+    row_pen_rep_[k] = st.sp.repetition_penalty;
+    row_pen_freq_[k] = st.sp.frequency_penalty;
+    row_pen_pres_[k] = st.sp.presence_penalty;
+    ++pen_rows;
+  }
+  if (pen_rows == 0)
+    return;
+  rows.penalty_slot = row_pen_slot_.data();
+  rows.repetition_penalty = row_pen_rep_.data();
+  rows.frequency_penalty = row_pen_freq_.data();
+  rows.presence_penalty = row_pen_pres_.data();
+  rows.penalty_rows = pen_rows;
+  rows.penalty_num_slots = penalty_num_slots_;
+  rows.n_seeds = static_cast<int32_t>(pen_seed_slot_.size());
+  if (rows.n_seeds > 0) {
+    rows.seed_slot = pen_seed_slot_.data();
+    rows.seed_prompt_len = pen_seed_plen_.data();
+    rows.seed_offsets = pen_seed_off_.data();
+    rows.seed_tokens = pen_seed_tok_.empty() ? pen_seed_off_.data() : pen_seed_tok_.data();
+  }
+}
+
+int32_t ServeLoop::take_penalty_slot_(uint64_t rid) {
+  if (penalty_free_.empty()) {
+    // Evict the holder used longest ago among those no step in flight uses:
+    // absent from this fill and, on the async loop, from the one before it (the
+    // step in flight). Every token of such a request is already in its
+    // penalty_hist, so it re-seeds exactly on its next row.
+    const uint64_t horizon = penalty_fill_seq_ - (async_on_ ? 1u : 0u);
+    ReqState *vst = nullptr;
+    for (auto &kv : states_) {
+      ReqState &st = kv.second;
+      if (st.penalty_slot < 0 || st.penalty_last_fill >= horizon)
+        continue;
+      if (vst == nullptr || st.penalty_last_fill < vst->penalty_last_fill)
+        vst = &st;
+    }
+    if (vst == nullptr)
+      throw std::runtime_error(
+          "tnd serve: no penalty slot is free for request " + std::to_string(rid) +
+          " and every one of the " + std::to_string(penalty_num_slots_) +
+          " slots belongs to a request in this step or the step in flight");
+    release_penalty_slot_(*vst);
+    ++penalty_evictions_;
+  }
+  std::pop_heap(penalty_free_.begin(), penalty_free_.end(), std::greater<int32_t>());
+  const int32_t s = penalty_free_.back();
+  penalty_free_.pop_back();
+  return s;
+}
+
+void ServeLoop::release_penalty_slot_(ReqState &st) {
+  if (st.penalty_slot < 0)
+    return;
+  penalty_free_.push_back(st.penalty_slot);
+  std::push_heap(penalty_free_.begin(), penalty_free_.end(), std::greater<int32_t>());
+  st.penalty_slot = -1;
 }
 
 tnd::ConvoyState ServeLoop::convoy_edge(const ScheduleResult &sched,
@@ -2302,7 +2533,7 @@ int32_t ServeLoop::step_once() {
   const int32_t n_rows = batch_.num_reqs;
   const bool have_rows = (n_rows > 0 && batch_.req_ids != nullptr);
   RowSampling rows;
-  auto fill_row_sampling = [&]() { fill_rows(rows); };
+  auto fill_row_sampling = [&]() { fill_rows(rows, sched); };
 
   const bool is_spec = cfg_.num_spec_tokens > 0;
   int32_t n = 0;
@@ -2356,6 +2587,7 @@ int32_t ServeLoop::step_once() {
         route_timing_.load(std::memory_order_relaxed))
       t_route0 = now_ns();
     g_served_steps.fetch_add(1, std::memory_order_relaxed);
+    // Penalties travel per row in `rows`, never as output_token_ids.
     n = forward_(batch_, step_sp_, /*output_token_ids=*/nullptr,
                  have_rows ? &rows : nullptr, out_req_ids_.data(),
                  out_tokens_.data(),
@@ -2582,6 +2814,8 @@ int32_t ServeLoop::step_once() {
       // generated token. Unconditional, because usage.completion_tokens depends
       // on it — which also makes it the right TPOT divisor.
       ++st.gen_tokens;
+      if (st.penalised)
+        st.penalty_hist.push_back(token_id);
       if (fanout_ns != 0) {
         if (st.first_token_ns == 0)
           st.first_token_ns = fanout_ns;
@@ -3009,6 +3243,16 @@ bool ServeLoop::set_async_forward(AsyncForwardFns fns) {
   engine_.set_batch_double_buffer(true);
   async_ = std::move(fns);
   async_on_ = true;
+  // A forward that takes a late mask: a grammar row with its token in flight
+  // runs in every step, its mask delivered after the fold (step_once_async).
+  // Without one it waits a step, as before.
+  if (async_.apply_mask && grammar_refusal_.empty() && cfg_.vocab_size > 0) {
+    const size_t words = (static_cast<size_t>(cfg_.vocab_size) + 31) / 32;
+    late_masks_.assign(static_cast<size_t>(batch_rows_) * words, 0xFFFFFFFFu);
+    engine_.set_grammar_late_mask(true);
+    std::fprintf(stderr, TND_TAG_SERVE_LOOP "[tnd] async serve loop: a grammar row's token mask "
+                         "is delivered after its step's launch (apply_mask)\n");
+  }
   // L2 stays on: collect_inflight_async() reports each step's time.
   std::fprintf(stderr, TND_TAG_SERVE_LOOP "[tnd] async serve loop ENABLED: step k+1 is launched "
                        "before step k is collected\n");
@@ -3174,6 +3418,18 @@ void ServeLoop::apply_pending_undos_() {
   }
   engine_.undo_failed_rows(ids.data(), ntok.data(), requeue.data(),
                            static_cast<int32_t>(ids.size()));
+  // The runner sampled the rewound rows and counted their tokens in their
+  // penalty slots, then dropped them from the step's output. Give those slots
+  // back: the next row of each request seeds a slot from penalty_hist, which
+  // holds only streamed tokens. On the async loop the step that counted them is
+  // still in flight here. That is safe: step k+1 is not filled yet, so a slot
+  // given back now is next taken there, and its seed wipes the slot on the
+  // device after step k's writes (as for a request that finishes in flight).
+  for (const uint64_t id : ids) {
+    auto it = states_.find(id);
+    if (it != states_.end())
+      release_penalty_slot_(it->second);
+  }
 }
 
 bool ServeLoop::recover_forward_oom_(const ScheduleResult &s, const ForwardOutOfMemory &e) {
@@ -3248,6 +3504,14 @@ bool ServeLoop::recover_forward_oom_(const ScheduleResult &s, const ForwardOutOf
     }
   }
   engine_.undo_failed_rows(ids.data(), ntok.data(), requeue.data(), n);
+  // The failed step may have added its tokens to some penalty slots before it
+  // failed. Its requests give their slots back and re-seed from penalty_hist,
+  // which holds only streamed tokens, on their next row.
+  for (int32_t k = 0; k < n; ++k) {
+    auto it = states_.find(ids[k]);
+    if (it != states_.end())
+      release_penalty_slot_(it->second);
+  }
   for (int32_t k = 0; k < n; ++k) {
     if (requeue[k])
       continue;
@@ -3441,6 +3705,7 @@ ServeLoop::IdleStep ServeLoop::run_idle_step_after_failure_(const tnd::ConvoySta
       (void)call_async_collect(next_slot_);
     } else {
       const bool is_spec = cfg_.num_spec_tokens > 0;
+      // Penalties travel per row in `rows`, never as output_token_ids.
       forward_(batch_, step_sp_, /*output_token_ids=*/nullptr, have_rows ? &rows : nullptr,
                out_req_ids_.data(), out_tokens_.data(), out_finished_.get(),
                is_spec ? accepted_counts_.data() : nullptr,
@@ -3487,7 +3752,7 @@ void ServeLoop::note_host_tier_counters(const char *when) {
   const tnd::SchedulerCore::SpillGateStats g = engine_.host_spill_gate_stats();
   std::fprintf(stderr,
                TND_TAG_SCHED_KV "[tnd] KV host tier counters %s: spilled %llu, already on host %llu, dropped by the "
-               "gate %llu, dropped past the bound %llu, no slot %llu, restored %llu, refused %llu, "
+               "gate %llu, dropped past the bound %llu, no slot %llu, dropped young %llu, restored %llu, refused %llu, "
                "planes spilled %llu, planes of running replies not spilled %llu | gate %s, p %.4f, "
                "p* %.4f, evicted conversations returned %lld, expired %lld\n",
                when, static_cast<unsigned long long>(h.spilled),
@@ -3495,6 +3760,7 @@ void ServeLoop::note_host_tier_counters(const char *when) {
                static_cast<unsigned long long>(h.dropped_gate),
                static_cast<unsigned long long>(h.dropped_bound),
                static_cast<unsigned long long>(h.dropped_no_slot),
+               static_cast<unsigned long long>(h.dropped_young),
                static_cast<unsigned long long>(h.restored),
                static_cast<unsigned long long>(h.refused_no_gpu),
                static_cast<unsigned long long>(h.plane_spilled),
@@ -3580,7 +3846,7 @@ void ServeLoop::note_kv_pressure() {
     if (g.on) {
       const tnd::HostTierStats h = engine_.host_tier_stats();
       const uint64_t evicted = h.spilled + h.spill_present + h.dropped_gate + h.dropped_bound +
-                               h.dropped_no_slot;
+                               h.dropped_no_slot + h.dropped_young;
       const bool periodic = (kv_pressure_steps_ / kKvPressureEvery) % 64 == 0 &&
                             evicted != gate_logged_evicted_;
       if ((changed || periodic) && !g.measured) {
@@ -3807,7 +4073,7 @@ int32_t ServeLoop::step_once_async() {
         a.no_emit.insert(sched.req_ids[k]);
     }
     try {
-      fill_rows(rows);
+      fill_rows(rows, &sched);
     } catch (const std::exception &e) {
       fail_forward(e);
       return 0;
@@ -3860,13 +4126,39 @@ int32_t ServeLoop::step_once_async() {
   // on step k-1's event and folds this rank's own scheduler, it enqueues no
   // exchange (tnd.model_runner forward_collect), and every rank has folded
   // step k-1 before its next rendezvous either way.
-  const bool behind = launch_now && step_prompt_rows_(sched) > 0 && inflight_;
+  //
+  // DEFERRED TOKEN MASKS (SchedulerCore::set_grammar_late_mask). A grammar row
+  // whose token is in flight was assembled with an all-ones mask: its grammar
+  // has not seen that token. A decode-only step with such rows is launched
+  // first, as above; step k-1 is collected and folded, which advances the
+  // grammars; then deliver_late_masks_ hands the rows' masks to the forward
+  // before anything else touches the slot (`late`). Any other step with such
+  // rows has no step in flight once step k-1 is collected behind, so the masks
+  // are filled into the batch before the launch and nothing is deferred. The
+  // early collect is not taken: it would fold step k-1 after the launch read
+  // the batch.
+  const int32_t prompt_rows = launch_now ? step_prompt_rows_(sched) : 0;
+  const int32_t deferred = launch_now ? batch_.num_mask_deferred_rows : 0;
+  const bool late = deferred > 0 && prompt_rows == 0 && inflight_ &&
+                    static_cast<bool>(async_.apply_mask);
+  const bool behind = launch_now && inflight_ && (prompt_rows > 0 || (deferred > 0 && !late));
   const bool early = behind && early_collect_ && convoy_ == nullptr &&
-                     !aslots_[inflight_slot_].decode;
+                     !aslots_[inflight_slot_].decode && deferred == 0;
   if (behind && !early) {
     if (!collect_inflight_async())
       return 0;
     inflight_ = false;
+  }
+  if (deferred > 0 && !late) {
+    // No step is in flight: every grammar has seen every token.
+    try {
+      batch_.num_grammar_rows += engine_.fill_deferred_masks(batch_, nullptr);
+    } catch (const std::exception &e) {
+      fail_forward(e);
+      return 0;
+    }
+    batch_.num_mask_deferred_rows = 0;
+    batch_.mask_deferred_rows = nullptr;
   }
   if (launch_now) {
     AsyncSlot &a = aslots_[slot];
@@ -3947,6 +4239,11 @@ int32_t ServeLoop::step_once_async() {
   // 2. Collect step k-1 (the GPU is now busy with step k), fan it out, fold.
   if (inflight_ && !collect_inflight_async())
     return 0;
+  // Step k-1 is folded: its tokens advanced the grammars of step k's deferred
+  // rows. Their masks go to the forward now, before step k+1 is launched or
+  // step k collected.
+  if (late && !deliver_late_masks_(slot))
+    return 0;
   // Step k-1 is folded, step k+1 is not scheduled: the point where rows the
   // runner rewound during step k's launch are undone.
   apply_pending_undos_();
@@ -3959,6 +4256,23 @@ int32_t ServeLoop::step_once_async() {
     inflight_ = false;
   }
   return launched;
+}
+
+bool ServeLoop::deliver_late_masks_(int32_t slot) {
+  const int32_t n = batch_.num_mask_deferred_rows;
+  const int32_t words = (cfg_.vocab_size + 31) / 32;
+  try {
+    if (static_cast<size_t>(n) * static_cast<size_t>(words) > late_masks_.size())
+      throw std::logic_error("tnd late token mask: " + std::to_string(n) +
+                             " deferred rows do not fit the mask buffer of " +
+                             std::to_string(late_masks_.size() / std::max(1, words)) + " rows");
+    engine_.fill_deferred_masks(batch_, late_masks_.data());
+    async_.apply_mask(slot, batch_.mask_deferred_rows, late_masks_.data(), n, words);
+  } catch (const std::exception &e) {
+    fail_forward(e);
+    return false;
+  }
+  return true;
 }
 
 int32_t ServeLoop::step_prompt_rows_(const ScheduleResult &s) const {
@@ -4217,6 +4531,8 @@ void ServeLoop::stream_async_row(uint64_t rid, ReqState &st, const int32_t *toks
   stamp_fanout(st, fanout_ns);
   for (int32_t t = 0; t < cnt; ++t) {
     ++st.gen_tokens;
+    if (st.penalised)
+      st.penalty_hist.push_back(toks[t]);
     std::string delta = st.detok->push(toks[t]);
     if (!delta.empty())
       st.sink->on_delta(rid, delta);
@@ -4493,6 +4809,10 @@ void ServeLoop::finish_request(uint64_t rid, ReqState &st, TerminalSlot slot,
   if (st.terminal_recorded)
     return; // a late cancel, or stale engine output for a retired request
   st.terminal_recorded = true;
+  // The slot goes back now. A step already in flight may still add this
+  // request's last token to it; the next owner's seed runs after that step on
+  // the same stream and wipes the slot first.
+  release_penalty_slot_(st);
   if (ev_ops_ != nullptr) // every terminal of an accepted request, placed or not
     ev_finish_(rid, st);
   if (st.cached_tokens < 0) { // finished without ever being placed
@@ -4579,11 +4899,7 @@ void ServeLoop::autotune_tick() {
                            std::chrono::steady_clock::now().time_since_epoch()).count();
   if (!autotune_.due(now_s))
     return;
-  size_t queued = 0;
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    queued = admit_queue_.size();
-  }
+  const int64_t queued = admit_queued_.load(std::memory_order_relaxed); // no mu_: see admit_queued_
   AutoTuneGauges g;
   g.running = static_cast<uint64_t>(engine_.num_running());
   g.waiting = static_cast<uint64_t>(engine_.num_waiting()) +
@@ -4716,15 +5032,31 @@ void ServeLoop::publish_gauges() {
                                                   std::max<int64_t>(1, cfg_.block_size)));
   // num_waiting() forwards only the scheduler's count; admit_queue_ is an
   // additional backlog a customer calls "waiting", so the gauge sums both
-  // rather than reusing that accessor.
-  size_t queued = 0;
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    queued = admit_queue_.size();
-  }
+  // rather than reusing that accessor. The length is read from admit_queued_,
+  // not under mu_: this runs every driver iteration.
+  const int64_t queued = admit_queued_.load(std::memory_order_relaxed);
   const int64_t waiting = static_cast<int64_t>(snapshot.num_waiting) +
-                          static_cast<int64_t>(snapshot.num_restoring) +
-                          static_cast<int64_t>(queued);
+                          static_cast<int64_t>(snapshot.num_restoring) + queued;
+  // The load snapshot: written only while a reader is subscribed. With none,
+  // this is one relaxed load.
+  if (load_snapshot_.subscribers() != 0) [[unlikely]] {
+    const uint64_t now = now_ns();
+    const bool busy = snapshot.num_running > 0;
+    if (busy && load_last_ns_ != 0)
+      load_window_.add(now - load_last_ns_);
+    load_last_ns_ = busy ? now : 0; // an idle gap is not an iteration time
+    LoadSnapshotView v;
+    v.steps = ++load_steps_;
+    v.running = snapshot.num_running;
+    v.waiting = waiting;
+    v.kv_free_blocks = snapshot.num_free_blocks;
+    v.kv_total_blocks = snapshot.num_total_blocks;
+    load_window_.quantiles(&v.step_ns_p50, &v.step_ns_p99);
+    v.window_steps = load_window_.size();
+    load_snapshot_.write(v);
+  } else {
+    load_last_ns_ = 0;
+  }
   router_snapshot_.seats.store(seats, std::memory_order_relaxed);
   router_snapshot_.host_seats.store(host_seats, std::memory_order_relaxed);
   router_snapshot_.host_free_blocks.store(host_free_blocks, std::memory_order_relaxed);
@@ -4797,6 +5129,7 @@ void ServeLoop::abort_all_inflight() {
   {
     std::lock_guard<std::mutex> lk(mu_);
     leftover.swap(admit_queue_);
+    admit_queued_.store(0, std::memory_order_relaxed);
     cancel_set_.clear();
   }
   while (!leftover.empty()) {

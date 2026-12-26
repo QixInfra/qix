@@ -17,6 +17,7 @@
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <thread>
 
 // RankContext + the host-only placement seam (Part A step 3). Both are
 // vendor-free: rank_context.h pulls only rank_mesh.h and the standard library,
@@ -68,26 +69,13 @@ public:
          bool async_spec = false, int spec_trash_block = -1)
       : tok_(tnd::tokenize::Tokenizer::from_pretrained(model_dir)) {
     // Chat renderer, chosen once from the checkpoint's own files
-    // (select_chat_format): its Jinja template; else DeepSeek-V4's format when
+    // (chat_template_for): its Jinja template; else DeepSeek-V4's format when
     // tokenizer.json holds V4's format tokens (V4-Flash ships no template, only
-    // a Python encoder); else the newline join. bos/eos strings are not exposed
-    // by the C++ tokenizer (only ids); pass "" so minja templates that
-    // reference bos_token/eos_token degrade gracefully.
+    // a Python encoder); else the newline join.
     std::string why;
-    const tnd::tokenize::Tokenizer *tok_view = tok_.get();
-    const ChatTemplate::Format fmt = select_chat_format(
-        tok_->chat_template(),
-        [tok_view](const std::string &t) { return tok_view->has_added_token(t); },
-        &why);
-    if (fmt == ChatTemplate::Format::kDeepseekV4) {
-      tmpl_ = std::make_unique<ChatTemplate>(ChatTemplate::deepseek_v4());
-    } else {
-      tmpl_ = std::make_unique<ChatTemplate>(tok_->chat_template(),
-                                             /*bos_token=*/"",
-                                             /*eos_token=*/"");
-    }
+    tmpl_ = std::make_unique<ChatTemplate>(chat_template_for(*tok_, &why));
     std::fprintf(stderr, "[TND-ENGAGE][core] chat renderer INIT: %s (%s)\n",
-                 ChatTemplate::format_name(fmt), why.c_str());
+                 ChatTemplate::format_name(tmpl_->format()), why.c_str());
 
     // Decode callbacks for the incremental detokenizer (driver thread,
     // GIL-free). Each request picks one by sp.skip_special_tokens (default
@@ -141,7 +129,7 @@ public:
     // default on one GPU). TND_ASYNC_SCHED=0 (exactly "0") keeps the
     // synchronous loop regardless. Taken before forward_cb is moved into the
     // synchronous bridge.
-    py::object launch_cb, collect_cb, early_setter, mark_cb = py::none();
+    py::object launch_cb, collect_cb, early_setter, mark_cb = py::none(), mask_cb = py::none();
     const char *async_env = std::getenv("TND_ASYNC_SCHED");
     const bool async_off = async_env != nullptr && async_env[0] == '0' && async_env[1] == '\0';
     if (!async_off && py::hasattr(forward_cb, "launch") && py::hasattr(forward_cb, "collect")) {
@@ -155,6 +143,11 @@ public:
       // survive the fold (AsyncForwardFns::mark_cut)
       if (py::hasattr(forward_cb, "mark_cut"))
         mark_cb = forward_cb.attr("mark_cut");
+      // Structured output on the async loop: the forward takes a grammar row's
+      // mask after its launch (AsyncForwardFns::apply_mask), so such a row
+      // runs in every step instead of every second one
+      if (py::hasattr(forward_cb, "apply_mask"))
+        mask_cb = forward_cb.attr("apply_mask");
     } else if (async_env != nullptr && async_env[0] == '1' && async_env[1] == '\0') {
       std::fprintf(stderr, TND_TAG_SERVE_LOOP "[tnd] TND_ASYNC_SCHED=1 but the forward callback "
                            "has no launch/collect (TP or speculative); "
@@ -194,7 +187,7 @@ public:
     if (launch_cb && collect_cb) {
       const bool async_set = loop_->set_async_forward(make_python_async_bridge(
           std::move(launch_cb), std::move(collect_cb), max_blocks_per_seq,
-          vocab_size, std::move(mark_cb)));
+          vocab_size, std::move(mark_cb), std::move(mask_cb)));
       if (async_set && early_setter) {
         // Called by Python on the driver thread, inside a launch, with the GIL
         // held: the collect's own GIL acquire nests.
@@ -233,15 +226,26 @@ public:
                    loop_->grammar_refusal().c_str());
     } else {
       try {
+        // The compile queues are held inside the HTTP pool: a request that waits
+        // for a compile holds a worker. An operator's TND_GRAMMAR_MAX_WAITING_*
+        // replaces a queue's bound, and 0 turns it off.
         grammar_compiler_ = GrammarCompilerService::from_tokenizer_json(
-            model_dir + "/tokenizer.json", vocab_size, tok_->stop_token_ids());
+            model_dir + "/tokenizer.json", vocab_size, tok_->stop_token_ids(),
+            GrammarCompilerOptions::derive(std::thread::hardware_concurrency())
+                .within_http_workers(http_worker_threads(), kHttpControlWorkers)
+                .with_environment());
         http_->set_grammar_compiler(grammar_compiler_.get());
         std::fprintf(stderr,
                      TND_TAG_SERVE_REQUEST "[tnd] structured output ON (response_format, structured_outputs): %s; "
-                     "logits width %d; one compile at a time on the HTTP worker, 1 compile "
-                     "thread and an uncapped grammar cache (both UNMEASURED); compile budget = "
-                     "the request's X-Request-Deadline-Ms, none without it (UNMEASURED)\n",
-                     grammar_compiler_->describe().c_str(), logits_vocab_size);
+                     "logits width %d; compile budget = the request's X-Request-Deadline-Ms, "
+                     "none without it; %lld HTTP threads, %lld of them kept for /health and "
+                     "/metrics; the limits are set with TND_GRAMMAR_MAX_RUN_COST, "
+                     "TND_GRAMMAR_MAX_COMPILE_COST, TND_GRAMMAR_MAX_TEXT_BYTES, "
+                     "TND_GRAMMAR_MAX_SCHEMA_BYTES, TND_GRAMMAR_MAX_WAITING_SHORT and "
+                     "TND_GRAMMAR_MAX_WAITING_LONG\n",
+                     grammar_compiler_->describe().c_str(), logits_vocab_size,
+                     static_cast<long long>(http_worker_threads()),
+                     static_cast<long long>(kHttpControlWorkers));
       } catch (const std::exception &e) {
         std::fprintf(stderr, TND_TAG_SERVE_REQUEST "[tnd] structured output OFF: %s\n", e.what());
       }
@@ -578,6 +582,24 @@ public:
     return loop_->set_window_ring(window_tokens, max_step_tokens, window_layers);
   }
   void set_state_checkpoints(int32_t num_planes) { loop_->set_state_checkpoints(num_planes); }
+  void set_state_edge_saves(int32_t chunk_tokens) { loop_->set_state_edge_saves(chunk_tokens); }
+  void set_ring_snapshots(int32_t num_slots) { loop_->set_ring_snapshots(num_slots); }
+  py::dict ring_snapshot_stats() const {
+    const auto s = loop_->ring_snapshot_stats();
+    py::dict d;
+    d["slots"] = s.slots;
+    d["used"] = s.used;
+    d["saved"] = s.saved;
+    d["save_dedup"] = s.save_dedup;
+    d["save_inexact"] = s.save_inexact;
+    d["save_skipped"] = s.save_skipped;
+    d["restored"] = s.restored;
+    d["fallback_none"] = s.fallback_none;
+    d["fallback_missed"] = s.fallback_missed;
+    d["dropped"] = s.dropped;
+    d["tokens_saved"] = s.tokens_saved;
+    return d;
+  }
   int32_t checkpoint_block(int32_t req_idx, int32_t num_tokens, bool turn_end) {
     return loop_->checkpoint_block(req_idx, num_tokens, turn_end);
   }
@@ -768,6 +790,9 @@ PYBIND11_MODULE(_tnd_server, m) {
   // entry (serve.py, declare_state_checkpoint_entry) turns checkpoints on only
   // when it is set; a build without it would hand the model batches it refuses.
   server_cls.attr("state_checkpoint_batch_fields") = py::bool_(true);
+  // Capability: this build has set_state_edge_saves, and its batches carry
+  // ckpt_edge_plane and ckpt_edge_tokens whenever they carry ckpt_save_plane.
+  server_cls.attr("batch_carries_state_edge_saves") = py::bool_(true);
   server_cls
       .def(py::init<const std::string &, const std::string &, py::object,
                     const std::string &, int, int, int, int, int, int, int,
@@ -909,12 +934,27 @@ PYBIND11_MODULE(_tnd_server, m) {
            "carries window_block_table / window_seq_lens / window_slot_mapping. "
            "With prefix caching on, window_layers (the model's count of window "
            "layers) sizes the hit back-off that refills the ring. Returns R.")
+      .def("set_ring_snapshots", &tnd::server::Server::set_ring_snapshots,
+           py::arg("num_slots"), py::call_guard<py::gil_scoped_release>(),
+           "Turn on host snapshots of the window ring (BlockManager::"
+           "enable_ring_snapshots) after set_window_ring and before serve(); 0 "
+           "keeps them off. Every batch then names each row's restore slot in "
+           "ckpt_restore_plane and its save slot in ckpt_save_plane.")
+      .def("ring_snapshot_stats", &tnd::server::Server::ring_snapshot_stats,
+           "Ring snapshot counters (BlockManager::RingSnapshotStats) as a dict.")
       .def("set_state_checkpoints", &tnd::server::Server::set_state_checkpoints,
            py::arg("num_planes"), py::call_guard<py::gil_scoped_release>(),
            "Turn on state checkpoint planes of a hybrid model "
            "(BlockManager::enable_state_checkpoints) before serve(); 0 keeps them "
            "off. Every batch then names its saves and restores "
            "(ckpt_save_plane, ckpt_restore_plane) and the model copies them.")
+      .def("set_state_edge_saves", &tnd::server::Server::set_state_edge_saves,
+           py::arg("chunk_tokens"), py::call_guard<py::gil_scoped_release>(),
+           "Turn on in-row state saves (BlockManager::enable_state_edge_saves) right "
+           "after set_state_checkpoints, before serve(). chunk_tokens: a positive "
+           "multiple of block_size; 0 keeps them off. A prompt row that finishes its "
+           "prompt from a block edge then names, in ckpt_edge_plane and "
+           "ckpt_edge_tokens, a plane the model writes during the row's forward.")
       .def("checkpoint_block", &tnd::server::Server::checkpoint_block,
            py::arg("req_idx"), py::arg("num_tokens"), py::arg("turn_end") = false,
            py::call_guard<py::gil_scoped_release>(),

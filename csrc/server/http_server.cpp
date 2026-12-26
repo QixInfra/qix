@@ -3,6 +3,7 @@
 
 #include "csrc/server/http_server.h"
 #include "csrc/server/harmony_stream.h"
+#include "csrc/plugin_host/events.h"
 #include "csrc/plugin_host/plugin_host.h"
 #include "tnd/plugin/admission.h"
 #include "tnd/plugin/events.h"
@@ -29,12 +30,15 @@
 
 #include "csrc/distributed/node_router_fds.h"
 #include "csrc/server/chat_template.h"
+#include "csrc/sampling/grammar_state.h"
 #include "csrc/server/grammar_compiler.h"
 #include "csrc/server/dsv4_chat.h"
 #include "csrc/server/http_empty_body.h"
 #include "csrc/server/identity_stage.h"
 #include "csrc/server/openai_schema.h"
 #include "csrc/server/prom_render.h"
+#include "csrc/server/request_ctx.h"
+#include "csrc/server/request_id_http.h"
 #include "csrc/server/serve_loop.h"
 #include "csrc/serve_auto/stop_deadlines.h"
 #include "csrc/server/sink.h"
@@ -195,7 +199,7 @@ void answer_queue_refusal(httplib::Response &res, const char *code, const std::s
 }
 
 // A request refused because the rank is asleep, falling asleep or waking
-//: the queue's 503 with Retry-After, code "engine_sleeping".
+// the queue's 503 with Retry-After, code "engine_sleeping".
 void answer_sleeping(httplib::Response &res, const SleepControl &sc) {
   QueueRefusal r;
   r.retry_after_ms = sc.retry_after_ms();
@@ -246,14 +250,50 @@ void answer_queue_full(httplib::Response &res, const QueueRefusal &r) {
 // compile time has been measured on a production vocabulary, so the only
 // number this server holds is that the compile outlasted that wait. A compile
 // that was running when the deadline passed finishes into XGrammar's cache.
-void answer_grammar_timeout(httplib::Response &res, const std::string &message,
-                            const AdmissionDeadline &deadline) {
+// waited_ms counts from the stated deadline's start, else from the handler's
+// entry (0 when the metrics page is off), else it is 0, as ServeLoop::submit
+// counts it.
+void answer_grammar_timeout(httplib::Response &res, const GrammarCompileTimeout &e,
+                            const AdmissionDeadline &deadline, uint64_t handler_entry_ns) {
   QueueRefusal r;
   r.deadline_ms = deadline.budget_ms;
   const uint64_t now = now_ns();
-  r.waited_ms = now > deadline.start_ns ? (now - deadline.start_ns) / 1000000ull : 0;
-  r.retry_after_ms = std::max<uint64_t>(r.waited_ms, deadline.budget_ms);
-  answer_queue_refusal(res, "grammar_compile_timeout", message, r);
+  const uint64_t start = deadline.stated() ? deadline.start_ns : handler_entry_ns;
+  r.waited_ms = start != 0 && now > start ? (now - start) / 1000000ull : 0;
+  // A full compile queue (GrammarCompileBusy) names its own retry time and code.
+  r.retry_after_ms = e.retry_after_ms() != 0 ? e.retry_after_ms()
+                                             : std::max<uint64_t>(r.waited_ms, deadline.budget_ms);
+  answer_queue_refusal(res, e.code(), e.what(), r);
+  // The compile gate names its own status (GrammarCompileRefused: 429 when an
+  // owner used up its allowance). Everything else here is a 503.
+  if (e.http_status() != 503) {
+    res.status = e.http_status();
+    if (e.http_status() == 429) {
+      json j = json::parse(res.body);
+      j["error"]["type"] = "rate_limit_error";
+      res.set_content(j.dump(), "application/json");
+    }
+  }
+}
+// The terminal a compile that did not run is counted as. A missed deadline is
+// a timeout. A full compile queue is load shedding, like the request queue's
+// 503. A gate refusal (GrammarCompileRefused) is counted by the status the
+// client gets: 400, 404, 500 and 503 have slots of their own, and any other
+// status, 429 among them, is "unknown".
+TerminalSlot grammar_timeout_slot(const GrammarCompileTimeout &e) {
+  if (dynamic_cast<const GrammarCompileBusy *>(&e) == nullptr) return TerminalSlot::kFailedTimeout;
+  switch (e.http_status()) {
+  case 400:
+    return TerminalSlot::kFailed400;
+  case 404:
+    return TerminalSlot::kFailed404;
+  case 500:
+    return TerminalSlot::kFailed500;
+  case 503:
+    return TerminalSlot::kFailedQueueFull;
+  default:
+    return TerminalSlot::kFailedUnknown;
+  }
 }
 
 // The prompt plus max_tokens does not fit this engine (ServeLoop::length_refusal):
@@ -347,7 +387,7 @@ uint32_t finish_value(const std::string &sink_reason) {
 // verdict other than REJECT. `req_id` is the id that first call saw in the
 // context, so a provider can drop in `release` what it kept in `admit`.
 //
-// The usage it carries
+// The usage it carries:
 //   - A request `submit` never accepted (a body that does not parse, a second
 //     call that sheds, a tokenizer throw, the queue refusal, a stopped loop)
 //     ran nothing: TND_FINISH_ERROR and zero tokens.
@@ -554,7 +594,7 @@ HttpServer::HttpServer(ServeLoop &loop, ChatTemplate &tmpl,
   // Tool calls: the format comes from what the checkpoint declares, never from
   // its name. One start-up line says what was chosen and why.
   const bool dsv4 = tmpl_.format() == ChatTemplate::Format::kDeepseekV4;
-  tool_format_ = detect_tool_format(harmony_, tmpl_.source(), dsv4);
+  tool_format_ = detect_tool_format(harmony_, tmpl_.tool_source(), dsv4);
   if (tool_format_ == ToolFormat::kHermes) {
     special_texts_ = tok_.special_token_texts();
     tool_tags_special_ = std::find(special_texts_.begin(), special_texts_.end(),
@@ -639,7 +679,7 @@ std::string HttpServer::next_id(const char *prefix) {
 }
 
 bool HttpServer::resolve_grammar(const GrammarSpec &spec, const ServerSamplingParams &sp,
-                                 const AdmissionDeadline &deadline,
+                                 const AdmissionDeadline &deadline, uint64_t tenant_id,
                                  std::shared_ptr<tnd::GrammarState> *out, std::string *why) {
   // a layout or model where the mask would not reach the rows that
   // sample (speculative decoding, tensor parallelism, ...). Never mis-sample.
@@ -672,8 +712,11 @@ bool HttpServer::resolve_grammar(const GrammarSpec &spec, const ServerSamplingPa
   }
   try {
     // On this HTTP worker thread, never on the driver. A stated admission
-    // deadline is the compile's budget; with none there is no budget.
-    *out = grammar_compiler_->compile(spec, deadline.stated() ? deadline.at_ns() : 0);
+    // deadline is the compile's budget; with none there is no budget. The
+    // tenant id (0 with no identity provider) goes to the compile lanes'
+    // admission policy and is read by nothing else here. in_flight() is the
+    // number of requests that hold a worker of this pool, this one included.
+    *out = grammar_compiler_->compile(spec, deadline.stated() ? deadline.at_ns() : 0, tenant_id, in_flight());
   } catch (const GrammarCompileTimeout &) {
     throw; // the handler answers 503: not the client's error
   } catch (const std::exception &e) {
@@ -832,7 +875,23 @@ int HttpServer::prepare_and_bind() {
 
   // A POST with no Content-Length (e.g. a bare `curl -X POST .../tnd/reset_prefix_cache`)
   // has an empty body; without this httplib waits for the client to close first.
-  default_missing_length_to_empty_body(*srv_);
+  // The same call gives every request an id and every response its X-Request-Id
+  // header (request_id_http.h). TND_SERVER_REQUEST_LOG=1 adds one `done` line
+  // per finished request. It is off by default: the line is a write to stderr
+  // on the HTTP worker, and a reader that stops draining stderr would then hold
+  // workers.
+  {
+    RequestLineSink done_line;
+    const char *v = std::getenv("TND_SERVER_REQUEST_LOG");
+    if (v != nullptr && std::strcmp(v, "1") == 0) {
+      std::fprintf(stderr, TND_TAG_SERVE_REQUEST
+                   "[tnd] request log ON (TND_SERVER_REQUEST_LOG=1): one `done` line per finished "
+                   "request with its X-Request-Id, the engine's request number, the route, the "
+                   "status and the time; no request text\n");
+      done_line = [](const std::string &line) { std::fprintf(stderr, "%s\n", line.c_str()); };
+    }
+    install_request_id(*srv_, std::move(done_line));
+  }
 
   // One line at start, and only with an identity provider: what this host does
   // with each verdict and what `release` carries (admission.h).
@@ -1099,7 +1158,7 @@ int HttpServer::prepare_and_bind() {
   // page has no token fields, so TPM can only come from here. snapshot() loads atomics: a scrape
   // never waits on, or makes wait, the ServeLoop driver thread.
   //
-  // The request metrics follow under vLLM's names (_server)
+  // The request metrics follow under vLLM's names (_server):
   // EngineMetricsPage::snapshot() is relaxed loads of the page this process records into. A process
   // that does not record (a tensor-parallel rank above 0, or recording switched off) adds one comment
   // line and no family.
@@ -1109,6 +1168,10 @@ int HttpServer::prepare_and_bind() {
   // from the engine here, on the HTTP worker (ServeLoop::live_gauges: mu_, then the engine's own
   // lock), and lays them over the snapshot. The owner of the shared file is served from its page, as
   // before (plan section 8.8).
+  //
+  // The EVENTS queue families come last (prom_render.h, render_events_prometheus). EventBus::stats
+  // runs here, on the HTTP worker: relaxed loads and the bus's own mutex, which the driver thread
+  // never takes.
   add_route(kRouteMetrics, [this](const httplib::Request &, httplib::Response &res) {
     // The serve loop's own counters (prom_render.h LoopCounters): one read for both renderers.
     const auto render_loop_counters = [this]() {
@@ -1121,7 +1184,16 @@ int HttpServer::prepare_and_bind() {
     res.set_content(render_window_prometheus(loop_.window_stats().snapshot(), model_id_) +
                         render_engine_prometheus(loop_.engine_prom_snapshot(), model_id_) +
                         loop_.oom_prometheus() + render_request_prometheus(snap, model_id_) +
-                        render_failure_prometheus(snap, model_id_) + render_loop_counters(),
+                        render_failure_prometheus(snap, model_id_) + render_loop_counters() +
+                        // The grammar compile lanes: waiting and running per lane, refusals, recounts.
+                        (grammar_compiler_ != nullptr
+                             ? grammar_compiler_->prometheus("model_name=\"" + prom_escape_label(model_id_) + "\"")
+                             : std::string()) +
+                        // 0 blocks when this process does not record: the label is then left out.
+                        render_cache_config_prometheus(loop_.block_tokens(), snap.kv_total_blocks) +
+                        // The EVENTS queues, last on the page. Empty with no subscribed provider:
+                        // stats() then returns at its first branch, and the page is unchanged.
+                        render_events_prometheus(tnd::plugin_host::EventBus::get().stats()),
                     kPromContentType);
   });
 
@@ -1167,8 +1239,8 @@ int HttpServer::prepare_and_bind() {
       // A tool request this server cannot serve is a 400, here, before any
       // template or tokenizer work. No-op for a request without active tools.
       check_tool_request(cr, tool_format_);
-      // A response_format the reply format cannot hold (Harmony, DeepSeek-V4
-      // thinking) is a 400 too, before any compile (review of PR #1090).
+      // A response_format the reply format cannot hold (DeepSeek-V4 thinking)
+      // is a 400 too, before any compile (review of PR #1090).
       check_structured_output_request(cr, tool_format_);
       // A forced tool choice: the reply is constrained to a JSON
       // schema built from `tools`. The schema takes the place of a client's
@@ -1221,7 +1293,20 @@ int HttpServer::prepare_and_bind() {
     if (cr.grammar.active()) {
       std::string why;
       try {
-        if (!resolve_grammar(cr.grammar, cr.sampling, deadline, &grammar, &why)) {
+        bool ok = resolve_grammar(cr.grammar, cr.sampling, deadline, rctx.tenant_id, &grammar, &why);
+        if (ok && harmony_) {
+          // gpt-oss: `content` is the final channel, so the constraint starts there.
+          const tnd::HarmonyAnswerStart *start = grammar_compiler_->harmony_answer_start();
+          if (start != nullptr) {
+            grammar->constrain_answer_only(*start);
+          } else {
+            ok = false;
+            why = "structured output (response_format, structured_outputs) is not available: this "
+                  "Harmony model's tokenizer.json does not name `<|channel|>`, `final` and "
+                  "`<|message|>` as single tokens";
+          }
+        }
+        if (!ok) {
           // The grammar path's own reason, with what asked for the grammar.
           if (tool_choice_forced(cr))
             why = "`tool_choice` \"required\" and a named function are served with a grammar "
@@ -1233,8 +1318,8 @@ int HttpServer::prepare_and_bind() {
           return;
         }
       } catch (const GrammarCompileTimeout &e) {
-        record_pre_submit_failure(TerminalSlot::kFailedTimeout);
-        answer_grammar_timeout(res, e.what(), deadline);
+        record_pre_submit_failure(grammar_timeout_slot(e));
+        answer_grammar_timeout(res, e, deadline, handler_entry_ns);
         return;
       }
     }
@@ -1284,6 +1369,17 @@ int HttpServer::prepare_and_bind() {
       think_start = rendered.think_start;
       TND_MAYBE_FAIL(FailStage::kTokenize);
       std::vector<int32_t> tokens = tok_.encode(rendered.prompt);
+      // An empty prompt is refused here, as in the /v1/completions handler
+      // below.
+      if (tokens.empty()) {
+        record_pre_submit_failure(TerminalSlot::kFailed400);
+        res.status = 400;
+        res.set_content(error_json("messages render to an empty prompt on this model; send at "
+                                   "least one message with content",
+                                   "invalid_request_error").dump(),
+                        "application/json");
+        return;
+      }
       ServerSamplingParams sp = cr.to_sampling_params();
       // harmony_view below needs the channel markers in the decoded text; it
       // removes them itself, so a chat reply never carries them. The V4
@@ -1292,6 +1388,10 @@ int HttpServer::prepare_and_bind() {
       // tags that are not special, so it keeps the client's setting.
       if (harmony_ || (think_split && dsv4_view))
         sp.skip_special_tokens = false;
+      // No max_tokens in the body: the rest of the context, as vLLM does. A
+      // prompt that leaves no room keeps 1, and length_refusal names why.
+      if (!sp.output_limit_given)
+        sp.max_new_tokens = std::max(1, loop_.output_room(static_cast<int64_t>(tokens.size())));
       if (idc.max_tokens_cap != 0 && sp.max_new_tokens > 0 &&
           static_cast<uint32_t>(sp.max_new_tokens) > idc.max_tokens_cap) [[unlikely]]
         sp.max_new_tokens = static_cast<int>(idc.max_tokens_cap); // DEGRADE (admission.h)
@@ -1318,24 +1418,31 @@ int HttpServer::prepare_and_bind() {
       model = model_id_;
       // Request priority: the engine seeds tnd_request_ctx.priority
       // from the body (clamped to >= 0 by parse_priority); a quota stage may
-      // overwrite it. The default 0 passes no context, as before.
+      // overwrite it. The body's cache_salt seeds the cache key the
+      // same way. With neither, no context is passed, as before.
       tnd_request_ctx prio_ctx{};
       prio_ctx.priority = cr.priority;
-      const tnd_request_ctx *ctx = cr.priority != 0 ? &prio_ctx : nullptr;
+      const bool salted = seed_cache_key_from_salt(prio_ctx, cr.cache_salt);
+      const tnd_request_ctx *ctx = (cr.priority != 0 || salted) ? &prio_ctx : nullptr;
       if (id_release) {
         // An identity provider is loaded: the request keeps the context that stage
         // filled (tenant, policy, cache key, the reserved id). Its priority is the
         // body's, as without a provider: a priority an identity stage wrote is not
-        // acted on in v1.0 (the start-up line in prepare_and_bind says so).
+        // acted on in v1.0 (the start-up line in prepare_and_bind says so). A cache
+        // key the stage wrote wins over the body's salt; the salt applies only when
+        // the stage left the key zero.
         rctx.priority = cr.priority;
+        seed_cache_key_from_salt(rctx, cr.cache_salt);
         ctx = &rctx;
       }
       if (cr.stream) {
         sse_sink = std::make_shared<SseSink>();
+        sse_sink->request_id = request_id_of(req);
         sr = loop_.submit(std::move(tokens), sp, cr.stop, sse_sink,
                           handler_entry_ns, deadline, std::move(grammar), ctx);
       } else {
         collect_sink = std::make_shared<CollectingSink>();
+        collect_sink->request_id = request_id_of(req);
         sr = loop_.submit(std::move(tokens), sp, cr.stop, collect_sink,
                           handler_entry_ns, deadline, std::move(grammar), ctx);
       }
@@ -1378,6 +1485,7 @@ int HttpServer::prepare_and_bind() {
     // PHASE 3 — post-acceptance. The DRIVER owns the terminal from here on;
     // recording anything below would double-count.
     const uint64_t rid = sr.id;
+    note_engine_request(rid); // the `done` line names the engine's number (request_id_http.h)
     // From here `release` reads its usage from the sink, once the driver has
     // finished the request (IdentityRelease).
     if (id_release) [[unlikely]] {
@@ -1765,7 +1873,7 @@ int HttpServer::prepare_and_bind() {
     if (cr.grammar.active()) {
       std::string why;
       try {
-        if (!resolve_grammar(cr.grammar, cr.sampling, deadline, &grammar, &why)) {
+        if (!resolve_grammar(cr.grammar, cr.sampling, deadline, rctx.tenant_id, &grammar, &why)) {
           record_pre_submit_failure(TerminalSlot::kFailed400);
           res.status = 400;
           res.set_content(error_json(why, "invalid_request_error").dump(),
@@ -1773,8 +1881,8 @@ int HttpServer::prepare_and_bind() {
           return;
         }
       } catch (const GrammarCompileTimeout &e) {
-        record_pre_submit_failure(TerminalSlot::kFailedTimeout);
-        answer_grammar_timeout(res, e.what(), deadline);
+        record_pre_submit_failure(grammar_timeout_slot(e));
+        answer_grammar_timeout(res, e, deadline, handler_entry_ns);
         return;
       }
     }
@@ -1811,6 +1919,10 @@ int HttpServer::prepare_and_bind() {
         return;
       }
       ServerSamplingParams sp = cr.to_sampling_params();
+      // No max_tokens in the body: the rest of the context, as vLLM does. A
+      // prompt that leaves no room keeps 1, and length_refusal names why.
+      if (!sp.output_limit_given)
+        sp.max_new_tokens = std::max(1, loop_.output_room(static_cast<int64_t>(tokens.size())));
       if (idc.max_tokens_cap != 0 && sp.max_new_tokens > 0 &&
           static_cast<uint32_t>(sp.max_new_tokens) > idc.max_tokens_cap) [[unlikely]]
         sp.max_new_tokens = static_cast<int>(idc.max_tokens_cap); // DEGRADE (admission.h)
@@ -1831,24 +1943,31 @@ int HttpServer::prepare_and_bind() {
       model = model_id_;
       // Request priority: the engine seeds tnd_request_ctx.priority
       // from the body (clamped to >= 0 by parse_priority); a quota stage may
-      // overwrite it. The default 0 passes no context, as before.
+      // overwrite it. The body's cache_salt seeds the cache key the
+      // same way. With neither, no context is passed, as before.
       tnd_request_ctx prio_ctx{};
       prio_ctx.priority = cr.priority;
-      const tnd_request_ctx *ctx = cr.priority != 0 ? &prio_ctx : nullptr;
+      const bool salted = seed_cache_key_from_salt(prio_ctx, cr.cache_salt);
+      const tnd_request_ctx *ctx = (cr.priority != 0 || salted) ? &prio_ctx : nullptr;
       if (id_release) {
         // An identity provider is loaded: the request keeps the context that stage
         // filled (tenant, policy, cache key, the reserved id). Its priority is the
         // body's, as without a provider: a priority an identity stage wrote is not
-        // acted on in v1.0 (the start-up line in prepare_and_bind says so).
+        // acted on in v1.0 (the start-up line in prepare_and_bind says so). A cache
+        // key the stage wrote wins over the body's salt; the salt applies only when
+        // the stage left the key zero.
         rctx.priority = cr.priority;
+        seed_cache_key_from_salt(rctx, cr.cache_salt);
         ctx = &rctx;
       }
       if (cr.stream) {
         sse_sink = std::make_shared<SseSink>();
+        sse_sink->request_id = request_id_of(req);
         sr = loop_.submit(std::move(tokens), sp, cr.stop, sse_sink,
                           handler_entry_ns, deadline, std::move(grammar), ctx);
       } else {
         collect_sink = std::make_shared<CollectingSink>();
+        collect_sink->request_id = request_id_of(req);
         sr = loop_.submit(std::move(tokens), sp, cr.stop, collect_sink,
                           handler_entry_ns, deadline, std::move(grammar), ctx);
       }
@@ -1885,6 +2004,7 @@ int HttpServer::prepare_and_bind() {
 
     // PHASE 3 — the driver owns the terminal.
     const uint64_t rid = sr.id;
+    note_engine_request(rid); // the `done` line names the engine's number (request_id_http.h)
     // From here `release` reads its usage from the sink, once the driver has
     // finished the request (IdentityRelease).
     if (id_release) [[unlikely]] {

@@ -39,6 +39,11 @@ TEST(Schema, ChatRequestDefaultsWhenFieldsOmitted) {
     EXPECT_FLOAT_EQ(sp.top_p, 1.0f);
     EXPECT_EQ(sp.top_k, -1);
     EXPECT_EQ(sp.max_new_tokens, 128);
+    // No limit named: the HTTP handler replaces 128 with the context left
+    // after the prompt (ServeLoop::output_room).
+    EXPECT_FALSE(sp.output_limit_given);
+    EXPECT_TRUE(ChatCompletionRequest::from_json(
+        R"({"model":"m","messages":[],"max_tokens":16})").sampling.output_limit_given);
     EXPECT_EQ(sp.seed, -1);
     EXPECT_FALSE(sp.penalties_active());
     EXPECT_TRUE(req.stop.empty());
@@ -433,6 +438,20 @@ TEST(SchemaGrammar, TheGrammarIsNotPartOfTheSamplingParams) {
     EXPECT_TRUE(b.grammar.active());
 }
 
+// vLLM's request `cache_salt`: a non-empty string, empty when absent or null;
+// anything else is refused (the handler answers 400 for a throw here).
+TEST(Schema, RequestCacheSaltParsesOrRefuses) {
+    const std::string chat = R"("model":"m","messages":[{"role":"user","content":"hi"}])";
+    EXPECT_EQ(ChatCompletionRequest::from_json("{" + chat + "}").cache_salt, "");
+    EXPECT_EQ(ChatCompletionRequest::from_json("{" + chat + R"(,"cache_salt":null})").cache_salt, "");
+    EXPECT_EQ(ChatCompletionRequest::from_json("{" + chat + R"(,"cache_salt":"s3cr3t"})").cache_salt,
+              "s3cr3t");
+    EXPECT_EQ(CompletionRequest::from_json(R"({"prompt":"x","cache_salt":"abc"})").cache_salt, "abc");
+    EXPECT_THROW(ChatCompletionRequest::from_json("{" + chat + R"(,"cache_salt":""})"), std::exception);
+    EXPECT_THROW(ChatCompletionRequest::from_json("{" + chat + R"(,"cache_salt":7})"), std::exception);
+    EXPECT_THROW(CompletionRequest::from_json(R"({"prompt":"x","cache_salt":["a"]})"), std::exception);
+}
+
 // vLLM's request `priority`: an int32 integer, 0 when absent or null;
 // a negative value is clamped to 0 (a client may only lower its own priority);
 // anything else is refused (the handler answers 400 for a throw here).
@@ -545,4 +564,219 @@ TEST(Schema, AToolCallArgumentsStringNestedPastTheBoundIsRefused) {
     EXPECT_NO_THROW(ChatCompletionRequest::from_json(body_with(kMaxRequestJsonDepth)));
     EXPECT_THROW(ChatCompletionRequest::from_json(body_with(kMaxRequestJsonDepth + 1)),
                  std::invalid_argument);
+}
+
+// A value the engine cannot honour is a 400 (std::invalid_argument), never a
+// silent default.
+TEST(Schema, SamplingValuesOutsideTheirRangeAreRefused) {
+    auto chat = [](const std::string& extra) {
+        return ChatCompletionRequest::from_json(
+            R"({"model":"m","messages":[{"role":"user","content":"x"}])" + extra + "}");
+    };
+    auto comp = [](const std::string& extra) {
+        return CompletionRequest::from_json(R"({"prompt":"x")" + extra + "}");
+    };
+    for (const char* bad : {
+             R"(,"top_logprobs":21)", R"(,"top_logprobs":200000)", R"(,"top_logprobs":-1)",
+             R"(,"logprobs":200000)", R"(,"n":2)", R"(,"temperature":-0.1)", R"(,"top_p":0)",
+             R"(,"top_p":1.5)", R"(,"top_k":-2)", R"(,"min_p":2)", R"(,"frequency_penalty":3)",
+             R"(,"presence_penalty":-3)", R"(,"repetition_penalty":0)", R"(,"min_tokens":-1)",
+             R"(,"max_tokens":4,"min_tokens":8)"}) {
+        EXPECT_THROW(chat(bad), std::invalid_argument) << bad;
+    }
+    for (const char* bad : {R"(,"logprobs":21)", R"(,"best_of":2)", R"(,"echo":true)", R"(,"n":3)"})
+        EXPECT_THROW(comp(bad), std::invalid_argument) << bad;
+
+    // In range, and the values vLLM treats as "off", still parse.
+    EXPECT_EQ(chat(R"(,"logprobs":true,"top_logprobs":20)").sampling.logprobs, 20);
+    EXPECT_EQ(comp(R"(,"logprobs":5)").sampling.logprobs, 5);
+    EXPECT_EQ(chat(R"(,"top_k":0)").sampling.top_k, -1);
+    EXPECT_NO_THROW(chat(R"(,"n":1,"temperature":0,"top_p":1,"min_p":0)"));
+    EXPECT_NO_THROW(comp(R"(,"best_of":1,"echo":false)"));
+}
+
+// A field of the wrong JSON type is a 400, not a silent default.
+// null still means "not set".
+TEST(Schema, AFieldOfTheWrongTypeIsRefusedNotDropped) {
+    auto chat = [](const std::string& extra) {
+        return ChatCompletionRequest::from_json(
+            R"({"model":"m","messages":[{"role":"user","content":"x"}])" + extra + "}");
+    };
+    auto comp = [](const std::string& extra) {
+        return CompletionRequest::from_json(R"({"prompt":"x")" + extra + "}");
+    };
+    for (const char* bad : {
+             R"(,"max_tokens":"64")", R"(,"max_tokens":true)", R"(,"max_completion_tokens":[8])",
+             R"(,"temperature":"0.7")", R"(,"top_p":"1")", R"(,"top_k":"40")", R"(,"top_k":1.5)",
+             R"(,"min_p":[0.1])", R"(,"frequency_penalty":"0")", R"(,"presence_penalty":{})",
+             R"(,"repetition_penalty":"1.1")", R"(,"min_tokens":"2")", R"(,"min_tokens":0.5)",
+             R"(,"seed":"42")", R"(,"seed":1.5)", R"(,"seed":18446744073709551615)",
+             R"(,"n":"1")", R"(,"n":1.5)", R"(,"best_of":"2")", R"(,"echo":"true")",
+             R"(,"ignore_eos":1)", R"(,"skip_special_tokens":"no")", R"(,"logprobs":"yes")",
+             R"(,"logprobs":1.5)", R"(,"top_logprobs":"5")", R"(,"top_logprobs":true)",
+             R"(,"stop":7)", R"(,"stop":["a",7])", R"(,"stop":{"a":1})", R"(,"stream":"yes")",
+             R"(,"stream_options":"usage")", R"(,"stream_options":{"include_usage":"yes"})"}) {
+        EXPECT_THROW(chat(bad), std::invalid_argument) << bad;
+        EXPECT_THROW(comp(bad), std::invalid_argument) << bad;
+    }
+    EXPECT_THROW(ChatCompletionRequest::from_json(R"({"model":7,"messages":[]})"),
+                 std::invalid_argument);
+    EXPECT_THROW(CompletionRequest::from_json(R"({"model":["m"],"prompt":"x"})"),
+                 std::invalid_argument);
+
+    // null is "not set" for every one of them, and a whole-valued float is an integer.
+    const auto c = chat(R"(,"max_tokens":null,"temperature":null,"top_p":null,"top_k":null,
+        "min_p":null,"frequency_penalty":null,"presence_penalty":null,"repetition_penalty":null,
+        "min_tokens":null,"seed":null,"n":null,"best_of":null,"echo":null,"ignore_eos":null,
+        "skip_special_tokens":null,"logprobs":null,"top_logprobs":null,"stop":null,
+        "stream":null,"stream_options":null,"model":null)");
+    EXPECT_FALSE(c.sampling.output_limit_given);
+    EXPECT_FLOAT_EQ(c.sampling.temperature, 1.0f);
+    EXPECT_EQ(c.sampling.seed, -1);
+    EXPECT_TRUE(c.stop.empty());
+    const auto w = comp(R"(,"top_k":40.0,"min_tokens":2.0,"n":1.0,"max_tokens":8.0,"seed":-7)");
+    EXPECT_EQ(w.sampling.top_k, 40);
+    EXPECT_EQ(w.sampling.min_tokens, 2);
+    EXPECT_EQ(w.sampling.seed, -7);
+    // The same rule for seed, logprobs and top_logprobs: 42.0 is 42. These
+    // three used to refuse a whole-valued float that the fields above took.
+    const auto ws = comp(R"(,"seed":42.0,"logprobs":5.0)");
+    EXPECT_EQ(ws.sampling.seed, 42);
+    EXPECT_EQ(ws.sampling.logprobs, 5);
+    const auto wc = chat(R"(,"seed":-3.0,"logprobs":true,"top_logprobs":4.0)");
+    EXPECT_EQ(wc.sampling.seed, -3);
+    EXPECT_EQ(wc.sampling.logprobs, 4);
+    EXPECT_EQ(chat(R"(,"seed":1e3)").sampling.seed, 1000);
+    // A seed past int64 is refused (a held seed would be a different seed);
+    // a logprobs count with a fraction or past the limit is refused.
+    for (const char* bad : {R"(,"seed":1e30)", R"(,"seed":-1e30)", R"(,"seed":9223372036854775808.0)",
+                            R"(,"top_logprobs":2.5)", R"(,"top_logprobs":1e30)",
+                            R"(,"logprobs":21.0)"}) {
+        EXPECT_THROW(chat(bad), std::invalid_argument) << bad;
+        EXPECT_THROW(comp(bad), std::invalid_argument) << bad;
+    }
+}
+
+// A number that cannot be held is refused or held at the type's end.
+// It never wraps and never becomes inf.
+TEST(Schema, ANumberTheSamplerCannotHoldIsRefusedOrHeld) {
+    auto chat = [](const std::string& extra) {
+        return ChatCompletionRequest::from_json(
+            R"({"model":"m","messages":[{"role":"user","content":"x"}])" + extra + "}");
+    };
+    for (const char* bad : {
+             R"(,"temperature":1e39)", R"(,"repetition_penalty":1e39)",
+             R"(,"repetition_penalty":1e-31)", R"(,"repetition_penalty":1e31)",
+             R"(,"repetition_penalty":1e-46)", R"(,"top_p":1e39)", R"(,"min_p":-1e39)",
+             R"(,"frequency_penalty":1e300)", R"(,"min_tokens":-1e30)", R"(,"top_k":-1e30)",
+             R"(,"max_tokens":8,"min_tokens":1e30)", R"(,"n":1e30)", R"(,"best_of":1e30)",
+             R"(,"max_tokens":8,"min_tokens":4294967297)", R"(,"top_logprobs":4294967297)",
+             R"(,"logprobs":18446744073709551615)", R"(,"n":4294967297)"}) {
+        EXPECT_THROW(chat(bad), std::invalid_argument) << bad;
+    }
+    // A sampling temperature below 0.01 is raised to 0.01 (vLLM's _MAX_TEMP);
+    // 0 stays greedy and 0.01 and above are untouched.
+    EXPECT_FLOAT_EQ(chat(R"(,"temperature":1e-40)").sampling.temperature, 0.01f);
+    EXPECT_FLOAT_EQ(chat(R"(,"temperature":0.001)").sampling.temperature, 0.01f);
+    EXPECT_FLOAT_EQ(chat(R"(,"temperature":0)").sampling.temperature, 0.0f);
+    EXPECT_FLOAT_EQ(chat(R"(,"temperature":1e-60)").sampling.temperature, 0.0f)
+        << "below the smallest float it is 0, which is greedy";
+    EXPECT_FLOAT_EQ(chat(R"(,"temperature":0.01)").sampling.temperature, 0.01f);
+    EXPECT_FLOAT_EQ(chat(R"(,"temperature":0.7)").sampling.temperature, 0.7f);
+    EXPECT_FLOAT_EQ(chat(R"(,"temperature":1e30)").sampling.temperature, 1e30f)
+        << "a large temperature only flattens the distribution";
+    // Values past the int range are held at its end, not wrapped.
+    EXPECT_EQ(chat(R"(,"top_k":4294967296)").sampling.top_k, 2147483647);
+    EXPECT_EQ(chat(R"(,"top_k":1e12)").sampling.top_k, 2147483647);
+    EXPECT_EQ(chat(R"(,"min_tokens":4294967297)").sampling.min_tokens, 2147483647);
+    // The same past the int64 range: 1e19 and 1e30 are whole numbers, so they
+    // are held too. They used to get 400 "must be an integer" while 5e9 was served.
+    EXPECT_EQ(chat(R"(,"top_k":1e19)").sampling.top_k, 2147483647);
+    EXPECT_EQ(chat(R"(,"top_k":1e30)").sampling.top_k, 2147483647);
+    EXPECT_EQ(chat(R"(,"min_tokens":1e30)").sampling.min_tokens, 2147483647);
+    EXPECT_EQ(chat(R"(,"min_tokens":18446744073709551615)").sampling.min_tokens, 2147483647);
+    EXPECT_EQ(chat(R"(,"max_tokens":1e30)").sampling.max_new_tokens, 2147483647);
+    EXPECT_EQ(chat(R"(,"seed":9223372036854775807)").sampling.seed, 9223372036854775807L);
+    EXPECT_FLOAT_EQ(chat(R"(,"repetition_penalty":1e-30)").sampling.repetition_penalty, 1e-30f);
+    EXPECT_FLOAT_EQ(chat(R"(,"repetition_penalty":1.3)").sampling.repetition_penalty, 1.3f);
+}
+
+// `messages` is the prompt. A body that is not an object, has no
+// `messages`, or has a message the parser cannot read is a 400 that names the
+// message.
+TEST(Schema, AMalformedBodyOrMessageIsRefused) {
+    for (const char* bad : {
+             R"([1,2,3])", R"("hello")", R"(42)", R"(null)",
+             R"({"model":"m"})", R"({"model":"m","messages":null})",
+             R"({"model":"m","messages":"hi"})", R"({"model":"m","messages":{"role":"user"}})",
+             R"({"model":"m","messages":["hi"]})", R"({"model":"m","messages":[null]})",
+             R"({"model":"m","messages":[{"content":"x"}]})",
+             R"({"model":"m","messages":[{"role":7,"content":"x"}]})",
+             R"({"model":"m","messages":[{"role":"user","content":7}]})",
+             R"({"model":"m","messages":[{"role":"user","content":{"text":"x"}}]})",
+             R"({"model":"m","messages":[{"role":"user","content":["x"]}]})",
+             R"({"model":"m","messages":[{"role":"user","content":[{"type":"text"}]}]})",
+             R"({"model":"m","messages":[{"role":"user","content":[{"type":"text","text":7}]}]})",
+             R"({"model":"m","messages":[{"role":"user","content":[
+                 {"type":"image_url","image_url":{"url":"http://x/y.png"}}]}]})",
+             R"({"model":"m","messages":[{"role":"user","content":[{"type":7,"text":"x"}]}]})",
+             R"({"model":"m","messages":[{"role":"user","content":[{"type":null}]}]})",
+             // A refusal part belongs to an assistant message, with a string.
+             R"({"model":"m","messages":[{"role":"user","content":[
+                 {"type":"refusal","refusal":"no"}]}]})",
+             R"({"model":"m","messages":[{"role":"assistant","content":[{"type":"refusal"}]}]})",
+             R"({"model":"m","messages":[{"role":"assistant","content":[
+                 {"type":"image_url","image_url":{"url":"u"}}]}]})",
+             // A tool message keeps its non-text parts, not a shape nobody can read.
+             R"({"model":"m","messages":[{"role":"tool","content":7}]})",
+             R"({"model":"m","messages":[{"role":"tool","content":{"text":"x"}}]})",
+             R"({"model":"m","messages":[{"role":"tool","content":["x"]}]})",
+             R"({"model":"m","messages":[{"role":"tool","content":[{"type":"text","text":7}]}]})",
+             R"({"model":"m","messages":[{"role":"tool","content":[{"type":7}]}]})"}) {
+        EXPECT_THROW(ChatCompletionRequest::from_json(bad), std::invalid_argument) << bad;
+    }
+    for (const char* bad : {R"([1,2,3])", R"("hello")", R"(null)", R"({})"})
+        EXPECT_THROW(CompletionRequest::from_json(bad), std::invalid_argument) << bad;
+
+    try {
+        ChatCompletionRequest::from_json(
+            R"({"model":"m","messages":[{"role":"user","content":"a"},{"role":"user","content":7}]})");
+        FAIL() << "a numeric content was accepted";
+    } catch (const std::invalid_argument& e) {
+        EXPECT_NE(std::string(e.what()).find("messages[1].content"), std::string::npos) << e.what();
+    }
+
+    // The shapes that stay valid: text parts (with or without `type`), a null
+    // or absent content (an assistant turn that only calls tools).
+    const auto ok = ChatCompletionRequest::from_json(R"({"model":"m","messages":[
+        {"role":"user","content":[{"type":"text","text":"a"},{"text":"b"}]},
+        {"role":"assistant","content":null},
+        {"role":"assistant"},
+        {"role":"tool","content":[{"type":"text","text":"c"},{"text":"d"}]}]})");
+    ASSERT_EQ(ok.messages.size(), 4u);
+    EXPECT_EQ(ok.messages[0].content, "ab");
+    EXPECT_EQ(ok.messages[1].content, "");
+    EXPECT_EQ(ok.messages[3].content, "c\nd");
+
+    // A null `type` reads as an absent one.
+    EXPECT_EQ(ChatCompletionRequest::from_json(R"({"model":"m","messages":[
+        {"role":"user","content":[{"type":null,"text":"a"}]}]})").messages[0].content, "a");
+
+    // A tool result may carry a part that is not text (a screenshot), and a
+    // text part with no `text`: the DeepSeek-V4 reference renders both
+    // (fixture `tool_result_parts`). The text parts are what other templates
+    // see. The parts reach the V4 encoder as sent.
+    const auto tool = ChatCompletionRequest::from_json(R"({"model":"m","messages":[
+        {"role":"tool","tool_call_id":"c1","content":[
+            {"type":"text","text":"line 1"},{"type":"image_url","image_url":{"url":"u"}},
+            {"type":"text","text":"line 2"},{"type":"text"},{"type":null},{}]}]})");
+    EXPECT_EQ(tool.messages[0].content, "line 1\nline 2");
+    EXPECT_EQ(tool.messages_json[0]["content"].size(), 6u);
+
+    // An assistant turn replayed from OpenAI may hold a refusal part. It is
+    // not rendered.
+    const auto refusal = ChatCompletionRequest::from_json(R"({"model":"m","messages":[
+        {"role":"assistant","content":[{"type":"text","text":"a"},
+                                       {"type":"refusal","refusal":"I cannot."}]}]})");
+    EXPECT_EQ(refusal.messages[0].content, "a");
 }

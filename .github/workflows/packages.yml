@@ -161,7 +161,14 @@ jobs:
           for img in ubuntu:24.04 rockylinux:9; do
             docker run --rm -v "$PWD/dist:/dist:ro" "$img" sh -c '
               set -eu
-              if command -v dpkg >/dev/null; then dpkg -i /dist/*.deb; else rpm -i /dist/*.rpm; fi
+              # The packages depend on gcc (and libc6-dev on Debian): Triton compiles its launcher with it at the
+              # first start. `dpkg -i` and `rpm -i` install no dependency, so the package manager installs them.
+              if command -v apt-get >/dev/null; then
+                apt-get update -qq
+                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends /dist/*.deb
+              else
+                dnf install -y -q /dist/*.rpm
+              fi
               cat /opt/qix/BUNDLE
               df -h /
               qix-serve --help >/dev/null

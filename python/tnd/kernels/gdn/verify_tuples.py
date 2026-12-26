@@ -36,8 +36,15 @@ tensor, or a host without Triton):
   ``ssm[slots[i]]``, never writes ``ssm``, returns every position's output and writes the tuples.
 - `replay_verify_tuples`: folds positions ``0..steps[i]`` of tuple row ``rows[i]`` into a slot.
 
-The state is one layer's pool ``ssm [slots, HV, K, V]`` in fp32, K outer and V inner, as
-``fused_recurrent_gated_delta_rule`` reads it (``state_v_first=False``).
+The state is one layer's pool ``ssm [slots, HV, K, V]``, K outer and V inner, as
+``fused_recurrent_gated_delta_rule`` reads it (``state_v_first=False``). Its dtype is the served
+state dtype: fp32, bf16 or fp16 (`LinearStateStore.ssm` is in the model dtype, bf16 when served).
+Both entry points compute in fp32. With a bf16 or fp16 state they round the running state to that
+dtype after every position (`round_state`), because a plain decode step stores its state in that
+dtype and the next step reads it back. So ``a + 1`` replayed positions give the state that ``a + 1``
+plain decode steps give, and the output of position ``t`` comes from the unrounded state, as a
+decode step's output does. With an fp32 state nothing is rounded and the results are the ones of
+the fp32-only version, bit for bit. The tuples (``u``, ``k``, ``g``) stay fp32 in every case.
 """
 
 import math
@@ -55,6 +62,8 @@ HAS_TRITON = triton is not None
 
 _BACKENDS = ('auto', 'kernel', 'reference')
 _INDEX_DTYPES = (torch.int32, torch.int64)
+#: The state dtypes both entry points accept. Not fp32: the state is rounded after every position.
+STATE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 
 # ------------------------------------------------------------------------------------ reference
@@ -93,15 +102,26 @@ def decay_rank1_update(h: torch.Tensor, e: torch.Tensor, k: torch.Tensor, u: tor
     return exact.float()
 
 
+def round_state(h: torch.Tensor, state_dtype: torch.dtype | None) -> torch.Tensor:
+    """``h`` (fp32) rounded to ``state_dtype`` and read back as fp32, as a plain decode step stores
+    its state and the next step loads it. ``None`` or fp32: ``h`` unchanged."""
+    if state_dtype is None or state_dtype == torch.float32:
+        return h
+    return h.to(state_dtype).float()
+
+
 def reference_recurrence(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor,
                          beta: torch.Tensor, scale: float, h0: torch.Tensor, *,
                          use_qk_l2norm_in_kernel: bool = False, use_gate_in_kernel: bool = False,
                          A_log: torch.Tensor | None = None, dt_bias: torch.Tensor | None = None,
-                         use_beta_sigmoid_in_kernel: bool = False):
+                         use_beta_sigmoid_in_kernel: bool = False,
+                         state_dtype: torch.dtype | None = None):
     """The verify recurrence in torch, for ``N`` rows that each start from their own state.
 
-    ``q, k [N, T, H, K]``, ``v [N, T, HV, V]``, ``g, beta [N, T, HV]``, ``h0 [N, HV, K, V]`` (fp32; it
-    is not modified). The arguments mean what they mean in ``fused_recurrent_gated_delta_rule``.
+    ``q, k [N, T, H, K]``, ``v [N, T, HV, V]``, ``g, beta [N, T, HV]``, ``h0 [N, HV, K, V]`` (any
+    float dtype, read as fp32; it is not modified). The arguments mean what they mean in
+    ``fused_recurrent_gated_delta_rule``. ``state_dtype`` bf16 or fp16 rounds the running state to
+    it after every position's output (`round_state`); ``None`` or fp32 rounds nothing.
 
     Returns ``(o, u, k_tuple, g_tuple, h_final)``, all fp32: ``o [N, T, HV, V]``, ``u [N, T, HV, V]``,
     ``k_tuple [N, T, HV, K]`` (L2-normalised, repeated to the value heads), ``g_tuple [N, T, HV]``
@@ -132,6 +152,7 @@ def reference_recurrence(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: t
         h = decay_rank1_update(h, e, k_t, u)
         outputs.append((h * q[:, t][..., :, None]).sum(-2))
         corrected.append(u)
+        h = round_state(h, state_dtype)
     o = torch.stack(outputs, 1) if outputs else h.new_zeros(N, 0, HV, V)
     u = torch.stack(corrected, 1) if corrected else h.new_zeros(N, 0, HV, V)
     return o, u, k, g, h
@@ -144,7 +165,7 @@ def _reference_verify(q, k, v, g, beta, scale, ssm, slots, o, u_out, k_out, g_ou
         return
     source = slots[valid].long()
     o_f, u, k_t, g_t, _ = reference_recurrence(q[valid], k[valid], v[valid], g[valid], beta[valid],
-                                               scale, ssm[source], **flags)
+                                               scale, ssm[source], state_dtype=ssm.dtype, **flags)
     o[valid] = o_f.to(o.dtype)
     u_out[valid] = u
     k_out[valid] = k_t
@@ -159,10 +180,11 @@ def _reference_replay(ssm, u, k, g, slots, rows, steps, dest):
         if step < 0 or not 0 <= source < num_slots or not 0 <= target < num_slots \
                 or not 0 <= row < num_rows:
             continue
-        h = ssm[source].clone()
+        h = ssm[source].float().clone()
         for t in range(min(step + 1, T)):
             h = decay_rank1_update(h, _decay_factor(g[row, t]), k[row, t], u[row, t])
-        ssm[target] = h
+            h = round_state(h, ssm.dtype)
+        ssm[target] = h.to(ssm.dtype)
 
 
 # --------------------------------------------------------------------------------------- kernels
@@ -243,6 +265,7 @@ if HAS_TRITON:
         HAS_DT_BIAS: tl.constexpr,
         APPLY_BETA_SIGMOID: tl.constexpr,
         USE_PTX: tl.constexpr,
+        ROUND_STATE: tl.constexpr,
     ):
         pid = tl.program_id(0).to(tl.int64)
         NV = tl.cdiv(V, BV)
@@ -302,6 +325,10 @@ if HAS_TRITON:
             b_u = b_beta * (b_v - tl.sum(b_hd * b_k[:, None], 0))
             b_h = _rank1(b_k[:, None], b_u[None, :], b_hd, USE_PTX)
             b_o = tl.sum(b_h * b_q[:, None], 0)
+            if ROUND_STATE:
+                # A plain decode step stores its state in the pool's dtype and the next step
+                # reads it back: round here, after the output, as that step does.
+                b_h = b_h.to(ssm.dtype.element_ty).to(tl.float32)
 
             tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
             tl.store(p_u, b_u.to(p_u.dtype.element_ty), mask=mask_v)
@@ -340,6 +367,7 @@ if HAS_TRITON:
         BV: tl.constexpr,
         USE_DEST: tl.constexpr,
         USE_PTX: tl.constexpr,
+        ROUND_STATE: tl.constexpr,
     ):
         pid = tl.program_id(0).to(tl.int64)
         NV = tl.cdiv(V, BV)
@@ -389,6 +417,8 @@ if HAS_TRITON:
                 b_u = tl.load(p_u, mask=mask_v, other=0).to(tl.float32)
                 b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
                 b_h = _rank1(b_k[:, None], b_u[None, :], _decay(b_h, exp(b_g), USE_PTX), USE_PTX)
+                if ROUND_STATE:
+                    b_h = b_h.to(ssm.dtype.element_ty).to(tl.float32)
             p_u += HV * V
             p_k += HV * K
             p_g += HV
@@ -430,6 +460,7 @@ if HAS_TRITON:
                 HAS_DT_BIAS=use_gate_in_kernel and dt_bias is not None,
                 APPLY_BETA_SIGMOID=use_beta_sigmoid_in_kernel,
                 USE_PTX=IS_NVIDIA,
+                ROUND_STATE=ssm.dtype != torch.float32,
                 **cfg,
             )
 
@@ -444,6 +475,7 @@ if HAS_TRITON:
                 num_slots=ssm.shape[0], num_rows=u.shape[0],
                 T=u.shape[1], HV=HV, K=K, V=V, BK=triton.next_power_of_2(K), BV=BV,
                 USE_DEST=dest is not None, USE_PTX=IS_NVIDIA,
+                ROUND_STATE=ssm.dtype != torch.float32,
                 **cfg,
             )
 
@@ -463,11 +495,15 @@ def _use_kernel(backend: str, ssm: torch.Tensor) -> bool:
     return HAS_TRITON and ssm.is_cuda
 
 
-def _check_tensor(name: str, t: torch.Tensor, shape: tuple, dtype: torch.dtype | None,
+def _check_tensor(name: str, t: torch.Tensor, shape: tuple, dtype,
                   device: torch.device, contiguous: bool = False) -> None:
+    """``dtype``: one dtype, a tuple of accepted dtypes, or None (any)."""
     if tuple(t.shape) != shape:
         raise ValueError(f'`{name}` must have shape {list(shape)}, got {list(t.shape)}.')
-    if dtype is not None and t.dtype != dtype:
+    if isinstance(dtype, tuple):
+        if t.dtype not in dtype:
+            raise ValueError(f'`{name}` must be one of {dtype}, got {t.dtype}.')
+    elif dtype is not None and t.dtype != dtype:
         raise ValueError(f'`{name}` must be {dtype}, got {t.dtype}.')
     if t.device != device:
         raise ValueError(f'`{name}` must be on {device}, got {t.device}.')
@@ -516,7 +552,9 @@ def fused_recurrent_verify_tuples(
         beta: ``[N, T, HV]``, post-sigmoid, or raw logits with ``use_beta_sigmoid_in_kernel``. One
             beta per value head only (``fused_recurrent`` also takes one per value element).
         scale: multiplies ``q``; ``None`` means ``K ** -0.5``.
-        ssm: one layer's state pool ``[slots, HV, K, V]``, fp32, contiguous. Read, never written.
+        ssm: one layer's state pool ``[slots, HV, K, V]``, fp32, bf16 or fp16, contiguous. Read,
+            never written. Not fp32: the running state is rounded to its dtype after every
+            position (the module docstring).
         slots: ``[N]`` int32 or int64; row ``i`` starts from ``ssm[slots[i]]``. A slot below 0 or at
             or past ``ssm.shape[0]`` marks a pad row: nothing is read or written for it, and its
             ``o`` and tuples are unspecified.
@@ -546,7 +584,7 @@ def fused_recurrent_verify_tuples(
     _check_tensor('v', v, (N, T, HV, V), None, device)
     _check_tensor('g', g, (N, T, HV), None, device)
     _check_tensor('beta', beta, (N, T, HV), None, device)
-    _check_tensor('ssm', ssm, (ssm.shape[0], HV, K, V), torch.float32, device, contiguous=True)
+    _check_tensor('ssm', ssm, (ssm.shape[0], HV, K, V), STATE_DTYPES, device, contiguous=True)
     _check_index('slots', slots, N, device)
     rows = u_out.shape[0]
     if rows < N:
@@ -612,7 +650,8 @@ def replay_verify_tuples(
     ``dest[i]`` out of every ``slots[j]`` with ``j != i``.
 
     Args:
-        ssm: ``[slots, HV, K, V]`` fp32, contiguous, updated in place.
+        ssm: ``[slots, HV, K, V]`` fp32, bf16 or fp16, contiguous, updated in place. Not fp32: the
+            state is rounded to its dtype after every replayed position (the module docstring).
         u: ``[R, T, HV, V]``, k: ``[R, T, HV, K]``, g: ``[R, T, HV]``, fp32, contiguous: the tuples
             `fused_recurrent_verify_tuples` wrote.
         slots, rows, steps, dest: ``[n]`` int32 or int64.
@@ -623,7 +662,7 @@ def replay_verify_tuples(
     _, HV, K, V = ssm.shape
     device = ssm.device
     R, T = u.shape[0], u.shape[1]
-    _check_tensor('ssm', ssm, tuple(ssm.shape), torch.float32, device, contiguous=True)
+    _check_tensor('ssm', ssm, tuple(ssm.shape), STATE_DTYPES, device, contiguous=True)
     _check_tensor('u', u, (R, T, HV, V), torch.float32, device, contiguous=True)
     _check_tensor('k', k, (R, T, HV, K), torch.float32, device, contiguous=True)
     _check_tensor('g', g, (R, T, HV), torch.float32, device, contiguous=True)
@@ -641,3 +680,370 @@ def replay_verify_tuples(
                        None if dest is None else dest.contiguous())
     else:
         _reference_replay(ssm, u, k, g, slots, rows, steps, dest)
+
+
+# ------------------------------------------------------------------ the flat verify step, fused
+#
+# A decode-only step of a flat speculative verify (`tnd.models.qwen3_x_moe.FlatVerify`) in two
+# launches a layer, the count `fused_decode.fused_gdn_decode` and `conv_decode.conv_decode_update`
+# need for plain decode. The step's ``n`` rows are one-token decode rows grouped into entries: entry
+# ``r`` owns rows ``first[r] .. first[r] + lens[r] - 1`` (its positions ``0 .. lens[r] - 1``) of
+# slot ``slots[r]``. A row index at or past ``n`` is skipped. Pad rows of a graph bucket are entries
+# of their own on the trash slot (``lens = 1``, ``steps = -1``), so every row below ``n`` gets a
+# finite output.
+#
+# Each entry first folds the positions of its previous verify that were accepted
+# (``0 .. steps[r]``, stored as tuples and conv inputs at ``[slot, t]``) into its window and state,
+# when ``steps[r] >= 0`` and ``applied[slot] == base[r]``. Then it verifies its positions from the
+# folded state, storing their tuples and conv inputs at ``[slot, t]`` and never the state. Its
+# folded state is read once and written once.
+#
+# `flat_verify_conv` is the first launch (the window fold, the conv of each row, the conv inputs);
+# `flat_verify_recurrent` the second (the state fold, the delta rule of each row, the gated
+# RMSNorm, ``applied``). The eager path (`_flat_verify` plus `flat_commit_rows` in the model) does
+# the same work with the same buffers, so the two paths can follow each other step by step.
+#
+# Races. The conv launch reads ``applied`` and never writes it, so all its channel blocks of one
+# entry make the same fold decision; its channel block 0 writes that decision to ``fold``. The
+# recurrent launch reads ``fold``, never ``applied``, and only its value head 0 writes ``applied``
+# (as `fused_gdn_decode` does). Within a program, every load of the slot's window, conv inputs,
+# state or tuples comes before a `tl.debug_barrier`, and every store of them after it. Entries name
+# distinct slots, except pad entries, which share the trash slot and never fold.
+
+
+def _flat_conv_reference(mixed, n, conv_state, conv_in, weight, slots, first, lens, steps, base,
+                         applied, fold, key_dim, out):
+    C, KW = conv_state.shape[1], conv_state.shape[2]
+    T = conv_in.shape[1]
+    w = weight.float()
+    vd = C - 2 * key_dim
+    q_out = out[:n * key_dim].view(n, key_dim)
+    k_out = out[n * key_dim:2 * n * key_dim].view(n, key_dim)
+    v_out = out[2 * n * key_dim:].view(n, vd)
+    for r, (s, f0, ln, st, b) in enumerate(zip(slots.tolist(), first.tolist(), lens.tolist(),
+                                               steps.tolist(), base.tolist())):
+        live = st >= 0 and int(applied[s]) == b
+        fold[r] = st if live else -1
+        s0 = st + 1 if live else 0
+        rows = [f0 + t for t in range(min(ln, T)) if f0 + t < n]
+        fresh = (mixed[rows].to(conv_state.dtype).t() if rows
+                 else conv_state.new_zeros(C, 0))
+        seq = torch.cat([conv_state[s], conv_in[s, :s0].t(), fresh], dim=1)   # [C, KW + s0 + m]
+        for t, row in enumerate(rows):
+            win = seq[:, s0 + t + 1:s0 + t + 1 + KW]
+            x = _silu((win.to(weight.dtype).float() * w).sum(-1)).to(out.dtype)
+            q_out[row], k_out[row], v_out[row] = x[:key_dim], x[key_dim:2 * key_dim], x[2 * key_dim:]
+        if live:
+            conv_state[s] = seq[:, s0:s0 + KW]
+        for t, row in enumerate(rows):
+            conv_in[s, t] = mixed[row].to(conv_in.dtype)
+
+
+def _silu(x: torch.Tensor) -> torch.Tensor:
+    return torch.nn.functional.silu(x)
+
+
+def _flat_recurrent_reference(qkv, proj, ssm, u_buf, k_buf, g_buf, slots, first, lens, base, fold,
+                              applied, A_log, dt_bias, norm_w, out, *, n, H, z_offset, b_offset,
+                              a_offset, scale, eps):
+    HV, K, V = ssm.shape[1], ssm.shape[2], ssm.shape[3]
+    T = u_buf.shape[1]
+    q_all = qkv[:n * H * K].view(n, H, K)
+    k_all = qkv[n * H * K:2 * n * H * K].view(n, H, K)
+    v_all = qkv[2 * n * H * K:].view(n, HV, V)
+    for s, f0, ln, b, f in zip(slots.tolist(), first.tolist(), lens.tolist(), base.tolist(),
+                               fold.tolist()):
+        h = ssm[s].float().clone()
+        for t in range(min(f + 1, T)):
+            h = decay_rank1_update(h, _decay_factor(g_buf[s, t]), k_buf[s, t], u_buf[s, t])
+            h = round_state(h, ssm.dtype)
+        if f >= 0:
+            ssm[s] = h.to(ssm.dtype)
+            applied[s] = b + f + 1
+        rows = [f0 + t for t in range(min(ln, T)) if f0 + t < n]
+        if not rows:
+            continue
+        p = proj[rows].float()
+        o, u, k_t, g_t, _ = reference_recurrence(
+            q_all[rows][None], k_all[rows][None], v_all[rows][None],
+            p[:, a_offset:a_offset + HV][None], p[:, b_offset:b_offset + HV][None], scale, h[None],
+            use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True, A_log=A_log, dt_bias=dt_bias,
+            use_beta_sigmoid_in_kernel=True, state_dtype=ssm.dtype)
+        m = len(rows)
+        u_buf[s, :m], k_buf[s, :m], g_buf[s, :m] = u[0], k_t[0], g_t[0]
+        x = o[0].to(out.dtype).float()                                        # [m, HV, V]
+        rstd = 1 / torch.sqrt((x * x).mean(-1, keepdim=True) + eps)
+        z = p[:, z_offset:z_offset + HV * V].view(m, HV, V)
+        y = x * rstd * norm_w.float() * (z * torch.sigmoid(z))
+        out[rows] = y.reshape(m, HV * V).to(out.dtype)
+
+
+if HAS_TRITON:
+
+    @triton.jit(do_not_specialize=['n'])
+    def _flat_conv_kernel(
+        mixed,          # [>= n, stride_mixed] this step's projected qkv (a strided view is fine)
+        conv_state,     # [slots, C, KW] the layer's window pool, folded in place
+        conv_in,        # [slots, T, C] the conv inputs of each slot's verify positions
+        weight,         # [C, KW]
+        slots, first, lens, steps, base,   # [grid] per entry
+        applied,        # [slots] read only
+        out,            # [n * C] q, then k, then v, each contiguous over the rows
+        fold_out,       # [grid] int32: the positions folded (steps), or -1
+        n,
+        stride_mixed,
+        T: tl.constexpr,
+        C: tl.constexpr,
+        KW: tl.constexpr,
+        KEY_DIM: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        i_r = tl.program_id(0).to(tl.int64)
+        i_c = tl.program_id(1)
+        slot = tl.load(slots + i_r).to(tl.int64)
+        f0 = tl.load(first + i_r).to(tl.int64)
+        ln = tl.load(lens + i_r).to(tl.int64)
+        st = tl.load(steps + i_r).to(tl.int64)
+        live = (st >= 0) & (tl.load(applied + slot).to(tl.int64) == tl.load(base + i_r).to(tl.int64))
+        s0 = tl.where(live, st + 1, 0)
+
+        o_c = i_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        o_k = tl.arange(0, BLOCK_K)
+        m_c = o_c < C
+        m_ck = m_c[:, None] & (o_k[None, :] < KW)
+        p_conv = conv_state + slot * C * KW + o_c[:, None] * KW
+        p_in = conv_in + slot * T * C + o_c[:, None]
+        w = tl.load(weight + o_c[:, None] * KW + o_k[None, :], mask=m_ck, other=0).to(tl.float32)
+
+        # The window of position t is columns s0 + t + 1 .. s0 + t + KW of the sequence
+        # [stored window (KW columns), conv inputs 0 .. s0 - 1, this step's rows]. Each tile column
+        # comes from exactly one of the three; the other two loads are masked to 0.
+        a = o_k[None, :] + s0
+        folded = (tl.load(p_conv + a, mask=m_ck & (a < KW), other=0).to(tl.float32)
+                  + tl.load(p_in + (a - KW) * C, mask=m_ck & (a >= KW), other=0).to(tl.float32))
+        for t in tl.static_range(T):
+            row = f0 + t
+            if t < ln:
+                if row < n:
+                    a = o_k[None, :] + (s0 + t + 1)
+                    win = (tl.load(p_conv + a, mask=m_ck & (a < KW), other=0).to(tl.float32)
+                           + tl.load(p_in + (a - KW) * C, mask=m_ck & (a >= KW) & (a < KW + s0),
+                                     other=0).to(tl.float32)
+                           + tl.load(mixed + (f0 + a - KW - s0) * stride_mixed + o_c[:, None],
+                                     mask=m_ck & (a >= KW + s0), other=0)
+                           .to(conv_state.dtype.element_ty).to(tl.float32))
+                    win = win.to(conv_state.dtype.element_ty)
+                    acc = tl.sum(win.to(weight.dtype.element_ty).to(tl.float32) * w, axis=1)
+                    x = acc * tl.sigmoid(acc)
+                    dst = tl.where(o_c < KEY_DIM, row * KEY_DIM + o_c,
+                                   tl.where(o_c < 2 * KEY_DIM,
+                                            n * KEY_DIM + row * KEY_DIM + (o_c - KEY_DIM),
+                                            2 * n * KEY_DIM + row * (C - 2 * KEY_DIM)
+                                            + (o_c - 2 * KEY_DIM)))
+                    tl.store(out + dst, x.to(out.dtype.element_ty), mask=m_c)
+        # Every load of this channel block's window and conv inputs is above, every store below.
+        tl.debug_barrier()
+        if live:
+            tl.store(p_conv + o_k[None, :], folded.to(conv_state.dtype.element_ty), mask=m_ck)
+        for t in tl.static_range(T):
+            row = f0 + t
+            if t < ln:
+                if row < n:
+                    new = tl.load(mixed + row * stride_mixed + o_c, mask=m_c, other=0)
+                    tl.store(conv_in + (slot * T + t) * C + o_c,
+                             new.to(conv_in.dtype.element_ty), mask=m_c)
+        if i_c == 0:
+            tl.store(fold_out + i_r, tl.where(live, st, -1).to(tl.int32))
+
+    @triton.jit(do_not_specialize=['n'])
+    def _flat_recurrent_kernel(
+        qkv,            # `flat_verify_conv`'s output
+        proj,           # [>= n, stride_proj] merged projection; z, b, a read in place
+        ssm,            # [slots, HV, K, V] folded in place
+        u_buf, k_buf, g_buf,               # [slots, T, HV, V], [slots, T, HV, K], [slots, T, HV]
+        slots, first, lens, base, fold,    # [grid] per entry; `fold` from the conv launch
+        applied,        # [slots] written by value head 0 of a folding entry, never read
+        A_log, dt_bias, norm_w,
+        out,            # [n, HV * V] out_proj's input, in the model dtype
+        n,
+        stride_proj,
+        scale,
+        eps,
+        T: tl.constexpr,
+        H: tl.constexpr,
+        HV: tl.constexpr,
+        K: tl.constexpr,
+        V: tl.constexpr,
+        BK: tl.constexpr,
+        BV: tl.constexpr,
+        Z_OFF: tl.constexpr,
+        B_OFF: tl.constexpr,
+        A_OFF: tl.constexpr,
+        USE_PTX: tl.constexpr,
+        ROUND_STATE: tl.constexpr,
+    ):
+        KEY_DIM = H * K
+        VALUE_DIM = HV * V
+        pid = tl.program_id(0).to(tl.int64)
+        i_r, i_hv = pid // HV, pid % HV
+        i_h = i_hv // (HV // H)
+        slot = tl.load(slots + i_r).to(tl.int64)
+        f0 = tl.load(first + i_r).to(tl.int64)
+        ln = tl.load(lens + i_r).to(tl.int64)
+        f = tl.load(fold + i_r).to(tl.int64)
+
+        o_k = tl.arange(0, BK)
+        o_v = tl.arange(0, BV)
+        mask_k = o_k < K
+        mask_v = o_v < V
+        mask_h = mask_k[:, None] & mask_v[None, :]
+        p_h = ssm + (slot * HV + i_hv) * K * V + o_k[:, None] * V + o_v[None, :]
+        b_h = tl.load(p_h, mask=mask_h, other=0).to(tl.float32)
+        p_u = u_buf + (slot * T * HV + i_hv) * V + o_v
+        p_kt = k_buf + (slot * T * HV + i_hv) * K + o_k
+        p_gt = g_buf + slot * T * HV + i_hv
+
+        # The fold: positions 0 .. f of the previous verify, as `_replay_tuples_kernel` applies them.
+        for t in tl.static_range(T):
+            if t <= f:
+                b_g = tl.load(p_gt + t * HV).to(tl.float32)
+                b_u = tl.load(p_u + t * HV * V, mask=mask_v, other=0).to(tl.float32)
+                b_k = tl.load(p_kt + t * HV * K, mask=mask_k, other=0).to(tl.float32)
+                b_h = _rank1(b_k[:, None], b_u[None, :], _decay(b_h, exp(b_g), USE_PTX), USE_PTX)
+                if ROUND_STATE:
+                    b_h = b_h.to(ssm.dtype.element_ty).to(tl.float32)
+        # Every load of this head's state and tuples is above, every store below.
+        tl.debug_barrier()
+        if f >= 0:
+            tl.store(p_h, b_h.to(p_h.dtype.element_ty), mask=mask_h)
+            if i_hv == 0:
+                tl.store(applied + slot,
+                         (tl.load(base + i_r).to(tl.int64) + f + 1).to(applied.dtype.element_ty))
+
+        b_A = -exp(tl.load(A_log + i_hv).to(tl.float32))
+        b_dt = tl.load(dt_bias + i_hv).to(tl.float32)
+        b_w = tl.load(norm_w + o_v, mask=mask_v, other=0).to(tl.float32)
+        for t in tl.static_range(T):
+            row = f0 + t
+            if t < ln:
+                if row < n:
+                    b_q = tl.load(qkv + row * KEY_DIM + i_h * K + o_k, mask=mask_k,
+                                  other=0).to(tl.float32)
+                    b_k = tl.load(qkv + n * KEY_DIM + row * KEY_DIM + i_h * K + o_k, mask=mask_k,
+                                  other=0).to(tl.float32)
+                    b_v = tl.load(qkv + 2 * n * KEY_DIM + row * VALUE_DIM + i_hv * V + o_v,
+                                  mask=mask_v, other=0).to(tl.float32)
+                    b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6)
+                    b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
+                    b_q = b_q * scale
+                    p_row = proj + row * stride_proj
+                    b_beta = tl.sigmoid(tl.load(p_row + B_OFF + i_hv).to(tl.float32))
+                    b_g = b_A * softplus(tl.load(p_row + A_OFF + i_hv).to(tl.float32) + b_dt)
+                    b_hd = _decay(b_h, exp(b_g), USE_PTX)
+                    b_u = b_beta * (b_v - tl.sum(b_hd * b_k[:, None], 0))
+                    b_h = _rank1(b_k[:, None], b_u[None, :], b_hd, USE_PTX)
+                    b_o = tl.sum(b_h * b_q[:, None], 0)
+                    if ROUND_STATE:
+                        b_h = b_h.to(ssm.dtype.element_ty).to(tl.float32)
+                    tl.store(p_u + t * HV * V, b_u, mask=mask_v)
+                    tl.store(p_kt + t * HV * K, b_k, mask=mask_k)
+                    tl.store(p_gt + t * HV, b_g)
+                    # Gated RMSNorm, as `fused_gdn_decode`: the output rounded to the model dtype.
+                    x = b_o.to(out.dtype.element_ty).to(tl.float32)
+                    b_rstd = 1 / tl.sqrt(tl.sum(tl.where(mask_v, x * x, 0.0), axis=0) / V + eps)
+                    b_z = tl.load(p_row + Z_OFF + i_hv * V + o_v, mask=mask_v,
+                                  other=0).to(tl.float32)
+                    b_y = x * b_rstd * b_w * (b_z * tl.sigmoid(b_z))
+                    tl.store(out + row * VALUE_DIM + i_hv * V + o_v,
+                             b_y.to(out.dtype.element_ty), mask=mask_v)
+
+
+@torch.no_grad()
+def flat_verify_conv(mixed: torch.Tensor, n: int, conv_state: torch.Tensor, conv_in: torch.Tensor,
+                     weight: torch.Tensor, slots: torch.Tensor, first: torch.Tensor,
+                     lens: torch.Tensor, steps: torch.Tensor, base: torch.Tensor,
+                     applied: torch.Tensor, fold: torch.Tensor, key_dim: int,
+                     out_dtype: torch.dtype, *, backend: str = 'auto') -> torch.Tensor:
+    """The first launch of a fused flat verify step (the section comment above), for ``n`` rows
+    and ``n`` entries.
+
+    Per entry ``r``: when ``steps[r] >= 0`` and ``applied[slot] == base[r]``, the window of slot
+    ``slots[r]`` becomes the last ``KW`` columns of [the window, ``conv_in[slot, 0 .. steps]``]
+    and ``fold[r] = steps[r]``, else ``fold[r] = -1`` and the window stays. Row ``first[r] + t``
+    (``t < lens[r]``) gets ``silu(sum(window_t * weight))``, with ``window_t`` the folded window
+    shifted by ``t + 1`` columns of this step's rows; its input is stored at ``conv_in[slot, t]``.
+    ``applied`` is read, not written. Returns ``qkv`` ``[n * C]`` laid out as
+    `conv_decode.conv_decode_update` lays it out. ``fold``: ``[>= n]`` int32, written."""
+    C, KW = int(conv_state.shape[1]), int(conv_state.shape[2])
+    T = int(conv_in.shape[1])
+    if tuple(weight.shape) != (C, KW) or mixed.shape[-1] != C or mixed.stride(-1) != 1:
+        raise ValueError(f"flat_verify_conv: weight [{C}, {KW}] and mixed [>= n, {C}] with unit "
+                         f"last stride, got {tuple(weight.shape)} and {tuple(mixed.shape)}")
+    if not (conv_state.is_contiguous() and conv_in.is_contiguous() and weight.is_contiguous()):
+        raise ValueError("flat_verify_conv: conv_state, conv_in and weight are written or read "
+                         "in place and must be contiguous")
+    if tuple(conv_in.shape) != (conv_state.shape[0], T, C) or mixed.shape[0] < n:
+        raise ValueError(f"flat_verify_conv: conv_in must be [{conv_state.shape[0]}, T, {C}] and "
+                         f"mixed must hold {n} rows")
+    out = torch.empty(n * C, dtype=out_dtype, device=mixed.device)
+    if n == 0:
+        return out
+    if _use_kernel(backend, conv_state):
+        BLOCK_C = min(256, triton.next_power_of_2(C))          # `conv_decode_update`'s block
+        _flat_conv_kernel[(n, triton.cdiv(C, BLOCK_C))](
+            mixed, conv_state, conv_in, weight, slots, first, lens, steps, base, applied, out,
+            fold, n, mixed.stride(0), T=T, C=C, KW=KW, KEY_DIM=key_dim, BLOCK_C=BLOCK_C,
+            BLOCK_K=triton.next_power_of_2(KW))
+    else:
+        _flat_conv_reference(mixed, n, conv_state, conv_in, weight, slots[:n], first[:n],
+                             lens[:n], steps[:n], base[:n], applied, fold, key_dim, out)
+    return out
+
+
+@torch.no_grad()
+def flat_verify_recurrent(qkv: torch.Tensor, proj: torch.Tensor, ssm: torch.Tensor,
+                          u: torch.Tensor, k: torch.Tensor, g: torch.Tensor,
+                          slots: torch.Tensor, first: torch.Tensor, lens: torch.Tensor,
+                          base: torch.Tensor, fold: torch.Tensor, applied: torch.Tensor,
+                          A_log: torch.Tensor, dt_bias: torch.Tensor, norm_weight: torch.Tensor,
+                          out: torch.Tensor, *, n: int, num_k_heads: int, z_offset: int,
+                          b_offset: int, a_offset: int, scale: float, eps: float,
+                          backend: str = 'auto') -> None:
+    """The second launch of a fused flat verify step, for ``n`` rows and ``n`` entries.
+
+    Per entry ``r``: when ``fold[r] >= 0`` (the conv launch's decision), tuple positions
+    ``0 .. fold[r]`` at ``[slot]`` are folded into ``ssm[slot]`` as `replay_verify_tuples` folds
+    them, the state is stored once and ``applied[slot] = base[r] + fold[r] + 1``. Then rows
+    ``first[r] + t`` (``t < lens[r]``) run the gates, the delta rule and the gated RMSNorm of
+    `fused_gdn_decode` from that state, with the state rounded after every position as a plain
+    decode step stores it. Their outputs go to ``out[row]``, their tuples to ``u, k, g`` at
+    ``[slot, t]``; the state is not stored again."""
+    HV, K, V = int(ssm.shape[1]), int(ssm.shape[2]), int(ssm.shape[3])
+    H = int(num_k_heads)
+    T = int(u.shape[1])
+    if H <= 0 or HV % H:
+        raise ValueError(f"value heads {HV} must be a multiple of key heads {H}")
+    for name, t in (("ssm", ssm), ("u", u), ("k", k), ("g", g), ("out", out)):
+        if not t.is_contiguous():
+            raise ValueError(f"flat_verify_recurrent: `{name}` must be contiguous")
+    if proj.stride(-1) != 1 or proj.shape[0] < n or qkv.numel() != n * (2 * H * K + HV * V):
+        raise ValueError("flat_verify_recurrent: proj [>= n, W] with unit last stride and qkv of "
+                         f"{n} rows, got {tuple(proj.shape)} and {qkv.numel()} values")
+    if tuple(out.shape) != (n, HV * V):
+        raise ValueError(f"out must be [{n}, {HV * V}], got {tuple(out.shape)}")
+    if n == 0:
+        return
+    if _use_kernel(backend, ssm):
+        from tnd.kernels.gdn.fused_decode import launch_config
+        _flat_recurrent_kernel[(n * HV,)](
+            qkv, proj, ssm, u, k, g, slots, first, lens, base, fold, applied, A_log, dt_bias,
+            norm_weight, out, n, proj.stride(0), scale, eps,
+            T=T, H=H, HV=HV, K=K, V=V, BK=triton.next_power_of_2(K),
+            BV=triton.next_power_of_2(V), Z_OFF=z_offset, B_OFF=b_offset, A_OFF=a_offset,
+            USE_PTX=IS_NVIDIA, ROUND_STATE=ssm.dtype != torch.float32, **launch_config(K, V))
+    else:
+        _flat_recurrent_reference(qkv, proj, ssm, u, k, g, slots[:n], first[:n], lens[:n],
+                                  base[:n], fold[:n], applied, A_log, dt_bias, norm_weight, out,
+                                  n=n, H=H, z_offset=z_offset, b_offset=b_offset,
+                                  a_offset=a_offset, scale=scale, eps=eps)

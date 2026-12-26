@@ -6,7 +6,8 @@
 //   * A3: a waiting request whose hit is gone goes back to its FCFS priority.
 //   * Stay set: pinned conversations, the miss admission rule, rotation, the off switch.
 // Block size 16 throughout; "need" = blocks(prompt + reserved output), where the reserved output is
-// min(max_output_tokens, max(64, 2 x observed output estimate)) (SchedulerCore::fit_output_reserve).
+// min(max_output_tokens, max(64, mean + 2 x spread / sqrt(rows))) of the observed answers
+// (SchedulerCore::fit_output_reserve, csrc/core/output_reserve.h).
 // Every test with max_output_tokens <= 64 reserves exactly max_output_tokens, as before.
 #include <gtest/gtest.h>
 
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include "csrc/core/block_manager.h"
+#include "csrc/core/output_reserve.h"
 #include "csrc/core/scheduler_core.h"
 #include "csrc/server/request_ctx.h"
 
@@ -142,6 +144,47 @@ TEST(FitCap, OversizeRequestRunsAloneAndHoldsTheQueue) {
     EXPECT_TRUE(d.running(2));
     d.run_until_done({2});
     EXPECT_EQ(sched.running_need_blocks(), 0);
+}
+
+// A request that waits because the fit cap refused it is part of what the engine
+// needs: kv_need_blocks() counts the blocks its admission needs, so the prompt
+// budget asks the pool to grow for it. Before 2026-12-24 only returning
+// conversations (KvDemand) asked, so a queue of unrelated requests never did.
+// Pool 10. Request 1 needs 8 (64 + 64 tokens) and runs. Request 2 needs 8 more
+// and is refused. Once it is admitted nobody waits and nothing is asked.
+TEST(FitCap, ARefusedRequestAsksThePoolToGrow) {
+    BlockManager bm(10, kBs, 8, false);
+    SchedulerCore sched(bm, 512, 8, kBs, false);
+    sched.set_fit_cap(true);
+    // One rung that always fits; the pool may map 100 more blocks, one at a time.
+    sched.set_prompt_memory_ladder({{512, 0}}, 512);
+    sched.set_prompt_memory_room(/*headroom=*/100, /*block_bytes=*/1, /*grow_room=*/100,
+                                 /*grow_chunk=*/1);
+    Driver d(sched);
+    d.add(1, tokens(1, 64), 64);
+    d.run();
+    d.run();
+    ASSERT_TRUE(d.running(1));
+    EXPECT_LE(sched.kv_need_blocks(), 10);
+    EXPECT_EQ(sched.prompt_memory_decision().want_blocks, 0);
+
+    d.add(2, tokens(5000, 64), 64);
+    d.run();
+    ASSERT_EQ(sched.get_request(2).status, RequestState::WAITING);
+    EXPECT_EQ(sched.fit_cap_refusals(), 1);
+    const int64_t need = sched.kv_need_blocks();
+    EXPECT_GT(need, 10) << "the refused request's blocks are needed";
+    EXPECT_LE(need, 16) << "at most both requests' whole need";
+    d.run();  // this step's decision reads the refusal of the step before
+    EXPECT_EQ(sched.prompt_memory_decision().want_blocks, need - 10);
+
+    d.run({1});  // 1 reports finished
+    d.run();     // 2 is admitted: nobody waits
+    ASSERT_TRUE(d.running(2));
+    EXPECT_LE(sched.kv_need_blocks(), 10);
+    d.run();
+    EXPECT_EQ(sched.prompt_memory_decision().want_blocks, 0);
+    d.run_until_done({2});
 }
 
 // running_need_blocks() equals the sum of the need of the RUNNING requests after
@@ -570,6 +613,72 @@ TEST(FitCapOutput, APreemptedRequestThatStillFitsIsNotEnded) {
 }
 
 
+// Rows end at different times (SchedulerCore::fit_others_). Each request here has a
+// 16-token prompt and max_output_tokens 160, which caps the start reserve (1,024), so it
+// needs blocks(16 + 160) = 11. Pool 20: the sum of two is 22, so the sum refuses the second.
+// 120 tokens into the first one's answer it has 40 to go. It leaves before the second has
+// grown past 40, so the pool never holds more than 20 blocks: the second is admitted, and
+// neither is ever preempted.
+TEST(FitCapPeak, ARowThatIsNearlyDoneMakesRoomForANewOne) {
+    BlockManager bm(20, kBs, 8, false);
+    SchedulerCore sched(bm, 512, 8, kBs, false);
+    sched.set_fit_cap(true);
+    Driver d(sched);
+    d.add(1, tokens(1000, 16), 160);
+    for (int32_t k = 0; k < 20; ++k) d.run();
+    d.add(2, tokens(2000, 16), 160);
+    EXPECT_FALSE(sched.waiting_head_admissible());
+    d.run();
+    EXPECT_FALSE(d.running(2)) << "140 tokens to go: both would hold about 11 blocks together";
+    for (int32_t k = 0; k < 100; ++k) {
+        const bool probe = sched.waiting_head_admissible();
+        const bool before = d.running(2);
+        d.run();
+        if (!before) ASSERT_EQ(probe, d.running(2)) << "the probe and the admission disagree at step " << d.step;
+    }
+    ASSERT_TRUE(d.running(1) && d.running(2)) << "the first is nearly done";
+    EXPECT_GT(sched.running_need_blocks(), 20) << "the sum of finished lengths is over the pool";
+    for (int32_t k = 0; k < 400 && !d.done.count(2); ++k) {
+        std::set<uint64_t> fin;
+        for (uint64_t id : {1, 2})
+            if (!d.done.count(id) && d.running(id) && sched.get_request(id).num_output_tokens >= 159) fin.insert(id);
+        d.run(fin);
+    }
+    EXPECT_TRUE(d.done.count(1) && d.done.count(2));
+    EXPECT_EQ(d.preempted, 0);
+    EXPECT_EQ(sched.running_need_blocks(), 0);
+    EXPECT_EQ(bm.num_free_blocks(), 20);
+}
+
+// A row past its reserve has no known end, so it counts as staying and growing. One answer
+// of 8 tokens is seen, so the reserve is the 64-token floor and a new request needs 5 blocks.
+// The running row is far past 64 tokens and holds 11. Pool 15: 11 + 5 is over, and the row
+// is not assumed to leave. Two requests that start together are refused as before.
+TEST(FitCapPeak, ARowPastItsReserveOrABurstGetsNoCredit) {
+    {
+        BlockManager bm(15, kBs, 8, false);
+        SchedulerCore sched(bm, 512, 8, kBs, false);
+        sched.set_fit_cap(true);
+        Driver d(sched);
+        seed_output(d, 1, 8);
+        d.add(2, tokens(1000, 16), 4096);
+        for (int32_t k = 0; k < 152; ++k) d.run();
+        ASSERT_GE(sched.running_need_blocks(), 11);
+        d.add(3, tokens(2000, 16), 4096);
+        d.run();
+        EXPECT_FALSE(d.running(3));
+        EXPECT_EQ(d.preempted, 0);
+    }
+    BlockManager bm(20, kBs, 8, false);
+    SchedulerCore sched(bm, 512, 8, kBs, false);
+    sched.set_fit_cap(true);
+    Driver d(sched);
+    d.add(1, tokens(1000, 16), 160);
+    d.add(2, tokens(2000, 16), 160);
+    d.run();
+    EXPECT_NE(d.running(1), d.running(2)) << "together they would peak at 22 blocks";
+}
+
 // ---------------------------------------------------------------------------
 // Stay set
 // ---------------------------------------------------------------------------
@@ -836,8 +945,11 @@ TEST(StaySet, RotationTakesWholeConversationsWithinTheBound) {
 // A running row that needs a block when the only reclaimable ones are pinned
 // drops one pinned conversation (whole) instead of preempting anyone. R
 // reserves 64 output tokens (5 blocks: 5 + 5 pinned <= 12 admits it) and then
-// writes 100 (8 blocks), past the 7 unpinned ones. A3 (128 tokens, need 9)
-// waits beside R (5 + 9 > 12), so A's pin does not expire meanwhile.
+// writes 100 (8 blocks), past the 7 unpinned ones. A3 (160 tokens, need 11)
+// waits beside R, so A's pin does not expire meanwhile. The fit cap counts
+// the pool at its fullest (fit_peak_walk_): when A3 ends R has grown one
+// block, and the two rows then hold up to 14 blocks, more than 12. A 128-token
+// A3 (need 9, peak 12) fits beside R and never waits.
 TEST(StaySet, PressureDropsAPinBeforeAnyPreemption) {
     BlockManager bm(12, kBs, 8, true);
     SchedulerCore sched(bm, 512, 8, kBs, true);
@@ -853,7 +965,9 @@ TEST(StaySet, PressureDropsAPinBeforeAnyPreemption) {
     d.add(9, tokens(9000, 16), 100);
     d.run();
     ASSERT_TRUE(d.running(9));
-    d.add(3, concat(a2, tokens(8000, 48)), 1);  // A3
+    d.add(3, concat(a2, tokens(8000, 80)), 1);  // A3
+    d.run();
+    ASSERT_FALSE(d.first_step.count(3)) << "A3 waits beside R";
     d.run_until_done({9, 3}, 300);
     EXPECT_EQ(d.preempted, 0);
     EXPECT_EQ(sched.stay_set_stats().pressure, 1);
@@ -939,8 +1053,11 @@ TEST(StaySet, ClosedLoopWaitStaysWithinTheBound) {
 // earliest joined (nearest to admission).
 //
 // Part 1, the victim. Pool 20. A, B, C join in that order (5 blocks pinned
-// each) and their next turns (240 tokens, need 16) are queued in that order
-// behind R (need 5: 5 + 16 > 20). Demand (3 x 240 tokens) exceeds the pool
+// each) and their next turns (272 tokens, need 18) are queued in that order
+// behind R (need 5). The fit cap counts the pool at its fullest
+// (fit_peak_walk_): when a turn ends R has grown one block, and the two rows
+// then hold up to 21 blocks, more than 20. A 240-token turn (need 16, peak 19)
+// fits beside R and never waits. Demand (3 x 272 tokens) exceeds the pool
 // (320). R outgrows its free blocks: the pin dropped is C's, and R's growth
 // takes C's blocks. A's turn then hits A's whole chain (80 tokens); C's hits
 // nothing. The old order dropped A, the conversation nearest admission.
@@ -973,7 +1090,7 @@ TEST(StaySet, ClosedLoopOverfullDropsTheLatestQueued) {
         d.run();
         ASSERT_TRUE(d.running(9));
         for (int c = 0; c < 3; ++c) {  // queued in join order, all blocked by R
-            d.add(30 + c, concat(p[c], tokens(8000 + 1000 * c, 160)), 1);
+            d.add(30 + c, concat(p[c], tokens(8000 + 1000 * c, 192)), 1);
             d.run();
         }
         EXPECT_FALSE(d.first_step.count(30));
@@ -1953,6 +2070,42 @@ TEST(RequestCtxCacheKey, DifferentKeysNeverShareAPrefix) {
     EXPECT_GT(d.first_cached[2], 0) << "same key: the prefix is shared";
     EXPECT_EQ(d.first_cached[3], 0) << "different key: nothing shared";
     EXPECT_EQ(d.first_cached[4], 0) << "no key: nothing shared with a keyed request";
+}
+
+// OutputReserve (csrc/core/output_reserve.h): the fit cap's output reserve per row.
+// Before any finish it is the old rule's start value, 2 x kFitOutInitTokens, for any
+// row count. The first finish sets the spread to the mean (the prior).
+TEST(OutputReserve, StartsAtTheOldStartReserve) {
+    OutputReserve r;
+    EXPECT_EQ(OutputReserve::kStartTokens, 2 * SchedulerCore::kFitOutInitTokens);
+    EXPECT_EQ(r.reserve(1), OutputReserve::kStartTokens);
+    EXPECT_EQ(r.reserve(200), OutputReserve::kStartTokens);
+    EXPECT_DOUBLE_EQ(r.mean(), SchedulerCore::kFitOutInitTokens);
+    r.observe(100);
+    EXPECT_DOUBLE_EQ(r.spread(), 100.0) << "prior: spread = mean";
+    EXPECT_EQ(r.reserve(1), int32_t(std::ceil(100.0 + OutputReserve::kZ * 100.0)));
+    EXPECT_GE(r.reserve(4), 200) << "no less than the old 2 x mean up to four rows";
+    for (int k = 0; k < 64; ++k) r.observe(1);
+    EXPECT_EQ(r.reserve(1), OutputReserve::kFloorTokens) << "short answers keep the floor";
+}
+
+// Many equal answers: the reserve is the mean for any row count. Spread raises it, by
+// kZ x spread / sqrt(rows): most with one row, little with many.
+TEST(OutputReserve, NearTheMeanForManyRowsHigherWithSpreadOrFewRows) {
+    OutputReserve r;
+    for (int k = 0; k < 200; ++k) r.observe(900);
+    EXPECT_LT(r.spread(), 1.0) << "the first finish's prior has faded";
+    EXPECT_EQ(r.reserve(128), 901) << "900 plus the faded prior, rounded up";
+    EXPECT_LE(r.reserve(1), 902);
+    for (int k = 0; k < 64; ++k) r.observe(k % 2 ? 300 : 1500);
+    const double m = r.mean(), s = r.spread();
+    ASSERT_GT(s, 400.0);
+    EXPECT_EQ(r.reserve(1), int32_t(std::ceil(m + OutputReserve::kZ * s)));
+    EXPECT_EQ(r.reserve(0), r.reserve(1)) << "rows < 1 counts as one row";
+    EXPECT_EQ(r.reserve(100), int32_t(std::ceil(m + OutputReserve::kZ * s / 10.0)));
+    EXPECT_GT(r.reserve(1), r.reserve(4));
+    EXPECT_GT(r.reserve(4), r.reserve(100));
+    EXPECT_GE(r.reserve(100), int32_t(m));
 }
 
 }  // namespace

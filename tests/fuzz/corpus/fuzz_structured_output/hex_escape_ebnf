@@ -1,0 +1,1 @@
+root ::= "a\x00000000041" [\xFFFFFFFFF-z]

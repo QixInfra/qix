@@ -187,10 +187,10 @@ if command -v tnd-cuda-env >/dev/null 2>&1; then
             tnd-cuda-env --export --python "$TND_PY" 2>/dev/null)" || true
     [[ -n "${TRITON_PTXAS_PATH:-}" ]] \
         && echo "[tnd-serve-launch] TRITON_PTXAS_PATH=${TRITON_PTXAS_PATH}" >&2
-else
-    echo "[tnd-serve-launch] WARN: tnd-cuda-env not found; Triton may fail to" >&2
-    echo "                   compile for this device (sm_103 needs ptxas >= 12.9)." >&2
 fi
+# No tnd-cuda-env (a pip install has none): nothing is printed here. The engine picks Triton's
+# ptxas itself at import (tnd/triton_toolchain.py) and logs a WARNING only when this GPU needs
+# a newer ptxas and none is usable. A warning from here named sm_103 on every GPU.
 
 # Put the serving venv's bin first, so a `tnd`/`python` resolved later is this
 # environment's. Same fix the vLLM launcher needed after it execed a `vllm` from
@@ -206,8 +206,8 @@ esac
 # The step_profile instrument (python/tnd/step_profile.py, PR #759) exists to
 # attribute the v71 ~46 ms/seq serving-layer marginal on the first hardware
 # run -- and the first hardware run happens on a DEB-installed box, where an
-# operator who forgets the export loses exactly the measurement the 75M-TPM
-# engagement needs. So the DEB's own launcher supplies the default.
+# operator who forgets the export loses exactly that measurement. So the DEB's
+# own launcher supplies the default.
 #
 # An operator-set value ALWAYS wins: the :- expansion only fires when the
 # variable is unset. Set TND_STEP_PROFILE=0 to disable. Cost when profiling:

@@ -187,7 +187,7 @@ def test_entries_fp8_pages_are_bitwise_the_references_rounding_cpu(cache_kind, m
 
 
 def test_default_writers_put_entries_on_the_fp8_page_grid_cpu(monkeypatch):
-    """70M plan §9 W5: with no ``TND_V4_KV_FP8`` the model rounds every entry the
+    """With no ``TND_V4_KV_FP8`` the model rounds every entry the
     reference's way, so a native bf16 entry lane and an FP8-page lane hold the same
     entries bit for bit (the pages read back through the torch reader, `load`), the
     logits agree bitwise, and the load-time probe passes checks (a) and (b). What still

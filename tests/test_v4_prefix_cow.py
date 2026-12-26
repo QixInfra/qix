@@ -28,9 +28,7 @@ The contract under test (python/tnd/models/deepseek_v4_paged_compressor.py):
 The indexer lane (``comp._indexer_lane``) inherits both methods, so one
 change covers the KV and indexer lanes; T5 pins the lane side.
 
-T2 is the 75M-TPM agentic shape (bench_server.py --gates 75m; docs/plans/
-2026-09-02-deepseek-v4-flash-75m-tpm-8xb300.md: 75M billed TPM, ISL:OSL
-29:1): agentic traffic is long shared prefixes with many requests resuming
+T2 is the agentic shape: long shared prefixes with many requests resuming
 at INTERIOR, block-aligned cuts. The pre-fix producer never wrote the
 interior block's ring, so the FIRST such suffix recomputed entry j0 from
 half its window -- every agentic cache hit, silently.
@@ -240,10 +238,9 @@ class SharedPrefixMultiSuffixTest(unittest.TestCase):
 
 
 class InteriorCutParityTest(unittest.TestCase):
-    """T2 -- decisive interior-cut parity; the 75M-TPM agentic shape.
+    """T2 -- decisive interior-cut parity; the agentic shape.
 
-    The engagement target is 75M billed TPM at ISL:OSL 29:1
-    (bench_server.py --gates 75m): agentic traffic is long shared prefixes
+    Agentic traffic is long shared prefixes
     with many requests resuming at INTERIOR, block-aligned cuts. This test
     is that shape in miniature: a one-shot 256-token prefill spans two
     blocks, and the suffix resumes at the interior boundary CUT -- carrying

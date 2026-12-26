@@ -12,21 +12,29 @@ Layouts:
   offsets  [E + 1]         int64 on the device; expert e owns rows offsets[e] .. offsets[e+1]
 
 What the kernel reads, made once at load by :func:`prepare_mxfp4_for_sm90`:
-  w        [E, Np, Kp/2]          N and K zero-padded to multiples of 128 (gpt-oss: 2880 -> 2944),
-                                  bytes in the kernel's word order (:func:`interleave_mxfp4_for_sm90`).
-                                  The vendored collective's K tile and scale blocks are 128 deep and
-                                  its M tile is 128 rows; unpadded, it refused every gpt-oss shape
-                                  (2026-11-20, 2x H100).
+  w        [E, Nw, Kw/2]          the weight's own rows and K, bytes in the kernel's word order
+                                  (:func:`interleave_mxfp4_for_sm90`). Nw and Kw are N and K rounded
+                                  up to one word block, 16 rows and 64 values (gpt-oss: 2880 and
+                                  5760 are whole blocks, so nothing is added).
   scales   [E, Np/64, Kp/128, 256] the same E8M0 bytes in the collective's "fold block" order, one
                                   256-byte block per 64 weight rows x 128 values of K. Within a
                                   block, byte fm*16 + ms*4 + g is weight row 16*ms + fm, scale group
                                   g (the collective's SmemLayoutWeightScaleExpanded). Nothing is
-                                  converted: the collective reads the exponent itself.
-x is not padded: TMA reads zeros past its last column, and they meet the zero weight padding.
+                                  converted: the collective reads the exponent itself. Np and Kp are
+                                  N and K padded to the kernel's tile (gpt-oss: 2880 -> 2944).
+
+The kernel's problem is Np x Kp: the vendored collective's K tile and scale blocks are 128 deep
+and its M tile is 128 rows, and it refused K 2880 (2026-11-20, 2x H100). Only the scales are
+stored at Np and Kp. The weights and x keep their own extents, and TMA reads zeros past them, so
+a tile edge is neither stored nor read. Until 2026-12-24 the weights were zero-padded in memory
+to Np and Kp: 1.69 GiB for gpt-oss-120b on one GPU, read again on every step.
+`TND_MOE_SM90_WEIGHT_LAYOUT=tile` stores them that way again, for an A/B of the two layouts
+(:func:`sm90_weight_layout`).
 """
 
 from __future__ import annotations
 
+import os
 import sys
 
 import torch
@@ -36,21 +44,32 @@ from tnd.models.deepseek_v4_quant import dequant_mxfp4
 OP_NAME = "moe_grouped_gemm_w4a16_sm90"
 SCALE_GROUP = 32
 PAD = 128            # the collective's K granularity and M tile
+WORD_ROWS = 16       # weight rows per block of the kernel's word order (interleave_mxfp4_for_sm90)
+WORD_K = 64          # values of K per block of the kernel's word order (32 bytes)
 FOLD_ROWS = 64       # weight rows per scale fold block
 FOLD_K = 128         # values of K per scale fold block (4 scale groups)
 SCALE_ONE = 127      # E8M0 byte for 2^0, used for padded scale groups (their weights are zero)
 
 
 def pad128(n: int) -> int:
-    """The padded extent the sm_90 kernel needs for a weight's N or K."""
+    """The kernel's K for a weight's K: the next multiple of its 128-deep K tile.
+
+    The scales are stored at it. The weights are not (:func:`sm90_stored_shape`).
+    """
     return -(-int(n) // PAD) * PAD
 
 
-# Tokens per tile of the two sm_90 kernels (csrc/quant/moe/moe_gemm_sm90.cu: Sm90MoeTile,
-# Sm90MoePrefillTile). The op chooses between them itself; these mirror its rule for tests and
+# Tokens per tile of the three sm_90 kernels (csrc/quant/moe/moe_gemm_sm90.cu: Sm90MoeTile,
+# Sm90MoePrefillTile, Sm90MoePrefill128Tile). The op chooses between them itself; these mirror its rule for tests and
 # for anyone sizing a benchmark around the switch.
 SM90_DECODE_TOKEN_TILE = 16
 SM90_PREFILL_TOKEN_TILE = 64
+SM90_WIDE_PREFILL_TOKEN_TILE = 128
+
+# The largest E8M0 byte the sm_90 prefill kernels take: 128 + kFoldShift
+# (csrc/quant/moe/moe_prescale_mainloop.cuh). They fold the scale into a bf16 multiplier, which a
+# larger byte would overflow. gpt-oss-120b's bytes run from 111 to 138 (its checkpoint, 2026-12-24).
+SM90_SCALE_MAX = 160
 
 
 def sm90_token_tile(tokens: int, num_experts: int, top_k: int = 1) -> int:
@@ -58,19 +77,109 @@ def sm90_token_tile(tokens: int, num_experts: int, top_k: int = 1) -> int:
 
     The mirror of `moe_w4a16_mxfp4_sm90_token_tile` (csrc/quant/moe/moe_gemm_sm90.cu), which
     decides at call time from the op's rows (`tokens * top_k`) and experts. The rows per expert
-    stay on the GPU, so the rule takes their mean. The 64-token tile is chosen once it is at least
-    half full on average (rows per expert >= 32); below that it is mostly padding. gpt-oss-120b
-    (128 experts, top-4) switches at 1,024 tokens, gpt-oss-20b (32 experts, top-4) at 256.
-    UNMEASURED: the half-full point is derived, not timed (see the C++ comment for the H100
-    measurement that fixes it). `TND_MOE_SM90_TOKEN_TILE` (16 or 64) overrides the C++ rule for
-    an A/B; this mirror ignores it.
+    stay on the GPU, so the rule takes their mean: up to 16 rows per expert run the 16-token tile,
+    fewer than 64 the 64-token tile, and the rest the 128-token tile. gpt-oss-120b (128 experts,
+    top-4) switches above 512 tokens and at 2,048; gpt-oss-20b (32 experts, top-4) above 128 and at
+    512. The timings behind the rule (1x H100, 2026-12-25) are beside the C++ function.
+    `TND_MOE_SM90_TOKEN_TILE` (16, 64 or 128) overrides the C++ rule for an A/B; this mirror
+    ignores it.
     """
     rows = int(tokens) * int(top_k)
     if rows <= 0 or num_experts <= 0:
         return SM90_DECODE_TOKEN_TILE
-    if 2 * rows >= SM90_PREFILL_TOKEN_TILE * int(num_experts):
+    if rows <= SM90_DECODE_TOKEN_TILE * int(num_experts):
+        return SM90_DECODE_TOKEN_TILE
+    if rows < SM90_PREFILL_TOKEN_TILE * int(num_experts):
         return SM90_PREFILL_TOKEN_TILE
-    return SM90_DECODE_TOKEN_TILE
+    return SM90_WIDE_PREFILL_TOKEN_TILE
+
+
+# The decode kernels `TND_MOE_SM90_DECODE_VARIANT` selects, for an A/B only:
+# value -> (weight rows per tile, kernel schedule). The mirror of `kDecodeVariants` and the
+# decode aliases in csrc/quant/moe/moe_gemm_sm90.cu. "128pingpong" is the default: the fastest of the three
+# on 1x H100 at 8 to 256 tokens a step and equal at 1 (2026-12-24, the measurement beside
+# `kDecodeVariants` in that file).
+# "256coop" needs the kernel's N to be a multiple of 256: `pad_rows` pads the scales for the
+# variant in force, so the variable must be set before the weights load.
+SM90_DECODE_VARIANTS = {
+    "128coop": (128, "cooperative"),
+    "256coop": (256, "cooperative"),
+    "128pingpong": (128, "pingpong"),
+}
+SM90_DEFAULT_DECODE_VARIANT = "128pingpong"
+
+
+def sm90_decode_variant(value: str | None = None) -> str:
+    """The decode kernel the sm_90 op runs, from `TND_MOE_SM90_DECODE_VARIANT` (or `value`).
+
+    The mirror of `decode_variant()` in csrc/quant/moe/moe_gemm_sm90.cu: unset or empty is
+    "128pingpong"; any name outside `SM90_DECODE_VARIANTS` is refused. It acts only when the token
+    tile is the decode tile (16). The C++ side reads the variable once per process.
+    """
+    v = os.environ.get("TND_MOE_SM90_DECODE_VARIANT", "") if value is None else value
+    if not v:
+        return SM90_DEFAULT_DECODE_VARIANT
+    if v not in SM90_DECODE_VARIANTS:
+        raise ValueError(f"TND_MOE_SM90_DECODE_VARIANT={v}: must be one of "
+                         f"{', '.join(SM90_DECODE_VARIANTS)} (or unset for 128pingpong)")
+    return v
+
+
+def pad_rows(n: int) -> int:
+    """The kernel's N for a weight's N: a multiple of the decode variant's weight-row tile.
+
+    128 by default, the same as :func:`pad128`; 256 under "256coop" (gpt-oss-120b: 5,760 -> 5,888
+    and 2,880 -> 3,072). A multiple of 256 is also one of 128, so the prefill kernels read the
+    same scales. The scales are stored at it. The weights are not (:func:`sm90_stored_shape`).
+    """
+    tile = SM90_DECODE_VARIANTS[sm90_decode_variant()][0]
+    return -(-int(n) // tile) * tile
+
+
+# How the weights are stored, for an A/B only: "stored" (the default) keeps the weight's own
+# rows and K; "tile" zero-pads them to the kernel's N and K, the layout before 2026-12-24.
+SM90_WEIGHT_LAYOUTS = ("stored", "tile")
+
+
+def sm90_weight_layout(value: str | None = None) -> str:
+    """The weight layout :func:`prepare_mxfp4_for_sm90` writes, from `TND_MOE_SM90_WEIGHT_LAYOUT`.
+
+    Unset or empty is "stored". The op reads both layouts: it takes the weight's extents from the
+    weight tensor and the kernel's N and K from the scales. The variable must be set before the
+    weights load, and the memory estimate (`tnd.serve._gpt_oss_mxfp4_pad_bytes`) follows it.
+    """
+    v = os.environ.get("TND_MOE_SM90_WEIGHT_LAYOUT", "") if value is None else value
+    if not v:
+        return SM90_WEIGHT_LAYOUTS[0]
+    if v not in SM90_WEIGHT_LAYOUTS:
+        raise ValueError(f"TND_MOE_SM90_WEIGHT_LAYOUT={v}: must be one of "
+                         f"{', '.join(SM90_WEIGHT_LAYOUTS)} (or unset for stored)")
+    return v
+
+
+def sm90_stored_shape(n: int, k: int) -> tuple[int, int, int, int]:
+    """`(w_rows, w_k, N, K)` for a weight of `n` rows and `k` values: what is stored, and at what.
+
+    `N` and `K` are the kernel's padded extents (:func:`pad_rows`, :func:`pad128`); the scale fold
+    blocks are stored at them. `w_rows` and `w_k` are the weight's stored extents: `n` and `k`
+    rounded up to one block of the kernel's word order (16 rows, 64 values), or `N` and `K` under
+    the "tile" layout. TMA reads zeros between `w_rows` and `N` and between `w_k` and `K`.
+    gpt-oss-120b: `(5760, 2880, 5760, 2944)` for gate_up and `(2880, 2880, 2944, 2944)` for down.
+    """
+    np_, kp = pad_rows(n), pad128(k)
+    if sm90_weight_layout() == "tile":
+        return np_, kp, np_, kp
+    return -(-int(n) // WORD_ROWS) * WORD_ROWS, -(-int(k) // WORD_K) * WORD_K, np_, kp
+
+
+def sm90_pad_bytes(n: int, k: int) -> int:
+    """Bytes one expert's stored weights and scales take beyond the checkpoint's `n x k` stack.
+
+    gpt-oss-120b: 11,520 B for gate_up and 11,648 B for down (the scales' padding alone), against
+    195,840 B and 198,016 B under the "tile" layout.
+    """
+    w_rows, w_k, np_, kp = sm90_stored_shape(n, k)
+    return (w_rows * w_k // 2 + np_ * kp // SCALE_GROUP) - (n * k // 2 + n * k // SCALE_GROUP)
 
 
 def available() -> bool:
@@ -128,8 +237,9 @@ def interleave_mxfp4_for_sm90(packed: torch.Tensor) -> torch.Tensor:
     k0 + 8) at the bit positions in `SM90_LANE_FIELD_BITS`. Fed the plain layout, the kernel
     decodes weights uncorrelated with the checkpoint (cosine about 0 against the oracle).
 
-    N must be a multiple of 16 and K of 64 (padding to 128 guarantees both). Zero bytes stay zero,
-    so the 128-padding still contributes nothing. Runs once, at load; the inverse is
+    N must be a multiple of 16 and K of 64: one block of 16 rows x 64 values holds only its own
+    values, so a stored extent that ends on a block is whole. Zero bytes stay zero, so the zeros
+    TMA reads past the stored extents decode to zero weights. Runs once, at load; the inverse is
     :func:`deinterleave_mxfp4_for_sm90`.
     """
     if packed.dtype != torch.uint8 or packed.dim() != 3:
@@ -184,12 +294,14 @@ def prepare_mxfp4_for_sm90(w_packed: torch.Tensor,
                            scales_e8m0: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Checkpoint layout -> the kernel's. Run once at weight load.
 
-    `w_packed [E, N, K/2]`, `scales_e8m0 [E, N, K/32]` -> `(w [E, Np, Kp/2], scales
-    [E, Np/64, Kp/128, 256])`, both contiguous uint8. The weight bytes come back in the kernel's
-    32-bit word order (:func:`interleave_mxfp4_for_sm90`); the kernel decodes plain bytes as
-    unrelated weights, so every caller gets the order from here. Padded weight bytes are 0 (two +0.0 values);
-    padded scale bytes are 127 (2^0), so a padded block contributes exactly zero. The scale bytes
-    are moved, never converted: byte 0 (MX's zero block) reaches the kernel as 0.
+    `w_packed [E, N, K/2]`, `scales_e8m0 [E, N, K/32]` -> `(w [E, Nw, Kw/2], scales
+    [E, Np/64, Kp/128, 256])`, both contiguous uint8, with the four extents from
+    :func:`sm90_stored_shape`. The weight bytes come back in the kernel's 32-bit word order
+    (:func:`interleave_mxfp4_for_sm90`); the kernel decodes plain bytes as unrelated weights, so
+    every caller gets the order from here. Weight bytes added up to Nw and Kw are 0 (two +0.0
+    values), and so is what TMA reads past them; padded scale bytes are 127 (2^0), so every value
+    outside the real N x K contributes exactly zero. The scale bytes are moved, never converted:
+    byte 0 (MX's zero block) reaches the kernel as 0.
     """
     if w_packed.dim() != 3 or w_packed.dtype != torch.uint8:
         raise ValueError(f"expected uint8 [E, N, K/2] weights, got {w_packed.dtype} "
@@ -198,14 +310,21 @@ def prepare_mxfp4_for_sm90(w_packed: torch.Tensor,
         raise ValueError(f"expected [E, N, K/32] scales, got {tuple(scales_e8m0.shape)}")
     if scales_e8m0.dtype != torch.uint8:
         raise ValueError(f"expected uint8 E8M0 scales, got {scales_e8m0.dtype}")
+    largest = int(scales_e8m0.max()) if scales_e8m0.numel() else 0
+    if largest > SM90_SCALE_MAX:
+        raise ValueError(f"MXFP4 scale byte {largest} is above {SM90_SCALE_MAX}, the largest the "
+                         "sm_90 prefill kernels take")
     E, N, half_k = w_packed.shape
     K = 2 * half_k
     if scales_e8m0.shape != (E, N, K // SCALE_GROUP) or K % SCALE_GROUP:
         raise ValueError(f"weights {tuple(w_packed.shape)} and scales {tuple(scales_e8m0.shape)} "
                          f"disagree (K = {K}, one scale per {SCALE_GROUP})")
-    Np, Kp = pad128(N), pad128(K)
-    w = torch.zeros(E, Np, Kp // 2, dtype=torch.uint8, device=w_packed.device)
-    w[:, :N, :half_k] = w_packed
+    Nw, Kw, Np, Kp = sm90_stored_shape(N, K)
+    if (Nw, Kw) == (N, K):
+        w = w_packed
+    else:
+        w = torch.zeros(E, Nw, Kw // 2, dtype=torch.uint8, device=w_packed.device)
+        w[:, :N, :half_k] = w_packed
     s = torch.full((E, Np, Kp // SCALE_GROUP), SCALE_ONE, dtype=torch.uint8,
                    device=scales_e8m0.device)
     s[:, :N, :K // SCALE_GROUP] = scales_e8m0
@@ -234,8 +353,8 @@ def grouped_gemm_w4a16_sm90(x: torch.Tensor, w: torch.Tensor, scales_folded: tor
                             offsets: torch.Tensor, n: int) -> torch.Tensor:
     """out[R, n] = per-expert x @ dequant(w)^T, from :func:`prepare_mxfp4_for_sm90`'s tensors.
 
-    `n` is the weight's real N; the kernel writes the padded N and this returns the first `n`
-    columns (a view when N was padded). No host sync: offsets stay on the device.
+    `n` is the weight's real N; the kernel writes its padded N (the scales' rows) and this returns
+    the first `n` columns (a view when N was padded). No host sync: offsets stay on the device.
     """
     out = getattr(torch.ops.tnd_paged, OP_NAME)(x, w, scales_folded, offsets)
     return out if out.shape[1] == n else out[:, :n]

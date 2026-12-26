@@ -3,8 +3,9 @@ on a CPU under Triton's interpreter. Run it in the /kernel-preflight image:
 
     TRITON_INTERPRET=1 python3 -m pytest -q tests/test_gpt_oss_moe_fused.py
 
-Four checks. The first two need Triton and `TRITON_INTERPRET=1` (a kernel run on a CPU); the last two
-run everywhere and run the Triton kernels too when CUDA, or Triton's interpreter, is there:
+The checks. The two kernel checks and the two `route_permute` path checks need Triton and
+`TRITON_INTERPRET=1` (a kernel run on a CPU). The other two run everywhere and run the Triton kernels
+too when CUDA, or Triton's interpreter, is there:
 
 * each kernel alone, T in {1, 7, 64}, 8 experts, top-4, bf16, against the old torch ops (`old_*`
   below, copied from the forward before the change) and against fp32 arithmetic on the same
@@ -25,10 +26,13 @@ so they drift from fp32 further than the kernels do:
   change in the bf16 hidden state passes through GEMM2, whose outputs cancel. Worst of 50 seeds: 33 %
   of the bound (torch emulation, 2026-11-25);
 * the fp32 block: `rtol = 1e-4`, `atol = 1e-5` scaled the same way; only the sum order differs.
-* `route_permute` on random expert ids with one expert that gets no row, over several routing
-  blocks: it equals, in dtype, shape and value, the torch ops the forward ran before it (stable
-  sort, row-to-token map, `row_offsets`, gather of `x`). Exact equality, no tolerance.
+* `route_permute` on random expert ids with one expert that gets no row: it equals, in dtype,
+  shape and value, the torch ops the forward ran before it (stable sort, row-to-token map,
+  `row_offsets`, gather of `x`). Exact equality, no tolerance.
 * `route_permute` on a one-token input.
+* the one-launch path (R <= `ROUTE_ONE_LAUNCH_SLOTS` slots) at R = 4, 128, 132, 476 and the bound,
+  with an `x` that has more rows than tokens and two column blocks: exact equality.
+* the four-launch path at the bound plus 4 slots: exact equality.
 """
 from __future__ import annotations
 
@@ -200,7 +204,7 @@ def check_route_permute(x, expert_ids):
 def test_route_permute_equals_the_old_ops_with_an_expert_that_gets_no_rows():
     gen = torch.Generator().manual_seed(11)
     empty_expert = 3
-    # Three full routing blocks and a ragged fourth, so a slot's rank spans blocks.
+    # 396 slots: several id chunks of the offsets, and not a power of two.
     tokens = 3 * fused.ROUTE_BLOCK_R // TOP_K + 3
     expert_ids = torch.randint(0, E - 1, (tokens, TOP_K), generator=gen)
     expert_ids[expert_ids >= empty_expert] += 1          # experts 0..7 except 3; repeats allowed
@@ -218,3 +222,39 @@ def test_route_permute_takes_a_one_token_input():
     check_route_permute(x, expert_ids)
     want = fused._route_permute_torch(x, expert_ids.reshape(-1), TOP_K, E)
     assert want[1].tolist() == [3, 1, 0, 2]              # slots by expert: 0, 2, 5, 5
+
+
+def check_route_path(tokens, seed):
+    """`route_permute` against `_route_permute_torch` for `tokens` top-4 tokens. Ten experts, so the
+    16 expert lanes are not all used; expert 3 gets no row. `x` has three rows more than tokens and
+    spans two 512-wide column blocks, the second one ragged."""
+    experts, empty_expert = 10, 3
+    gen = torch.Generator().manual_seed(seed)
+    flat_expert = torch.randint(0, experts - 1, (tokens * TOP_K,), generator=gen)
+    flat_expert[flat_expert >= empty_expert] += 1
+    x = torch.randn(tokens + 3, fused.BLOCK + 8, generator=gen).bfloat16()
+    want = fused._route_permute_torch(x, flat_expert, TOP_K, experts)
+    assert want[3][empty_expert + 1] == want[3][empty_expert]
+    assert_routing_equal(fused.route_permute(x, flat_expert, TOP_K, experts), want)
+
+
+@needs_triton_interpreter
+def test_the_one_launch_route_permute_equals_the_torch_ops(monkeypatch):
+    # The path is off unless TND_GPTOSS_ROUTE_ONE_LAUNCH=1; the bound is read at each call.
+    monkeypatch.setattr(fused, "ROUTE_ONE_LAUNCH_SLOTS", fused.ROUTE_ONE_LAUNCH_MAX_SLOTS)
+    for slots in (4, 128, 132, 476, fused.ROUTE_ONE_LAUNCH_MAX_SLOTS):
+        check_route_path(slots // TOP_K, seed=slots)
+
+
+@needs_triton_interpreter
+def test_route_permute_above_the_one_launch_bound_equals_the_torch_ops(monkeypatch):
+    monkeypatch.setattr(fused, "ROUTE_ONE_LAUNCH_SLOTS", fused.ROUTE_ONE_LAUNCH_MAX_SLOTS)
+    check_route_path(fused.ROUTE_ONE_LAUNCH_MAX_SLOTS // TOP_K + 1, seed=23)
+
+
+def test_the_one_launch_path_is_off_unless_its_ab_variable_is_set():
+    assert fused.one_launch_slots({}) == 0
+    assert fused.one_launch_slots({"TND_GPTOSS_ROUTE_ONE_LAUNCH": "0"}) == 0
+    assert fused.one_launch_slots({"TND_GPTOSS_ROUTE_ONE_LAUNCH": "1"}) == fused.ROUTE_ONE_LAUNCH_MAX_SLOTS
+    with pytest.raises(ValueError):
+        fused.one_launch_slots({"TND_GPTOSS_ROUTE_ONE_LAUNCH": "yes"})

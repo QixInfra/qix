@@ -1,4 +1,4 @@
-"""DeepSeek-V4.1's decode window table in one launch ( D2b)
+"""DeepSeek-V4.1's decode window table in one launch ( D2b):
 `window_read_torch` is the chain `V41PagedRunner._attention_decode` ran (store read,
 dequantisation, validity, cat with the new row), bit for bit; the decode road takes
 the kernel on CUDA (`TND_V41_WINDOW_READ_FUSED`) and the chain elsewhere.

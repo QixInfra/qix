@@ -12,7 +12,8 @@
 # fused with the w/u computation). Dropped: the chunk_size 16/32 fallback through
 # `chunk_scaled_dot_kkt_fwd` + `solve_tril` + `chunk_gated_delta_rule_fwd_wy`, the Intel and Ascend
 # branches, and the FLA_TRIL_PRECISION environment override. Modified: `fla_cache_autotune` is
-# replaced by fixed configs from `configs.py`.
+# replaced by fixed configs from `configs.py`. Added (TND, 2026-12-24): `STORE_A`, so the forward
+# pipeline, which reads only w and u, skips the writes of the solved matrix A.
 
 import torch
 import triton
@@ -138,6 +139,7 @@ def recursive_doubling_16x16(
 @triton.heuristics({
     'USE_G': lambda args: args['g'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+    'STORE_A': lambda args: args['A'] is not None,
 })
 @triton.jit(do_not_specialize=['B', 'T'])
 def chunk_gated_delta_rule_fwd_kernel_intra_sub_chunk(
@@ -158,6 +160,7 @@ def chunk_gated_delta_rule_fwd_kernel_intra_sub_chunk(
     BK: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    STORE_A: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
     """Compute each ``2*BC x 2*BC`` diagonal sub-chunk of ``(I + A)^{-1}``.
@@ -187,7 +190,8 @@ def chunk_gated_delta_rule_fwd_kernel_intra_sub_chunk(
 
     k += (bos * H + i_h) * K
     beta += bos * HV + i_hv
-    A += (bos * HV + i_hv) * BT
+    if STORE_A:
+        A += (bos * HV + i_hv) * BT
     if USE_G:
         g += bos * HV + i_hv
     if BT > 2 * BC:
@@ -234,10 +238,11 @@ def chunk_gated_delta_rule_fwd_kernel_intra_sub_chunk(
     else:
         b_Ai00 = forward_substitution_16x16(None, b_Ai00, i_tc0, T, HV, BC) + m_I
 
-    p_A00 = A + o_c0[:, None] * (HV * BT) + (i_i * 2 * BC + o_i)[None, :]
-    p_A01 = A + o_c0[:, None] * (HV * BT) + (i_i * 2 * BC + BC + o_i)[None, :]
-    tl.store(p_A00, b_Ai00.to(A.dtype.element_ty), mask=m_tc0[:, None])
-    tl.store(p_A01, tl.zeros([BC, BC], dtype=A.dtype.element_ty), mask=m_tc0[:, None])
+    if STORE_A:
+        p_A00 = A + o_c0[:, None] * (HV * BT) + (i_i * 2 * BC + o_i)[None, :]
+        p_A01 = A + o_c0[:, None] * (HV * BT) + (i_i * 2 * BC + BC + o_i)[None, :]
+        tl.store(p_A00, b_Ai00.to(A.dtype.element_ty), mask=m_tc0[:, None])
+        tl.store(p_A01, tl.zeros([BC, BC], dtype=A.dtype.element_ty), mask=m_tc0[:, None])
     if BT > 2 * BC:
         p_Ai00 = Ai + o_c0[:, None] * (HV * 2 * BC) + o_i[None, :]
         p_Ai01 = Ai + o_c0[:, None] * (HV * 2 * BC) + (BC + o_i)[None, :]
@@ -264,26 +269,29 @@ def chunk_gated_delta_rule_fwd_kernel_intra_sub_chunk(
             b_Ai11 = forward_substitution_16x16(None, b_Ai11, i_tc1, T, HV, BC) + m_I
         b_Ai10 = -tl.dot(b_Ai11, b_A10, input_precision=SOLVE_TRIL_DOT_PRECISION)
 
-        p_A10 = A + o_c1[:, None] * (HV * BT) + (i_i * 2 * BC + o_i)[None, :]
-        p_A11 = A + o_c1[:, None] * (HV * BT) + (i_i * 2 * BC + BC + o_i)[None, :]
-        tl.store(p_A10, b_Ai10.to(A.dtype.element_ty), mask=m_tc1[:, None])
-        tl.store(p_A11, b_Ai11.to(A.dtype.element_ty), mask=m_tc1[:, None])
+        if STORE_A:
+            p_A10 = A + o_c1[:, None] * (HV * BT) + (i_i * 2 * BC + o_i)[None, :]
+            p_A11 = A + o_c1[:, None] * (HV * BT) + (i_i * 2 * BC + BC + o_i)[None, :]
+            tl.store(p_A10, b_Ai10.to(A.dtype.element_ty), mask=m_tc1[:, None])
+            tl.store(p_A11, b_Ai11.to(A.dtype.element_ty), mask=m_tc1[:, None])
         if BT > 2 * BC:
             p_Ai10 = Ai + o_c1[:, None] * (HV * 2 * BC) + o_i[None, :]
             p_Ai11 = Ai + o_c1[:, None] * (HV * 2 * BC) + (BC + o_i)[None, :]
             tl.store(p_Ai10, b_Ai10, mask=m_tc1[:, None])
             tl.store(p_Ai11, b_Ai11, mask=m_tc1[:, None])
 
-    if BT > 2 * BC and i_i == 0:
-        o_j = tl.arange(0, 2 * BC)
-        o_c = i_tc0 + o_j
-        p_A = A + o_c[:, None] * (HV * BT) + (2 * BC + o_j)[None, :]
-        tl.store(p_A, tl.zeros([2 * BC, 2 * BC], dtype=A.dtype.element_ty), mask=(o_c < T)[:, None])
+    if STORE_A:
+        if BT > 2 * BC and i_i == 0:
+            o_j = tl.arange(0, 2 * BC)
+            o_c = i_tc0 + o_j
+            p_A = A + o_c[:, None] * (HV * BT) + (2 * BC + o_j)[None, :]
+            tl.store(p_A, tl.zeros([2 * BC, 2 * BC], dtype=A.dtype.element_ty), mask=(o_c < T)[:, None])
 
 
 @triton.heuristics({
     'USE_G': lambda args: args['g'] is not None,
     'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
+    'STORE_A': lambda args: args['A'] is not None,
 })
 @triton.jit(do_not_specialize=['B', 'T'])
 def chunk_gated_delta_rule_fwd_kernel_inter_solve(
@@ -308,6 +316,7 @@ def chunk_gated_delta_rule_fwd_kernel_inter_solve(
     BV: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    STORE_A: tl.constexpr,
     USE_GRAPH: tl.constexpr = False,
 ):
     """Merge the bottom-left ``(BT/2) x (BT/2)`` block of ``(I + A)^{-1}`` and compute ``w`` and ``u``.
@@ -338,7 +347,8 @@ def chunk_gated_delta_rule_fwd_kernel_inter_solve(
     k += (bos * H + i_h) * K
     v += (bos * HV + i_hv) * V
     beta += bos * HV + i_hv
-    A += (bos * HV + i_hv) * BT
+    if STORE_A:
+        A += (bos * HV + i_hv) * BT
     Ai += (bos * HV + i_hv) * BC
     w += (bos * HV + i_hv) * K
     u += (bos * HV + i_hv) * V
@@ -423,8 +433,9 @@ def chunk_gated_delta_rule_fwd_kernel_inter_solve(
     b_Ai23 = tl.load(p_Ai23, mask=m_tc23[:, None], other=0.0)
     b_A20 = tl.dot(b_Ai23, b_A20, input_precision=SOLVE_TRIL_DOT_PRECISION)
     b_Ai20 = -tl.dot(b_A20, b_Ai01, input_precision=SOLVE_TRIL_DOT_PRECISION)
-    p_A20 = A + o_c23[:, None] * (HV * BT) + o_i[None, :]
-    tl.store(p_A20, b_Ai20.to(p_A20.dtype.element_ty), mask=m_tc23[:, None])
+    if STORE_A:
+        p_A20 = A + o_c23[:, None] * (HV * BT) + o_i[None, :]
+        tl.store(p_A20, b_Ai20.to(p_A20.dtype.element_ty), mask=m_tc23[:, None])
 
     b_A01 = b_Ai01.to(k.dtype.element_ty)
     b_A23 = b_Ai23.to(k.dtype.element_ty)
@@ -499,7 +510,8 @@ def chunk_gated_delta_rule_fwd_intra(
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
     use_graph: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    store_A: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     r"""
     GDN intra-chunk forward for ``chunk_size == 64``: a two-stage hierarchical solve of
     ``(I + A)^{-1}`` with the w/u computation fused into the inter-block merge.
@@ -521,11 +533,16 @@ def chunk_gated_delta_rule_fwd_intra(
             Precomputed chunk indices. Default: `None`.
         use_graph (bool, Optional):
             Whether `chunk_indices` is a fixed-shape table whose sentinel rows the kernels skip. Default: `False`.
+        store_A (bool, Optional):
+            Write the solved matrix ``A``. The forward pipeline reads only ``w`` and ``u``, so
+            `chunk_gated_delta_rule_fwd` passes `False`: at 8,192 tokens and 32 value heads that
+            skips a 33.5 MB bf16 allocation and its writes a layer. Default: `True` (upstream).
 
     Returns:
         w (torch.Tensor): shape `[B, T, HV, K]`
         u (torch.Tensor): shape `[B, T, HV, V]`
-        A (torch.Tensor): shape `[B, T, HV, BT]`, the solved (I+A)^{-1} matrix
+        A (torch.Tensor): shape `[B, T, HV, BT]`, the solved (I+A)^{-1} matrix; `None` with
+            ``store_A=False``
     """
     if chunk_size != 64:
         raise ValueError(f'only chunk_size=64 is vendored, got {chunk_size}.')
@@ -539,7 +556,7 @@ def chunk_gated_delta_rule_fwd_intra(
     BC = 16
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     NC = BT // (2 * BC)
-    A = torch.empty(B, T, HV, BT, device=k.device, dtype=k.dtype)
+    A = torch.empty(B, T, HV, BT, device=k.device, dtype=k.dtype) if store_A else None
     Ai = torch.empty(B, T, HV, 2 * BC, device=k.device, dtype=torch.float32)
     w = k.new_empty(B, T, HV, K)
     u = torch.empty_like(v)

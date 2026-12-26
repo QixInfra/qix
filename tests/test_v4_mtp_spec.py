@@ -171,7 +171,7 @@ def arenas(m):
 def _assert_entries_close(tc, got, want, msg):
     """An entry lane holds values on the reference's fp8 e4m3 grid: the compressors round
     every finished entry (`V4Compressor._round_entry`) whatever the lane is stored in, since
-    2026-11-22 (develop #1006, 70M plan section 9 W5). The verify step computes an entry from
+    2026-11-22 (#1006). The verify step computes an entry from
     the same inputs as the plain decode step but in a different order, so a value within an
     ulp of a rounding boundary can land one grid step away (seen: -15/8192 against -14/8192).
     Allowed: at most 1 element in 1,000 apart by more than 1e-5, each by at most one e4m3 step

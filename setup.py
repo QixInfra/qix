@@ -364,8 +364,31 @@ class CMakeExtension(Extension):
         super().__init__(name, sources=[])
 
 
+def unsupported_platform(platform: str = sys.platform) -> str | None:
+    """Why the native build cannot work on this OS, or None on Linux.
+
+    PyPI carries Linux wheels only, so pip on macOS or Windows falls back to the
+    sdist. That build compiled for about ten minutes on an M-series Mac and then
+    failed with `no libtnd_paged_core.so` (macOS names it .dylib), and the engine
+    needs an NVIDIA GPU and driver that those machines do not have anyway.
+    """
+    if platform.startswith("linux"):
+        return None
+    return (
+        f"qix (iturai-qix) runs on Linux with an NVIDIA GPU; this machine is '{platform}', "
+        "so pip found no wheel and stopped before compiling the source.\n"
+        "Run qix on a Linux machine with an NVIDIA GPU (Ampere or newer): see "
+        "https://github.com/Iturainfra/qix#install for Docker, the install script, "
+        "the Linux packages and the cloud recipes."
+    )
+
+
 class CMakeBuild(build_ext):
     def run(self) -> None:
+        # Before CMake: an unsupported OS gets one plain sentence, not ten minutes of compiling.
+        why = unsupported_platform()
+        if why:
+            raise SystemExit(why)
         for ext in self.extensions:
             self.build_extension(ext)
 

@@ -695,7 +695,7 @@ bool convoy_env_present();
 // assembler's max_num_seqs-sized buffers. The cap is convoy_bucket_cap: with
 // num_spec_tokens K > 0 a decode row holds K + 1 tokens, so the cap is
 // min((K + 1) x max_num_seqs, max_num_tokens) (DeepSeek-V4 MTP pairs, K = 1,
-// E4 of); without speculation it is max_num_seqs
+// E4 of); without speculation it is max_num_seqs,
 // as before. Configuration only: nothing on the wire changes.
 int32_t convoy_bucket_cap(int32_t max_num_seqs, int32_t max_num_tokens,
                           int32_t num_spec_tokens);

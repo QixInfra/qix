@@ -1,0 +1,4 @@
+root ::= "{" ws pair ("," ws pair)* "}"
+pair ::= "\"" [a-z]+ "\"" ":" value
+value ::= [0-9]+ | "true" | "null"
+ws ::= [ \n]*

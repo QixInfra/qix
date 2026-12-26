@@ -11,7 +11,23 @@ GrammarState::GrammarState(const xgrammar::CompiledGrammar& compiled_grammar)
 GrammarState::GrammarState(const xgrammar::GrammarMatcher& matcher)
     : matcher_(matcher) {}
 
+void GrammarState::constrain_answer_only(const HarmonyAnswerStart& start) {
+    answer_start_ = start;
+    phase_ = Phase::kOutside;
+}
+
 bool GrammarState::advance(int32_t token_id) {
+    if (phase_ != Phase::kActive) {
+        // `<|channel|>` opens a header wherever it stands. Any other channel name (analysis,
+        // commentary) leaves the grammar waiting.
+        if (token_id == answer_start_.channel)
+            phase_ = Phase::kChannelOpened;
+        else if (phase_ == Phase::kChannelOpened)
+            phase_ = token_id == answer_start_.final_channel ? Phase::kFinalHeader : Phase::kOutside;
+        else if (phase_ == Phase::kFinalHeader && token_id == answer_start_.message)
+            phase_ = Phase::kActive; // the next token is the first of the answer
+        return true;
+    }
     // After the stop token the grammar has ended. A request can still produce
     // tokens (ignore_eos, min_tokens); they are ignored, as vLLM ignores them
     // (backend_xgrammar.py accept_tokens: "Tokens after termination are ignored").
@@ -23,7 +39,8 @@ bool GrammarState::fill_next_token_bitmask(uint32_t* mask_ptr, int vocab_size) {
     // XGrammar's FillNextTokenBitmask raises once the stop token is accepted.
     // This runs on the driver thread, so an ended grammar allows every token
     // instead (vLLM applies no mask to a terminated grammar).
-    if (matcher_.IsTerminated()) {
+    // Before the answer of a Harmony reply every token is allowed too.
+    if (phase_ != Phase::kActive || matcher_.IsTerminated()) {
         std::memset(mask_ptr, 0xFF,
                     static_cast<size_t>(xgrammar::GetBitmaskSize(vocab_size)) * sizeof(uint32_t));
         return false;
@@ -91,7 +108,10 @@ std::shared_ptr<GrammarState> GrammarState::from_serialized(
 
 std::unique_ptr<GrammarState> GrammarState::fork() const {
     // GrammarMatcher::Fork() returns a new GrammarMatcher
-    return std::unique_ptr<GrammarState>(new GrammarState(matcher_.Fork()));
+    std::unique_ptr<GrammarState> copy(new GrammarState(matcher_.Fork()));
+    copy->answer_start_ = answer_start_;
+    copy->phase_ = phase_;
+    return copy;
 }
 
 } // namespace tnd

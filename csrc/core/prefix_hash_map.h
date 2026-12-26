@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "absl/container/flat_hash_map.h"
@@ -67,6 +68,14 @@ private:
 // Streaming block hasher using xxHash-128 with chain hashing.
 // Each block's hash incorporates the previous block's hash, creating
 // a hash chain: H(block_n) = xxh128(H(block_{n-1}) || tokens_n)
+// Turns a request's `cache_salt` string (vLLM's request field) into the 16-byte
+// cache key of tnd_request_ctx: XXH3-128 of the salt bytes under a fixed seed,
+// written low word first, each word little-endian. That is the byte order
+// BlockHasher's extra_key_lo / extra_key_hi are read in (csrc/server/request_ctx.h).
+// Equal salts give equal keys on every host. The key is never all zero, because
+// a zero key means "no key" and would hash as an unsalted request.
+void cache_key_from_salt(const char* salt, size_t n, uint8_t out_key[16]);
+
 class BlockHasher {
 public:
     struct HashResult {

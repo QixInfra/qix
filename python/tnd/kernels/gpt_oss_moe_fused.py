@@ -12,12 +12,24 @@ and write their result once.
 Before GEMM1 the forward ran about 9 more torch launches for the routing: a stable `argsort` of the
 expert ids, a floor-divide for the row-to-token map, `scatter_add_` / `cumsum` for the per-expert
 row offsets (via `zeros`, `ones`, `scatter_add_`, `zeros`, `cumsum`, a slice copy), and an
-`index_select` of `x`. `route_permute` replaces them with four Triton launches (below).
+`index_select` of `x`. `route_permute` replaces them with four Triton launches, or with one at decode
+sizes when `TND_GPTOSS_ROUTE_ONE_LAUNCH=1` (below).
 
 WHAT.
 
-* `route_permute` (before GEMM1). A stable counting sort by expert: no radix sort. Four launches,
-  in this order, with no host synchronisation:
+* `route_permute` (before GEMM1). A stable counting sort by expert: no radix sort, no host
+  synchronisation. R = T * top_k is the number of routed slots. The path depends on R and on
+  `ROUTE_ONE_LAUNCH_SLOTS`, which is 0 (four launches always) unless the A/B variable is set.
+
+  R <= `ROUTE_ONE_LAUNCH_SLOTS`: one launch, grid `(R,)`, one program per slot `p`. A program loads
+  all R ids as one `[R_PAD]` tile (`R_PAD` = the next power of two of R). The slot's sorted row is
+  `d = count(id < id_p, or id == id_p and idx < p)`, so two slots of one expert keep their order.
+  The program copies `x[p // top_k]` to `x_sorted[d]` and writes `order[d] = p` and
+  `token_of_row[d] = p // top_k`. Program 0 also writes `offsets[e] = count(id < e)` and
+  `offsets[E] = R`, reading the ids `ROUTE_BLOCK_R` at a time. It does R * R id compares over the
+  grid, which is why the path has a bound.
+
+  R > `ROUTE_ONE_LAUNCH_SLOTS`: four launches, in this order:
   1. count: grid `(cdiv(R, ROUTE_BLOCK_R),)`, R = T * top_k slots. A program histograms its
      `ROUTE_BLOCK_R` slots per expert and writes the row `counts[block, :]`.
   2. scan: grid `(E_PAD / 32,)`. A program owns 32 experts. It loads their whole column of
@@ -33,8 +45,10 @@ WHAT.
      program writes `order[row] = slot` and `token_of_row[row] = slot // top_k`; block 0 also writes
      `offsets`.
   4. gather: grid `(R, cdiv(H, BLOCK))`. `x_sorted[row] = x[token_of_row[row]]`.
-  One launch cannot do it: the scatter needs every block's counts, and a Triton program has no
-  grid-wide barrier. The outputs are the dtype, shape and values of the torch ops they replace
+  The block histograms need more than one launch: the scatter needs every block's counts, and a
+  Triton program has no grid-wide barrier.
+
+  Both paths return the dtype, shape and values of the torch ops they replace
   (`order`, `token_of_row`, `offsets` int64; `x_sorted` in `x`'s dtype). The ids MUST lie in
   `[0, num_experts)`: checking would cost a host synchronisation, and the router guarantees it.
   The design follows the counting-sort idea of qvac-grid's `route_permute_prepare.cuh` (Apache-2.0),
@@ -59,12 +73,20 @@ WHAT.
 
 No host synchronisation and no autotune, so every kernel here captures in a CUDA graph. The two
 epilogue kernels take no argument that depends on the token count, so a new batch size does not
-recompile them. The routing kernels take the slot count R and the block count as runtime
+recompile them. The one-launch routing kernel compiles once per `R_PAD`: its slot count R is in
+`do_not_specialize`. The four routing kernels take the slot count R and the block count as runtime
 arguments; Triton specialises an integer argument only on "divisible by 16" and "equals 1", so a
-new batch size recompiles them at most for those cases.
+new batch size recompiles them at most for those cases. `route_variants` lists every variant of
+both paths and `warm_route_permute` compiles them before the first served step.
 
-Two tile sizes are UNMEASURED (on the list of values to measure): `BLOCK = 512` keeps a 2880-wide
-row at 6 programs (94 % of lanes used), and `ROUTE_BLOCK_R = 128` slots per routing program.
+Four values are UNMEASURED (on the list of values to measure):
+
+* `BLOCK = 512` keeps a 2880-wide row at 6 column blocks (94 % of lanes used);
+* `ROUTE_BLOCK_R = 128` slots per routing program, and per id chunk of the one-launch offsets;
+* the one-launch path itself. It is off unless `TND_GPTOSS_ROUTE_ONE_LAUNCH=1` (`one_launch_slots`),
+  and then covers R up to `ROUTE_ONE_LAUNCH_MAX_SLOTS = 1024`. To measure: one launch against four
+  on sm_90 at R = 120, 512 and 1024;
+* `num_warps = 4` of the one-launch kernel.
 
 The torch ops these replace stay in `GptOssMxFp4Experts.forward` as the path for a CPU without
 Triton; `_route_permute_torch` here holds the same ops, as the reference `route_permute` is compared
@@ -83,14 +105,38 @@ try:
 except Exception:  # noqa: BLE001 -- no Triton wheel (macOS): the torch ops serve
     _HAVE_TRITON = False
 
-__all__ = ["BLOCK", "ROUTE_BLOCK_R", "bias_clamped_swiglu", "bias_scale_gather", "fused_ok",
-           "route_permute"]
+__all__ = ["BLOCK", "ROUTE_BLOCK_R", "ROUTE_ONE_LAUNCH_MAX_SLOTS", "ROUTE_ONE_LAUNCH_SLOTS",
+           "bias_clamped_swiglu", "bias_scale_gather", "fused_ok", "one_launch_slots",
+           "route_permute", "route_variants", "warm_route_permute"]
 
-#: Columns per program, the epilogue kernels and the `x` gather. UNMEASURED (see the module
+#: Columns per tile: the epilogue kernels and both copies of `x`. UNMEASURED (see the module
 #: docstring).
 BLOCK = 512
-#: Slots per program in the routing count and scatter kernels. UNMEASURED.
+#: Slots per program in the routing count and scatter kernels, and per id chunk in the one-launch
+#: kernel's offsets. UNMEASURED.
 ROUTE_BLOCK_R = 128
+#: The largest slot count R the one-launch kernel is built for (256 decode rows at top-4).
+ROUTE_ONE_LAUNCH_MAX_SLOTS = 1024
+
+
+def one_launch_slots(env=None) -> int:
+    """The largest slot count R that `route_permute` sorts in one launch; above it, four launches.
+
+    `TND_GPTOSS_ROUTE_ONE_LAUNCH=1` gives `ROUTE_ONE_LAUNCH_MAX_SLOTS`, for an A/B. Unset or `0`
+    gives 0: four launches at every size, the path every served run so far used. The one-launch
+    kernel is UNMEASURED and has never run on a GPU, so it is not the rule yet. The measurement
+    that decides it: `benchmarks/bench_gptoss_moe_kernels.py --levels block` with and without the
+    variable on sm_90, at 30, 128 and 256 tokens a step."""
+    raw = (os.environ if env is None else env).get("TND_GPTOSS_ROUTE_ONE_LAUNCH", "")
+    if raw in ("", "0"):
+        return 0
+    if raw == "1":
+        return ROUTE_ONE_LAUNCH_MAX_SLOTS
+    raise ValueError(f"TND_GPTOSS_ROUTE_ONE_LAUNCH={raw!r}: must be 0 or 1 (or unset)")
+
+
+#: Read once at import, so the kernels the warm-up compiles are the ones the served steps launch.
+ROUTE_ONE_LAUNCH_SLOTS = one_launch_slots()
 #: Experts per program in the routing scan kernel.
 _SCAN_EXPERTS = 32
 _INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
@@ -146,6 +192,40 @@ if _HAVE_TRITON:
                  + tl.load(bias_ptr + e * bias_stride + cols, mask=m, other=0.0).to(tl.float32))
             acc += v * w
         tl.store(out_ptr + t * out_stride + cols, acc.to(out_ptr.dtype.element_ty), mask=m)
+
+    @triton.jit(do_not_specialize=["R"])
+    def _route_one_launch_kernel(x_ptr, x_stride, ids_ptr, out_ptr, out_stride, order_ptr,
+                                 token_ptr, offsets_ptr, R, H, E, top_k, R_PAD: tl.constexpr,
+                                 E_PAD: tl.constexpr, ID_BLOCK: tl.constexpr,
+                                 COL_BLOCKS: tl.constexpr, BLOCK: tl.constexpr):
+        """The whole sort for R <= `ROUTE_ONE_LAUNCH_SLOTS`: program `p` places slot `p`, and
+        program 0 also writes `offsets`."""
+        p = tl.program_id(0)
+        idx = tl.arange(0, R_PAD)
+        valid = idx < R
+        ids = tl.load(ids_ptr + idx, mask=valid, other=0).to(tl.int32)
+        own = tl.load(ids_ptr + p).to(tl.int32)
+        # The slots of a smaller expert, and the earlier slots of the same one (the stable order).
+        before = valid & ((ids < own) | ((ids == own) & (idx < p)))
+        d = tl.sum(before.to(tl.int32), axis=0).to(tl.int64)
+        token = (p // top_k).to(tl.int64)
+        tl.store(order_ptr + d, p.to(tl.int64))
+        tl.store(token_ptr + d, token)
+        for c in tl.static_range(COL_BLOCKS):
+            cols = c * BLOCK + tl.arange(0, BLOCK)
+            m = cols < H
+            tl.store(out_ptr + d * out_stride + cols,
+                     tl.load(x_ptr + token * x_stride + cols, mask=m), mask=m)
+        if p == 0:
+            lanes = tl.arange(0, E_PAD)
+            below = tl.zeros([E_PAD], dtype=tl.int32)
+            for c in tl.static_range(R_PAD // ID_BLOCK):
+                offs = c * ID_BLOCK + tl.arange(0, ID_BLOCK)
+                # A slot past R reads E_PAD, which is below no expert lane.
+                chunk = tl.load(ids_ptr + offs, mask=offs < R, other=E_PAD).to(tl.int32)
+                below += tl.sum((lanes[:, None] > chunk[None, :]).to(tl.int32), axis=1)
+            tl.store(offsets_ptr + lanes, below.to(tl.int64), mask=lanes < E)
+            tl.store(offsets_ptr + E, tl.full((), 0, tl.int64) + R)
 
     @triton.jit
     def _route_count_kernel(ids_ptr, counts_ptr, R, E_PAD: tl.constexpr, BLOCK_R: tl.constexpr):
@@ -308,7 +388,8 @@ def _route_permute_torch(x: torch.Tensor, flat_expert: torch.Tensor, top_k: int,
 def _route_permute_triton(x: torch.Tensor, flat_expert: torch.Tensor, top_k: int,
                           num_experts: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor,
                                                      torch.Tensor]:
-    """The four launches of the module docstring. `x [T, H]` has unit column stride."""
+    """The kernels of the module docstring: one launch up to `ROUTE_ONE_LAUNCH_SLOTS` slots, four
+    above. `x [T, H]` has unit column stride."""
     rows = flat_expert.numel()
     hidden = x.shape[1]
     dev = x.device
@@ -320,9 +401,17 @@ def _route_permute_triton(x: torch.Tensor, flat_expert: torch.Tensor, top_k: int
         offsets.zero_()
         return x_sorted, order, token_of_row, offsets
     e_pad = triton.next_power_of_2(num_experts)
+    ids = flat_expert.contiguous()
+    if rows <= ROUTE_ONE_LAUNCH_SLOTS:
+        r_pad = triton.next_power_of_2(rows)
+        _route_one_launch_kernel[(rows,)](
+            x, x.stride(0), ids, x_sorted, x_sorted.stride(0), order, token_of_row, offsets, rows,
+            hidden, num_experts, top_k, R_PAD=r_pad, E_PAD=e_pad,
+            ID_BLOCK=min(r_pad, ROUTE_BLOCK_R), COL_BLOCKS=triton.cdiv(hidden, BLOCK),
+            BLOCK=BLOCK, num_warps=4)
+        return x_sorted, order, token_of_row, offsets
     num_blocks = triton.cdiv(rows, ROUTE_BLOCK_R)
     scan_experts = min(e_pad, _SCAN_EXPERTS)
-    ids = flat_expert.contiguous()
     counts = torch.empty(num_blocks, e_pad, dtype=torch.int32, device=dev)
     totals = torch.empty(e_pad, dtype=torch.int32, device=dev)
     _route_count_kernel[(num_blocks,)](ids, counts, rows, E_PAD=e_pad, BLOCK_R=ROUTE_BLOCK_R,
@@ -358,9 +447,10 @@ def route_permute(x: torch.Tensor, flat_expert: torch.Tensor, top_k: int,
     `torch.div(order, top_k, rounding_mode="floor")`, the `scatter_add_` / `cumsum` offsets and
     `x.index_select(0, token_of_row)` give (:func:`_route_permute_torch`).
 
-    On CUDA (or under `TRITON_INTERPRET=1`, :func:`fused_ok`) it is four Triton launches and no
-    host synchronisation; otherwise those torch ops. The ids MUST lie in `[0, num_experts)`; the
-    Triton path does not check it, because that would cost a host synchronisation.
+    On CUDA (or under `TRITON_INTERPRET=1`, :func:`fused_ok`) it is Triton kernels and no host
+    synchronisation: one launch for R <= `ROUTE_ONE_LAUNCH_SLOTS`, four above. Otherwise those
+    torch ops. The ids MUST lie in `[0, num_experts)`; the Triton path does not check it, because
+    that would cost a host synchronisation.
     """
     if x.dim() != 2:
         raise ValueError(f"x: expected [T, H], got {tuple(x.shape)}")
@@ -378,3 +468,41 @@ def route_permute(x: torch.Tensor, flat_expert: torch.Tensor, top_k: int,
     if x.stride(1) != 1:
         x = x.contiguous()
     return _route_permute_triton(x, flat_expert, top_k, num_experts)
+
+
+def route_variants(max_tokens: int, top_k: int) -> dict:
+    """``{key: tokens}``: every compile variant of the routing kernels that :func:`route_permute`
+    can reach over 1 .. ``max_tokens`` tokens, each with the smallest token count that reaches it.
+    R = tokens * top_k is the slot count.
+
+    * R <= `ROUTE_ONE_LAUNCH_SLOTS`: ``("one", R_PAD)``. `R_PAD` is the one-launch kernel's only
+      constexpr that depends on R, and Triton does not specialise its R argument.
+    * above: ``("four", NB_PAD, R16, B16, B1)``. `NB_PAD` is the scan kernel's constexpr. The other
+      three are what Triton specialises the integer arguments on: R divisible by 16, the block
+      count divisible by 16, and the block count equal to 1."""
+    out: dict = {}
+    for tokens in range(1, int(max_tokens) + 1):
+        rows = tokens * top_k
+        # integer arithmetic only: a CPU without Triton lists the same variants
+        if rows <= ROUTE_ONE_LAUNCH_SLOTS:
+            key = ("one", 1 << (rows - 1).bit_length())
+        else:
+            num_blocks = -(-rows // ROUTE_BLOCK_R)
+            key = ("four", 1 << (num_blocks - 1).bit_length(), rows % 16 == 0,
+                   num_blocks % 16 == 0, num_blocks == 1)
+        out.setdefault(key, tokens)
+    return out
+
+
+def warm_route_permute(device, *, max_tokens: int, top_k: int, num_experts: int, hidden: int,
+                       dtype: torch.dtype) -> int:
+    """Run :func:`route_permute` once per :func:`route_variants` entry, so Triton compiles before
+    the first served step. Returns the number of variants run. The largest allocation is the sorted
+    activations, rows x hidden of `dtype` (rows = tokens x top_k, at most `max_tokens * top_k`);
+    each call's tensors are freed before the next."""
+    variants = route_variants(max_tokens, top_k)
+    for tokens in variants.values():
+        x = torch.zeros(tokens, hidden, dtype=dtype, device=device)
+        ids = torch.zeros(tokens * top_k, dtype=torch.int64, device=device)
+        route_permute(x, ids, top_k, num_experts)
+    return len(variants)

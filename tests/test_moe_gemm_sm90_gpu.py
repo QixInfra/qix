@@ -38,9 +38,15 @@ def _check(got, want):
 
 @pytest.mark.parametrize("E,N,K", SHAPES)
 @pytest.mark.parametrize("rows", [[1, 0, 0, 0, 0, 0, 0, 0], [3, 0, 1, 7, 0, 2, 5, 1], [512] * 8])
-def test_equals_the_dequant_oracle(E, N, K, rows):
+@pytest.mark.parametrize("layout", moe_gemm.SM90_WEIGHT_LAYOUTS)
+def test_equals_the_dequant_oracle(E, N, K, rows, layout, monkeypatch):
+    # "stored": the weights keep 2880 and TMA reads zeros up to the kernel's 2944. "tile": the
+    # weights are zero-padded to 2944 in memory. Both must equal the oracle.
+    monkeypatch.setenv("TND_MOE_SM90_WEIGHT_LAYOUT", layout)
     x, w, s, offsets = _case(E, N, K, rows)
-    wp, folded = moe_gemm.prepare_mxfp4_for_sm90(w, s)   # N and K 2880 pad to 2944
+    wp, folded = moe_gemm.prepare_mxfp4_for_sm90(w, s)
+    w_rows, w_k, _, _ = moe_gemm.sm90_stored_shape(N, K)
+    assert tuple(wp.shape[1:]) == (w_rows, w_k // 2)
     got = moe_gemm.grouped_gemm_w4a16_sm90(x, wp, folded, offsets, N)
     assert got.shape == (x.shape[0], N)
     _check(got, moe_gemm.reference_grouped_mxfp4(x, w, s, offsets))

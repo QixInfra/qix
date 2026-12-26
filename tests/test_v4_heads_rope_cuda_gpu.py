@@ -4,7 +4,7 @@
 `_heads_rope_fp8_dg_kernel` (and of its tiled form) at every row count a decode step, a chunk or a
 prompt takes, eager and inside a CUDA graph, with int32 and int64 positions, rows read from and
 written into wider buffers, a wide dynamic range and exact zeros (the rotation's two pair forms round
-a signed zero differently; §3.1). V4-Flash shapes: 64 heads x 512
+a signed zero differently; §3.1). V4-Flash shapes: 64 heads x 512,
 RoPE on the last 64. Skips without CUDA, Triton or a build that registers the ops.
 """
 from __future__ import annotations

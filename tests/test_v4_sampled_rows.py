@@ -1,6 +1,6 @@
 """DeepSeek-V4's forward returns only the rows the sampler reads (CPU).
 
-, change 2. `V4ForCausalLM._forward_paged` used to allocate a
+change 2. `V4ForCausalLM._forward_paged` used to allocate a
 ``[T, vocab]`` logits buffer for a step of ``T`` rows and write one row per sequence into it:
 3.97 GiB at a 16,512-row step on V4-Flash, all of it in the prompt-step transient the KV pool
 gives up. With ``sampled_rows_only`` (set by the model runner) it returns ``[n_seqs, vocab]``,

@@ -135,12 +135,11 @@ TEST(ForcedToolChoice, OnlyAHarmonyModelRefusesAForcedChoiceUpFront) {
   }
 }
 
-// Review of PR #1090: a client's response_format on a Harmony model is refused
-// up front; the same request is served on a Hermes model, and a Harmony request
-// with no constraint is not refused.
-TEST(ForcedToolChoice, AHarmonyModelRefusesAResponseFormat) {
+// A client's response_format is accepted on a Harmony model: its grammar starts at the final
+// channel (test_server_structured_output.cpp, AHarmonyReplyIsConstrainedFromItsFinalChannel).
+TEST(ForcedToolChoice, AHarmonyModelAcceptsAResponseFormat) {
   const auto rf = request(",\"response_format\":{\"type\":\"json_object\"}");
-  EXPECT_THROW(check_structured_output_request(rf, ToolFormat::kHarmony), std::invalid_argument);
+  EXPECT_NO_THROW(check_structured_output_request(rf, ToolFormat::kHarmony));
   EXPECT_NO_THROW(check_structured_output_request(rf, ToolFormat::kHermes));
   EXPECT_NO_THROW(check_structured_output_request(request(""), ToolFormat::kHarmony));
 }

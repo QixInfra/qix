@@ -1061,7 +1061,7 @@ def mx4_act_fused_on() -> bool:
     """`TND_V4_MX4_ACT_FUSED`: the mx4 route's SwiGLU epilogue writes the w2 GEMM's
     MXFP4 activation operands itself (`_mx4_gather_swiglu_quant_kernel`), so
     `mx4_rows` is not launched for `h` -- one launch less per MoE layer (fusion 1/5,
-    ). ``0`` keeps the unfused pair
+    ). ``0`` keeps the unfused pair,
     which is the reference the tests compare against. Default OFF until a bench
     session measures the delta on the gate metric."""
     return os.environ.get("TND_V4_MX4_ACT_FUSED", "0") == "1"
@@ -1513,7 +1513,7 @@ def norm_rope_write(x: torch.Tensor, weight: torch.Tensor, eps: float, freqs_cis
 def norm_rope_write_v41(x: torch.Tensor, weight: torch.Tensor, eps: float, freqs_cis: torch.Tensor,
                         positions: torch.Tensor, store, layer: int, slots: torch.Tensor,
                         rd: int) -> torch.Tensor:
-    """DeepSeek-V4.1's kv path in one launch ( row 2)
+    """DeepSeek-V4.1's kv path in one launch ( row 2):
     `V41RMSNorm` + `_rope_tail` + `fp8_round_trip(kv, 32)` + `V41WindowStore.write`.
     ``x`` ``[T, HD]`` bf16 (any row stride), ``positions`` ``[T]`` on the device,
     ``slots`` ``[T]`` (-1 = the trash slot). Writes ``store.vals[layer]`` /

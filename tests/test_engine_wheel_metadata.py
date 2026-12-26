@@ -70,7 +70,7 @@ def test_dependencies_follow_the_build(setup_module):
     assert not any("<" in d for d in host)
     assert [d for d in cuda if "<" in d] == ["flashinfer-python>=0.6.13,<0.6.18"]
     # A CUDA 12 torch brings Triton 3.4.0, whose ptxas 12.8 rejects the B300
-    #, so that wheel requires the 12.9 assembler. No other build does.
+    # so that wheel requires the 12.9 assembler. No other build does.
     assert "nvidia-cuda-nvcc-cu12==12.9.*" in cuda
     assert not any(d.startswith("nvidia-cuda-nvcc") for d in host)
     cu13 = setup_module.dependencies(cuda=True, torch=("2.11.0", "13.0"))

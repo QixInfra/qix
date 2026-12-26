@@ -21,7 +21,7 @@ Both paths now call `freeze_after_warm` and collect between steps through
 WHAT.
   * `freeze_after_warm` runs ``gc.collect()`` then ``gc.freeze()`` once, after
     the served-step warm and before the driver thread starts. Then it turns
-    automatic collection off (``gc.disable``, plan H2): after the
+    automatic collection off (``gc.disable()``, plan H2): after the
     freeze an allocation on the driver thread could still start a collection
     inside a served step. ``TND_DISABLE_GC_FREEZE=1`` skips both, the same
     switch the library path reads (for an A/B only).

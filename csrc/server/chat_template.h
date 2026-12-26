@@ -17,6 +17,10 @@ class chat_template;
 }
 
 namespace tnd {
+namespace tokenize {
+class Tokenizer;
+}
+
 namespace server {
 
 // A chat request the renderer refuses: a message kind it does not render, or a
@@ -90,8 +94,12 @@ public:
     static ChatTemplate deepseek_v4();
 
     // Empty `source` => newline-join fallback (no minja). bos/eos optional.
+    // `tool_use_source` is a checkpoint's second template, for a request with
+    // tools; empty: `source` renders every request. Without `source` it is
+    // ignored.
     explicit ChatTemplate(std::string source, std::string bos_token = "",
-                          std::string eos_token = "");
+                          std::string eos_token = "",
+                          std::string tool_use_source = "");
     ~ChatTemplate();
 
     // Non-copyable (holds a unique_ptr); movable.
@@ -112,6 +120,8 @@ public:
     // text for any model lives in this server.
     // With null `tools` and no message carrying a tool field this is the
     // two-argument form exactly: same inputs to minja, same options.
+    // A non-empty `tools` picks the checkpoint's "tool_use" template when it
+    // has one, as Hugging Face does; tool messages alone do not.
     // On the tool path minja's own generic tool prompt (its "polyfills" for a
     // template without tool support) is off. kDeepseekV4 does not take this
     // path: render() reads the whole request.
@@ -122,15 +132,19 @@ public:
                       bool add_generation_prompt,
                       const nlohmann::ordered_json& extra_context = nullptr) const;
 
-    // The Jinja source, "" for the fallback and for kDeepseekV4.
+    // The Jinja source that renders a request with tools: the "tool_use"
+    // template, else the only one; "" for the fallback and for kDeepseekV4.
     // detect_tool_format reads it.
-    const std::string& source() const { return source_; }
+    const std::string& tool_source() const {
+        return tool_use_tmpl_ ? tool_use_source_ : source_;
+    }
 
     // The chat route's entry: the whole request, so a format can read the full
     // message objects and the request's thinking controls. kJinja and
     // kNewlineJoin return apply(req.messages, tools, true), where `tools` is
     // req.tools when req.tools_active() and null otherwise. Throws
-    // ChatRequestError for a request the format refuses.
+    // ChatRequestError for a request the format refuses, and for one the
+    // checkpoint's template cannot render.
     // kJinja: the request's `chat_template_kwargs` object reaches the
     // template as extra variables, as vLLM passes it to apply_chat_template
     // (Qwen3's `enable_thinking`). A key the server sets itself (messages,
@@ -150,11 +164,13 @@ public:
 private:
     ChatTemplate() = default;
     std::string source_;
+    std::string tool_use_source_;
     Format format_ = Format::kNewlineJoin;
     bool empty_ = true;
     // Jinja replies carry a `<think>` block to split off (set_reasoning_split).
     bool think_split_ = false;
     std::unique_ptr<minja::chat_template> tmpl_;
+    std::unique_ptr<minja::chat_template> tool_use_tmpl_;
 };
 
 // Pick the format for a checkpoint: a non-empty Jinja source wins; else V4 when
@@ -164,6 +180,13 @@ ChatTemplate::Format select_chat_format(
     const std::string& jinja_source,
     const std::function<bool(const std::string&)>& has_added_token,
     std::string* why);
+
+// The chat renderer of a loaded checkpoint: the format select_chat_format
+// picks, with the model's own BOS and EOS text for a Jinja template. The
+// server builds its renderer here and nowhere else. Both texts come from
+// tokenizer_config.json; when the template writes bos_token and that file
+// names none, *why says so and the prompt has no BOS.
+ChatTemplate chat_template_for(const tnd::tokenize::Tokenizer& tok, std::string* why);
 
 }  // namespace server
 }  // namespace tnd

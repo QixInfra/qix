@@ -45,6 +45,31 @@ def test_greedy_reads_each_rows_own_mask(dtype):
     assert nt.tolist() == [5, 70]
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("vocab", [50257, 201088])
+def test_greedy_equals_argmax_and_takes_the_lowest_id_on_a_tie(dtype, vocab):
+    """An odd vocabulary starts every row at another offset inside a 16-byte load."""
+    if not cops.available("fused_greedy_sample"):
+        pytest.skip("fused_greedy_sample not built")
+    rows = 30
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    # 64 levels over the vocabulary: every row's maximum is a tie of many tokens
+    logits = torch.randint(-32, 32, (rows, vocab), generator=gen, device="cuda").to(dtype)
+    allowed = torch.rand(rows, (vocab + 31) // 32 * 32, generator=gen, device="cuda") < 0.3
+    bit = torch.ones(32, dtype=torch.int64, device="cuda") << torch.arange(32, device="cuda")
+    words = (allowed.view(rows, -1, 32) * bit).sum(-1)
+    mask = torch.where(words >= 2 ** 31, words - 2 ** 32, words).to(torch.int32)
+    seen = logits.float().masked_fill(~allowed[:, :vocab], float("-inf"))
+    top = seen.max(dim=1, keepdim=True).values
+    want = (seen == top).int().argmax(dim=1)          # the first index of the maximum
+    eos = want[:1].to(torch.int32)
+    nt = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    fi = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    cops.fused_greedy_sample(logits, mask, eos, nt, fi)
+    assert nt.tolist() == want.tolist()
+    assert fi.tolist() == (want == want[0]).int().tolist()
+
+
 def test_the_penalty_masks_each_row_by_its_own_mask_and_the_padding():
     if not cops.available("apply_grammar_penalty"):
         pytest.skip("apply_grammar_penalty not built")

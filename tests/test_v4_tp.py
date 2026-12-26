@@ -293,7 +293,7 @@ def tiny_kwargs():
 def tiny_shard(world: int, rank: int, index_heads: bool = False, dpa: bool = False) -> V4TpShard:
     """``index_heads``: the head layout of the indexer (P4, the A/B); the
     default is the rows layout (P1 of plan-2026-10-26), the indexer whole.
-    ``dpa``: data-parallel attention (A1 of)
+    ``dpa``: data-parallel attention (A1 of),
     the attention whole on every rank."""
     return V4TpShard(
         world=world, rank=rank, hidden_size=D, head_dim=HD, o_lora_rank=8,

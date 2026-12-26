@@ -84,6 +84,34 @@ class HybridKvSizing(unittest.TestCase):
         with mock.patch.dict(os.environ, dict(env, TND_DENSE_FP8_RESIDENT="1"), clear=True):
             self.assertEqual(_weight_bytes_per_gpu([header], 1), 1000 + 4 + 3000 + 4 + 100)
 
+    def test_dense_fp8_layers_kept_on_deepgemm_are_counted_once(self):
+        """With the FP8 dense route on, the attention and linear-attention projections stay
+        e4m3 (1 B); the shared expert is still dequantized (2 B)."""
+        from unittest import mock
+        from tnd import serve
+        base = "model.language_model.layers.0."
+        kept = ("linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.out_proj",
+                "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj")
+        header = {}
+        for i, tail in enumerate(kept + ("mlp.shared_expert.down_proj",)):
+            name = f"{base}{tail}.weight"
+            header[name] = {"dtype": "F8_E4M3", "shape": [1000],
+                            "data_offsets": [i * 1004, i * 1004 + 1000]}
+            header[name + "_scale_inv"] = _tensor(4, i * 1004 + 1000)
+        args = types.SimpleNamespace(expert_parallel_size=1, tensor_parallel_size=1)
+        text = types.SimpleNamespace(model_type="qwen3_5_moe_text", linear_num_value_heads=8)
+        layout = types.SimpleNamespace(ranks=1)
+        rule = "tnd.models.qwen3_x_moe.dense_fp8_decision"
+        with mock.patch.object(serve, "_serve_layout_of", return_value=layout), \
+                mock.patch.dict(os.environ, {"TND_DENSE_FP8_RESIDENT": ""}):
+            with mock.patch(rule, return_value=(True, "on")):
+                names = serve._dense_fp8_kept_names(args, text, text)
+                self.assertEqual(_weight_bytes_per_gpu([header], 1, dense_fp8_kept=names),
+                                 7 * 1000 + 2000 + 8 * 4)
+            with mock.patch(rule, return_value=(False, "no DeepGEMM")):
+                self.assertIsNone(serve._dense_fp8_kept_names(args, text, text))
+            self.assertEqual(_weight_bytes_per_gpu([header], 1), 16000 + 8 * 4)
+
     def test_a_checkpoint_on_disk_is_counted_at_the_bytes_the_loader_keeps(self):
         header = {"model.language_model.lm.w": _tensor(5000, 0),
                   "model.visual.proj.w": _tensor(700, 5000)}

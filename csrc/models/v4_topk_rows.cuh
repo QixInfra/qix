@@ -1,6 +1,6 @@
 // Shared device code of the V4 indexer top-k ops: the order key, the coarse histogram, the tie
 // handling, one block's selection of a row, and the entry-order write.
-// plan: (the one-block-per-row prompt op
+// plan: (the one-block-per-row prompt op,
 // csrc/models/v4_prompt_topk.cu) and (the cluster
 // decode op, csrc/models/v4_decode_topk.cu).
 //

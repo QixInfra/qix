@@ -191,3 +191,56 @@ def test_the_graph_prompt_plan_from_host_reads_nothing_back_from_the_device(monk
     with pytest.raises(ValueError):
         host.prepare(bt, sl, qo, seq_lens_cpu=np.asarray([40], dtype=np.int32),
                      qo_indptr_cpu=np.asarray([0, 8], dtype=np.int32))
+
+
+def test_host_decode_plans_drain_once_then_wait_on_the_event(monkeypatch):
+    """`FlashInferDecodeRunner._plan_from_host` writes pinned buffers that queued copies still
+    read. The first host plan drains the stream; the next waits on the event of the one before.
+    A plan that raises leaves no event, so the one after it drains again."""
+    log: list = []
+
+    class Event:
+        def record(self):
+            log.append("record")
+
+        def synchronize(self):
+            log.append("wait")
+
+    class Stream:
+        def synchronize(self):
+            log.append("drain")
+
+    class Wrapper:
+        fail = False
+
+        def plan(self, *args, **kw):
+            log.append("plan")
+            if self.fail:
+                raise RuntimeError("plan failed partway")
+
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: Stream())
+    r = fa.FlashInferDecodeRunner.__new__(fa.FlashInferDecodeRunner)
+    r.max_num_seqs, r.page_size = 4, 16
+    r.num_qo_heads, r.num_kv_heads, r.head_dim = 8, 2, 64
+    r.dtype = r._kv_dtype = torch.bfloat16
+    r._plan_extra, r._wrapper, r._host_plan_done = {}, Wrapper(), None
+    r._indptr_host = torch.zeros(5, dtype=torch.int32)
+    r._last_page_len_host = torch.zeros(4, dtype=torch.int32)
+    r._indices_buf = torch.zeros(32, dtype=torch.int32)
+
+    def plan():
+        del log[:]
+        r._plan_from_host(torch.arange(5, dtype=torch.int32), np.array([40, 20]), 2, 1.0)
+        return list(log)
+
+    assert plan() == ["drain", "plan", "record"]
+    assert r._indptr_host.tolist() == [0, 3, 5, 5, 5]
+    assert r._last_page_len_host.tolist() == [8, 4, 0, 0]
+    assert plan() == ["wait", "plan", "record"]
+    r._wrapper.fail = True
+    with pytest.raises(RuntimeError):
+        plan()
+    assert r._host_plan_done is None
+    r._wrapper.fail = False
+    assert plan() == ["drain", "plan", "record"]

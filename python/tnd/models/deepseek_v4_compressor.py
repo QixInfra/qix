@@ -283,7 +283,7 @@ class V4Indexer(nn.Module):
 
         ``hw_raw`` ``[B, 1, H]`` bf16, ``weights_proj(x)`` unscaled (not with ``mx4``): returns
         ``(query, head weights)``, the head weights ``[B, 1, H]`` fp32 equal to
-        ``head_weights(x).float``. On the CUDA query (`index_query_cuda`
+        ``head_weights(x).float()``. On the CUDA query (`index_query_cuda`
         decode-fusions row 2) the scale and the cast ride in the query's launch, two launches
         fewer per CSA layer; elsewhere they are computed here as before. ``hw_event``: the event
         that says ``hw_raw`` exists (it may come from another stream); waited after ``wq_b``."""

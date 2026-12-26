@@ -1217,8 +1217,7 @@ def chunk_graph_shape() -> tuple[int, tuple[int, ...]]:
 
 
 def select_graphs_on() -> bool:
-    """Captured SELECTING decode steps (`_SelectGraphs`,
-    docs/plans/2026-09-28-deepseek-v4-flash-70m-tpm-b200-b300.md Step 1).
+    """Captured SELECTING decode steps (`_SelectGraphs`).
     DEFAULT ON since 2026-10-13: decode per token at 8k-60k context 113-121 ms
     -> 17.3 ms on a B300, c64 wall 206.9 -> 138.6 s; every benchmark
     contract already set it. `TND_V4_SELECT_GRAPHS=0` runs those steps eagerly."""
@@ -1512,7 +1511,7 @@ def _pad_rows(model, pad):
     (`V4ForCausalLM._ep_mtp_moe`). It pads to ``W_mtp = _decode_pad(pad)``, as the
     MTP convoy step pads it (`_lockstep_mtp_step`), so a verify graph captured at
     ``pad = 2 Bb`` holds the same two widths an eager verify forward at
-    ``T_group = 2 Bb`` uses (E4 of). Without an
+    ``T_group = 2 Bb`` uses (E4 of the EP plan). Without an
     exchanging MTP FFN (MTP off, one GPU) nothing changes."""
     moes = list(model._ep_moes()) if pad is not None else []
     mtp_of = getattr(model, "_ep_mtp_moe", None)
@@ -2389,7 +2388,7 @@ class V4ForCausalLM(nn.Module):
         forward with one MTP pass. Pad mode is the model's own predicate,
         `mtp_skips_load_decode_graphs` (serve.py turns the assembler's pad mode on by it;
         under EP its inputs are agreed at load, `GenerationModelRunner._agree_ep_start`). Since
-        the last E3b piece of the predicate holds under
+        the last E3b piece of the EP plan the predicate holds under
         expert parallelism with peers, so this is True there. False with MTP on only
         with a TP group (refused by serve) or at EP world 1 (no convoy step runs there):
         `_forward_paged_lockstep` and `ep_exchange_plan` then refuse, as before E3b."""
@@ -2895,7 +2894,7 @@ class V4ForCausalLM(nn.Module):
                            qsl, n_seqs, dev, dtype, max_seq_len: int = 0,
                            compact: bool = False, spec_slots=None, pairs=(), nv: int = 0,
                            full: bool = False):
-        """THE MTP CONVOY STEP (E3b of): ONE forward per
+        """THE MTP CONVOY STEP (E3b of the EP plan): ONE forward per
         rank, chosen by the kinds of this rank's real rows, never by their token count.
         Reached from `_forward_paged_lockstep` only with pad mode on (`_mtp_convoy_on`),
         after its checks; ``T == plan.tokens`` there.
@@ -4008,7 +4007,7 @@ class V4ForCausalLM(nn.Module):
         elif self._bt_like is None:
             why = "no forward with a block table has run yet"
         elif self.spec_active and self._ep_moes():
-            # E3b of, §2.4 row 33: under EP every
+            # Under EP every
             # prompt-bearing MTP step is one eager ragged forward (`_lockstep_mtp_step`), so
             # no prefill or chunk graph would replay, and each recording would hold the MTP
             # FFN's exchange at the recording's own width, not at W_mtp.
@@ -4140,7 +4139,7 @@ class V4ForCausalLM(nn.Module):
         A family the load-time captures already registered (``host`` passed to
         `capture_select_graphs` / `capture_prefill_graphs`, `graph_family.capture_at_load`)
         is not registered twice. Under EP with MTP the verify families register too
-        (E4 of), unpriced; serving replays them by the EP
+        (E4 of the EP plan), unpriced; serving replays them by the EP
         replay rule, not by a plan."""
         g = self._select_graphs
         if g is not None and g._graphs and not g.lanes:
@@ -4152,7 +4151,7 @@ class V4ForCausalLM(nn.Module):
         # It fails closed on its own: a raise here leaves the verify steps on the
         # smallest-bucket rule and the planner still starts for the families above
         # (2026-11-22: one raise here turned the planner off for every family).
-        # Under EP (E4 of) the keys were captured on every
+        # Under EP (E4 of the EP plan) the keys were captured on every
         # rank in one agreed order and a key lost on any rank was dropped on all
         # (`_VerifyGraphs.capture_agreed`), so every rank registers the same families.
         # They are bookkeeping there: rank 0's convoy plan has no verify part
@@ -4181,7 +4180,7 @@ class V4ForCausalLM(nn.Module):
 
         * One GPU: a 1-token row past `graph_ctx_limit` (none in pad mode) would capture
           its selecting key on first use.
-        * Expert parallelism with peers (E3b of): every
+        * Expert parallelism with peers (E3b of the EP plan): every
           decode row is a pair, so every round with a real row is an MTP convoy step
           (`_lockstep_mtp_step`). No selecting key is captured on first use there either:
           `_decode_rows` replays one under EP only with MTP off (`_ep_replay_ok`), and a
@@ -4388,7 +4387,7 @@ class V4ForCausalLM(nn.Module):
 
     def _verify_capture_refusal(self) -> str | None:
         """Why the MTP verify graphs cannot be captured at load, or None. Expert
-        parallelism is no reason since E4 of the keys are
+        parallelism is no reason since E4 of the EP plan: the keys are
         captured on every rank in one agreed order, with the MTP exchange inside
         (`capture_verify_graphs`). The reasons left read this rank's own state; under EP
         `capture_verify_graphs` agrees them, so every rank captures or none does."""
@@ -5159,7 +5158,7 @@ class V4ForCausalLM(nn.Module):
             ent_fmt = ent_spec.format if ent_spec is not None else "native"
         rope = self._window_rope_dim()
         if ent_fmt != "native" or v4_lane_declarations()["entries"] == FP8_PAGE:
-            # THE MODEL'S ROUNDING (plan-2026-11-17 S2, lane 2; 70M plan §9 W5): the
+            # THE MODEL'S ROUNDING: the
             # reference rounds every finished entry's non-rope dims to fp8 e4m3 with a
             # UE8M0 scale per 64 (``act_quant(kv[..., :-rd], 64)``), and V4 declares that
             # format for the lane (`v4_lane_declarations`). So the compressors apply that
@@ -5869,7 +5868,7 @@ class V4ForCausalLM(nn.Module):
 
         ``eager``: no plan, no replay and no capture, `_verify_rows` alone.
 
-        THE EP REPLAY RULE (E4 of). Under expert
+        THE EP REPLAY RULE (E4 of the EP plan). Under expert
         parallelism with peers (`_ep_moes`) a replay must make the exchanges every
         peer makes: the 43 main ones at ``T_group`` and the MTP one at
         ``_decode_pad(T_group)``. ``bucket_for(B)`` gives each rank its own bucket, so
@@ -8597,8 +8596,7 @@ def _lane_name(kmax) -> str:
 class _SelectGraphs:
     """CUDA graphs of the decode step this model records itself,
     `V4ForCausalLM._decode_paged`, one per ``(batch bucket, lane width,
-    block-table shape)`` (docs/plans/2026-09-28-deepseek-v4-flash-70m-tpm-b200-b300.md
-    Step 1).
+    block-table shape)``.
 
     Lane width ``None`` is the NON-SELECTING decode step: every row's context is
     at most `graph_ctx_limit`, so no CSA layer selects. These graphs replace the
@@ -9151,7 +9149,7 @@ class _LaneFamily:
         # (`gpu_timing.gpu_ms`, `reached = e0.query()`), so each rank replays a
         # different number of times and the rank that replays more waits in the
         # DeepGEMM NVLink barrier until it times out. Seen 2026-11-28 on 2x B200
-        # (rank 0 at (128, 65536): "NVLink barrier timeout"
+        # (rank 0 at (128, 65536): "NVLink barrier timeout",
         # then CUDA "unspecified launch failure"). The planner prices an unpriced
         # size from its neighbours (`capture`), as `_SelectGraphs.measure` does off
         # the convoy only.

@@ -1,0 +1,1 @@
+{"model": "m", "messages": [{"role": "user", "content": "x"}], "max_tokens": 1099511627776, "temperature": -1, "top_p": 7, "top_k": -9, "seed": -9223372036854775808, "priority": 8589934592, "logprobs": 99}

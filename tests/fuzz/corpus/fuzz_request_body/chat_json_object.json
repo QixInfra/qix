@@ -1,0 +1,1 @@
+{"model": "m", "messages": [{"role": "user", "content": "x"}], "response_format": {"type": "json_object"}, "min_tokens": 2}

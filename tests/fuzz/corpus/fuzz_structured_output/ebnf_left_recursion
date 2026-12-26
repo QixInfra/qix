@@ -1,0 +1,1 @@
+root ::= root "a" | "a"

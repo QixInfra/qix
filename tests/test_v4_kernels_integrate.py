@@ -28,7 +28,8 @@ def _fake_v4(heads=64):
     """The attributes `V4ForCausalLM._calibrate_attn` reads, on a CPU sink that claims CUDA."""
     sink = types.SimpleNamespace(is_cuda=True, device=torch.device("cpu"))
     attn = types.SimpleNamespace(attn_sink=sink, n_heads=heads, head_dim=512, window_size=128)
-    return types.SimpleNamespace(stack=types.SimpleNamespace(blocks=[types.SimpleNamespace(attn=attn)]))
+    return types.SimpleNamespace(stack=types.SimpleNamespace(blocks=[types.SimpleNamespace(attn=attn)]),
+                                 _entries_use_fp8_page=lambda: False)
 
 
 def test_fi_decode_off_switch_skips_the_timing(monkeypatch):

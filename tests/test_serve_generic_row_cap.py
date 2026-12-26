@@ -177,7 +177,7 @@ class GenericRowCapTest(unittest.TestCase):
 class GptOssStartLogTest(unittest.TestCase):
     """Gate 0.2.7 of the Hopper gpt-oss work:
     the start log's estimate is within 10 % of the pool the runner measures. The inputs are
-    's: weights 60.77 GiB from the headers, 73,728 B/token, a 79.2 GiB H100
+    's: weights 60.77 GiB from the headers, 73,728 B/token, a 79.2 GiB H100,
     flags none. The run logged `est pool=73779 tokens` and then measured 213,504."""
 
     def test_gpt_oss_on_one_h100_logs_an_estimate_within_10_percent_of_the_run(self):
@@ -205,9 +205,83 @@ class GptOssStartLogTest(unittest.TestCase):
         self.assertIn("budget share 1.000 of the card", line, "the log names the budget rule")
         self.assertIn("expected_seq_len=1225 (", line)
         self.assertIn("UNMEASURED", line, "no run backs 1,225 for this model")
-        self.assertEqual(args.max_num_seqs, pool // 1225)
+        # The rows come from the pool left once sampling at pool // 1225 rows is held back
+        # (the eager sampler and the sampling graph, vocab 201,088).
+        held = serve._sampler_bytes_for(hf, pool // 1225)
+        left = serve._estimate_pool_tokens(args, RUN_WEIGHTS + held, KV_PER_TOKEN, RUN_CARD,
+                                           engine_share=True)
+        self.assertEqual(args.max_num_seqs, left // 1225)
+        self.assertLess(args.max_num_seqs, pool // 1225)
         # The prompt budget is still the joint rule's: 512 at under 256 rows on this card.
         self.assertEqual(args.max_prefill_tokens, 512)
+
+
+class GptOssWindowRingRowsTest(unittest.TestCase):
+    """gpt-oss-120b on 1x H100 80 GB with its window ring
+    (2026-12-23, flags none). Before 2026-12-24: 264 rows from 1,225 tokens a row; the
+    rows held 3.27 GiB up front at the estimate (ring 1.69 GiB at 341 rows, sampling 1.58 GiB at
+    301); est pool 369,537 tokens against 295,296 the pool grew to (18,456 blocks x 16). Of the
+    2.55 GiB between them, the MXFP4 experts' sm_90 padding is 1.69 GiB (62.56 GiB resident
+    against 60.77 in the headers), the start-up's graphs, buffers, step margin and allocator cache
+    took 1.13 GiB more than the 4.04 GiB headroom, and 264 rows held 0.38 GiB less ring than 341.
+
+    That run stored the expert weights padded to the kernel's tile (`TND_MOE_SM90_WEIGHT_LAYOUT=tile`
+    today). The default layout since 2026-12-24 stores them unpadded and adds 0.10 GiB, so its
+    estimate is larger by the 1.59 GiB between the two; no GPU run backs that pool yet."""
+
+    HF = types.SimpleNamespace(
+        model_type="gpt_oss", architectures=["GptOssForCausalLM"], num_hidden_layers=36,
+        num_key_value_heads=8, head_dim=64, hidden_size=2880, num_attention_heads=64,
+        intermediate_size=2880, vocab_size=201088, max_position_embeddings=131072,
+        sliding_window=128, num_local_experts=128,
+        layer_types=["sliding_attention", "full_attention"] * 18)
+
+    def _run(self, max_num_seqs=None, layout=None):
+        profile = {"name": "NVIDIA H100 80GB HBM3", "vram_gb": 85_017_000_000 / 1e9,
+                   "bandwidth_gbs": 3350.0, "sms": 132, "cc": "9.0"}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TND_")}
+        if layout:
+            env["TND_MOE_SM90_WEIGHT_LAYOUT"] = layout
+        with TemporaryDirectory() as d, mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(serve, "_device_profile", return_value=profile), \
+                mock.patch.object(serve, "_v41_hf_config", return_value=self.HF):
+            _write_header_only_checkpoint(Path(d), {"model.embed_tokens.weight": RUN_WEIGHTS})
+            args = _args(d, max_num_seqs=max_num_seqs, expected_seq_len=0,
+                         max_prefill_tokens=None, quantization="skip", trust_remote_code=False,
+                         block_size=None, max_blocks_per_seq=None, kv_cache_dtype="auto")
+            with self.assertLogs("tnd.serve", level="INFO") as logs:
+                serve._apply_auto_config(args, explicit_max_num_seqs=max_num_seqs is not None)
+        return args, "\n".join(logs.output)
+
+    def test_the_padded_experts_and_the_reserved_rows_are_counted(self):
+        with mock.patch.dict(os.environ, {"TND_MOE_SM90_WEIGHT_LAYOUT": ""}):
+            pad = serve._gpt_oss_mxfp4_pad_bytes(self.HF, "9.0")
+        with mock.patch.dict(os.environ, {"TND_MOE_SM90_WEIGHT_LAYOUT": "tile"}):
+            tile_pad = serve._gpt_oss_mxfp4_pad_bytes(self.HF, "9.0")
+        self.assertAlmostEqual(pad / 2**30, 0.10, delta=0.01)       # the scales' padding alone
+        self.assertAlmostEqual(tile_pad / 2**30, 1.69, delta=0.01)  # the weights padded too
+        self.assertEqual(serve._gpt_oss_mxfp4_pad_bytes(self.HF, "10.0"), 0)   # no sm_90 layout
+        # The unpadded weights give their 1.59 GiB to the estimated pool.
+        _, stored_log = self._run()
+        stored_pool = int(re.search(r"est pool=(\d+) tokens", stored_log).group(1))
+        args, log = self._run(layout="tile")                         # the layout the run measured
+        ring = re.search(r"ring pool ([\d.]+) GiB at (\d+) rows", log)
+        samp = re.search(r"sampling at \d+ rows x vocab \d+ holds ([\d.]+) GiB", log)
+        pool = int(re.search(r"est pool=(\d+) tokens", log).group(1))
+        reserved = float(ring.group(1)) + float(samp.group(1))
+        print(f"\ngpt-oss-120b 1x H100 80 GB: rows 264 -> {args.max_num_seqs}; reserved up front "
+              f"3.27 -> {reserved:.2f} GiB (ring {ring.group(1)} + sampling {samp.group(1)}); "
+              f"est KV pool 369,537 -> {pool:,} tokens (the pool grew to 295,296 at 264 rows)")
+        self.assertIn("sm_90 expert layout adds", log)
+        self.assertIn("the reservation balance", log)
+        self.assertGreater(stored_pool - pool, 0.9 * (tile_pad - pad) // 36_864)
+        self.assertEqual(int(ring.group(2)), args.max_num_seqs)    # the ring is priced at the rows
+        self.assertLess(args.max_num_seqs, 264)
+        self.assertGreater(args.max_num_seqs, 128)
+        self.assertLess(abs(pool - 295_296) / 295_296, 0.16)       # was +25 %
+        args, log = self._run(max_num_seqs=128)                     # the operator's count wins
+        self.assertEqual(args.max_num_seqs, 128)
+        self.assertNotIn("the reservation balance", log)
 
 
 def _loader_gate():

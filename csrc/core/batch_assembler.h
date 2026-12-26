@@ -183,10 +183,25 @@ public:
         // prompt row ended on this row's first position, a block edge), -1
         // for none and on pad rows. Null unless state checkpoints are on.
         int32_t* ckpt_save_plane = nullptr;
+        // [num_reqs] ScheduleResult::edge_plane and edge_tokens in row order
+        // (BlockManager::enable_state_edge_saves): the plane the model writes
+        // during the row's forward with the state after the row's first
+        // ckpt_edge_tokens tokens, -1 / 0 for none and on pad rows. Set
+        // whenever ckpt_save_plane is; -1 / 0 on every row with edge saves off.
+        int32_t* ckpt_edge_plane = nullptr;
+        int32_t* ckpt_edge_tokens = nullptr;
         uint32_t* logit_bitmasks;   // [num_reqs * bitmask_size]
         // Rows of this step whose mask came from a grammar. Every
         // other row's mask is all ones, so with 0 a reader can skip the mask.
+        // A deferred row (below) is not counted.
         int32_t num_grammar_rows = 0;
+        // [num_mask_deferred_rows] rows whose mask is delivered after the
+        // launch (SchedulerCore::set_grammar_late_mask): a grammar row with its
+        // token in flight. Its row in logit_bitmasks is all ones; the serve
+        // loop fills the real mask with fill_deferred_masks after the fold of
+        // that token. 0 rows on every step while the late mask is off.
+        const int32_t* mask_deferred_rows = nullptr;
+        int32_t num_mask_deferred_rows = 0;
         // Gap 3: cascade-attention metadata. common_block_table holds the block
         // ids shared by ALL co-decoding requests (the prefix); num_cascade_blocks
         // is its length (0 = no cascade, run standard paged attention). A
@@ -368,6 +383,36 @@ public:
     // the pointer stays null.
     void set_slot_owner_table(bool enable) { export_slot_owner_ = enable; }
 
+    // Zero-allocation cascade telemetry (Track A PR 2). Recorded only while
+    // scheduler.cohort_coadmission_enabled(); with the flag off both counters
+    // stay 0 and assemble() does no per-row telemetry work.
+    // cascade_cohort_admits: newly admitted GENERATE rows sharing a prefix
+    //   cohort key (at scheduler.cohort_depth_blocks()) with at least one
+    //   other active GENERATE row in the same assembled step.
+    // cascade_pure_decode_steps: unpadded pure-decode steps (num_prefills == 0
+    //   && num_spec_rows == 0 && num_decodes >= 2) where at least two decode
+    //   rows share a cohort key.
+    int64_t cascade_cohort_admits() const { return cascade_cohort_admits_; }
+    int64_t cascade_pure_decode_steps() const { return cascade_pure_decode_steps_; }
+    void reset_cascade_telemetry() {
+        cascade_cohort_admits_ = 0;
+        cascade_pure_decode_steps_ = 0;
+    }
+    // TEST-ONLY: force cohort_gen_ near wraparound to verify generation reset.
+    void set_cohort_gen_for_test(uint32_t gen) { cohort_gen_ = gen; }
+
+    // Fill the masks of `b`'s deferred rows (mask_deferred_rows) from their
+    // requests' grammars, as they stand now. `out` nullptr: into the rows of
+    // b.logit_bitmasks (a step not launched yet). Otherwise into `out`, one
+    // row of bitmask words per deferred row, in mask_deferred_rows order. A
+    // request that finished or was aborted since the assemble gets all ones
+    // (SchedulerCore::live_grammar). Returns the rows filled from a live
+    // grammar. `b` must be this assembler's latest batch or the one before it
+    // (double buffering), and the step must not have been collected.
+    int32_t fill_deferred_masks(const AssembledBatch& b, const SchedulerCore& scheduler,
+                                uint32_t* out) const;
+    int32_t bitmask_words() const { return bitmask_size_; }
+
     // Accessors for buffer sizes
     int32_t max_num_seqs() const { return max_num_seqs_; }
     int32_t max_blocks_per_seq() const { return max_blocks_per_seq_; }
@@ -404,6 +449,9 @@ private:
         PinnedBuffer ckpt_restore_plane;
         // [max_rows] AssembledBatch::ckpt_save_plane.
         PinnedBuffer ckpt_save_plane;
+        // [max_rows] AssembledBatch::ckpt_edge_plane, ckpt_edge_tokens.
+        PinnedBuffer ckpt_edge_plane;
+        PinnedBuffer ckpt_edge_tokens;
         // Window ring: allocated on the first assemble that sees the ring on
         // (ensure_ring_buffers), sized for ring_blocks blocks per row.
         PinnedBuffer window_block_table;
@@ -425,6 +473,8 @@ private:
         // set gives the row to a request with no grammar, so the
         // mask is written only for grammar rows and the rows they leave.
         std::vector<uint8_t> mask_dirty;
+        // [max_rows] AssembledBatch::mask_deferred_rows.
+        std::vector<int32_t> mask_deferred_rows;
         PinnedBuffer embed_token_starts;
         PinnedBuffer embed_token_ends;
         PinnedBuffer embed_req_indices;
@@ -495,6 +545,27 @@ private:
     // request slot; num_tokens bounds positions) and copies it into
     // S.slot_owner.
     void place_slot_owner(BufferSet& S, int32_t n_rows, int32_t num_tokens);
+    // Records cascade_cohort_admits_ and cascade_pure_decode_steps_ using the
+    // pre-allocated open-addressing table cohort_table_ (zero heap allocation).
+    void record_cascade_telemetry(const ScheduleResult& sched,
+                                  const SchedulerCore& scheduler,
+                                  int32_t num_decodes, int32_t num_prefills,
+                                  int32_t num_spec_rows, bool padded,
+                                  size_t hash_idx);
+
+    struct CohortSlot {
+        uint64_t lo = 0;
+        uint64_t hi = 0;
+        uint32_t gen = 0;
+        uint32_t active_count = 0;
+        uint32_t decode_count = 0;
+    };
+    std::vector<CohortSlot> cohort_table_;
+    size_t cohort_mask_ = 0;
+    uint32_t cohort_gen_ = 0;
+    std::vector<uint32_t> cohort_new_slots_;
+    int64_t cascade_cohort_admits_ = 0;
+    int64_t cascade_pure_decode_steps_ = 0;
 
     BufferSet sets_[2];
     int cur_ = 0;

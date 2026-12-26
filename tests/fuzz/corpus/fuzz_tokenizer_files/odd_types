@@ -1,0 +1,7 @@
+{"bos_token": 7, "eos_token": {"content": 9}, "add_bos_token": "yes", "chat_template": [{"name": "default", "template": "x"}]}
+---FUZZ---
+{"eos_token_id": [true, -1, 1.5, "2", null, [3], 1099511627776]}
+---FUZZ---
+{{
+---FUZZ---
+{"added_tokens": [{"id": "a", "special": 1}, 7, null, {"id": 1099511627776, "special": true, "content": 5}], "post_processor": {"type": "TemplateProcessing", "single": [{"SpecialToken": {"id": "<s>"}}], "special_tokens": {"<s>": {"ids": [1099511627776, -1, "x"]}}}, "model": {"merges": [["a"], "a b", 7]}}

@@ -6,9 +6,9 @@ type: application
 version: 0.1.2
 # The qix release the chart runs. The image tag defaults to "<appVersion>-cu12".
 appVersion: "0.1.4"
-home: https://github.com/Iturintel/qix
+home: https://github.com/Iturainfra/qix
 sources:
-  - https://github.com/Iturintel/qix
+  - https://github.com/Iturainfra/qix
 keywords:
   - llm
   - inference

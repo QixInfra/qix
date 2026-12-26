@@ -72,6 +72,12 @@ TEST(Dsv4Chat, MatchesTheReferenceEncoder) {
         EXPECT_EQ(dsv4_encode_messages(json::parse(c["messages"].dump()), opt, tools),
                   c["expected"].get<std::string>())
             << "case " << c["name"];
+        // The request parser runs before the encoder on the HTTP route. A
+        // conversation the reference renders must pass it (a tool
+        // result's image part was refused there).
+        ojson body = {{"model", "m"}, {"messages", c["messages"]}};
+        if (tools.is_array()) body["tools"] = tools;
+        EXPECT_NO_THROW(ChatCompletionRequest::from_json(body.dump())) << "case " << c["name"];
     }
     EXPECT_GE(with_tools, 7u);
 }
@@ -197,17 +203,17 @@ TEST(Dsv4Chat, RefusesWhatItDoesNotRender) {
 TEST(Dsv4Chat, RequestControlsMapToTheEncoderOptions) {
     auto opts = [](const std::string& body) { return dsv4_options_from_request(parse(body)); };
     EXPECT_FALSE(opts(R"({"messages":[]})").thinking);  // default: chat (decision 3)
-    EXPECT_TRUE(opts(R"({"chat_template_kwargs":{"thinking":true}})").thinking);
-    EXPECT_TRUE(opts(R"({"chat_template_kwargs":{"enable_thinking":true}})").thinking);
-    EXPECT_FALSE(opts(R"({"chat_template_kwargs":{"thinking":false}})").thinking);
-    const Dsv4Options max = opts(R"({"reasoning_effort":"max"})");
+    EXPECT_TRUE(opts(R"({"messages":[],"chat_template_kwargs":{"thinking":true}})").thinking);
+    EXPECT_TRUE(opts(R"({"messages":[],"chat_template_kwargs":{"enable_thinking":true}})").thinking);
+    EXPECT_FALSE(opts(R"({"messages":[],"chat_template_kwargs":{"thinking":false}})").thinking);
+    const Dsv4Options max = opts(R"({"messages":[],"reasoning_effort":"max"})");
     EXPECT_TRUE(max.thinking);
     EXPECT_EQ(max.reasoning_effort, "max");
-    EXPECT_FALSE(opts(R"({"reasoning_effort":"none"})").thinking);
-    EXPECT_FALSE(opts(R"({"reasoning_effort":"high","chat_template_kwargs":{"thinking":false}})")
+    EXPECT_FALSE(opts(R"({"messages":[],"reasoning_effort":"none"})").thinking);
+    EXPECT_FALSE(opts(R"({"messages":[],"reasoning_effort":"high","chat_template_kwargs":{"thinking":false}})")
                      .thinking);
-    EXPECT_FALSE(opts(R"({"chat_template_kwargs":{"drop_thinking":false}})").drop_thinking);
-    EXPECT_THROW(opts(R"({"chat_template_kwargs":{"thinking":"yes"}})"), ChatRequestError);
+    EXPECT_FALSE(opts(R"({"messages":[],"chat_template_kwargs":{"drop_thinking":false}})").drop_thinking);
+    EXPECT_THROW(opts(R"({"messages":[],"chat_template_kwargs":{"thinking":"yes"}})"), ChatRequestError);
 }
 
 TEST(Dsv4Chat, ReplyViewSplitsAtThinkEndAndNeverTakesBack) {
@@ -570,6 +576,33 @@ TEST_F(Dsv4ToolsHttp, AToolResultTurnRendersAndATextAnswerIsContent) {
     EXPECT_EQ(msg["content"], "It is sunny.");
     EXPECT_FALSE(msg.contains("tool_calls"));
     EXPECT_EQ(json::parse(r->body)["choices"][0]["finish_reason"], "stop");
+}
+
+// A tool result with a part that is not text, and a text part with no `text`,
+// is a request the reference renders (fixture `tool_result_parts`).
+// The request parser must let it reach the encoder: it answered 400 while the
+// parser held tool messages to text parts only.
+TEST_F(Dsv4ToolsHttp, AToolResultWithANonTextPartReachesTheEncoderAsTheReferenceRendersIt) {
+    start({"Two lines.", "<｜end▁of▁sentence｜>"});
+    const std::string messages =
+        R"([{"role":"user","content":"Weather?"},)"
+        R"({"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function",)"
+        R"("function":{"name":"get_weather","arguments":"{\"city\": \"Paris\"}"}}]},)"
+        R"({"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"line 1"},)"
+        R"({"type":"image_url","image_url":{"url":"u"}},{"type":"text","text":"line 2"},)"
+        R"({"type":"text"}]}])";
+    auto r = post(R"({"model":"m","messages":)" + messages + R"(,"tools":)" + kV4Tools + "}");
+    ASSERT_TRUE(r);
+    ASSERT_EQ(r->status, 200) << r->body;
+    EXPECT_EQ(json::parse(r->body)["choices"][0]["message"]["content"], "Two lines.");
+    const std::string want =
+        dsv4_encode_messages(json::parse(messages), Dsv4Options{}, ojson::parse(kV4Tools));
+    EXPECT_NE(want.find("<tool_result>line 1\n\n[Unsupported image_url]\n\nline 2\n\n</tool_result>"),
+              std::string::npos)
+        << want;
+    std::lock_guard<std::mutex> lk(fwd_.mu);
+    ASSERT_EQ(fwd_.prompts.size(), 1u);
+    EXPECT_EQ(fwd_.prompts[0], tok_->encode(want));
 }
 
 // Thinking + a call: reasoning_content, content and tool_calls on both routes,

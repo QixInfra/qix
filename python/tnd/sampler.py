@@ -3,7 +3,9 @@
 import logging
 import os
 
+import numpy as np
 import torch
+from typing import NamedTuple
 
 from tnd.kernels.argmax_rows import argmax_rows
 
@@ -353,6 +355,7 @@ class Sampler:
         seeds: torch.Tensor | None = None,
         positions: torch.Tensor | None = None,
         seed_mask: torch.Tensor | None = None,
+        penalty=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Sample next tokens from logits.
 
@@ -372,6 +375,13 @@ class Sampler:
                 every row in ``seeds`` is seeded, which keeps the Gumbel-only
                 fast path; the caller decides this from its host-side seed
                 array, so no device synchronisation is needed to find out.
+            penalty: the served path's penalties, ``(state, step)``:
+                a ``PenaltyState`` (below) and the step's
+                ``PenaltyStep``. The logits become fp32, the penalties (then
+                the step's grammar mask, if it carries one) apply
+                before temperature, and the sampled tokens are added to the
+                state. None (every in-process call, every step with no
+                penalised row) changes nothing.
 
         Returns:
             token_ids: [batch] sampled token IDs.
@@ -446,6 +456,11 @@ class Sampler:
                 logits, nan=0.0, posinf=1e4, neginf=-1e4,
             )
 
+        # Served path: per-row penalties from the device state, on
+        # fp32 logits (PenaltyState.apply casts and sanitises).
+        if penalty is not None:
+            logits = penalty[0].apply(logits, penalty[1])
+
         # Apply rep/frequency/presence penalties (single fused kernel).
         if params.penalties_active and output_token_ids is not None:
             logits = _apply_penalties(
@@ -512,6 +527,9 @@ class Sampler:
             else:
                 token_ids = torch.multinomial(probs, num_samples=1).squeeze(-1)
 
+        if penalty is not None:
+            penalty[0].update(penalty[1], token_ids)
+
         # Check for stop tokens
         finished = torch.zeros(token_ids.shape[0], dtype=torch.bool, device=token_ids.device)
         if params.stop_token_ids:
@@ -529,6 +547,7 @@ class Sampler:
         seeds: torch.Tensor | None = None,
         positions: torch.Tensor | None = None,
         seed_mask: torch.Tensor | None = None,
+        penalty=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Sample a MIXED step: each row with its own settings.
 
@@ -538,16 +557,18 @@ class Sampler:
         ``sample``, over the same filtered distribution, so a seed gives the
         same token here as on the scalar path.
 
-        Penalties need the per-request output history, which the server never
-        sends (``output_token_ids`` is None on the serve path). A history here
-        means a caller this path does not support, so it is refused rather
-        than silently ignored.
+        Penalties on the serve path come as ``penalty`` (``(state, step)``, see
+        ``sample``), never as a host history: ``output_token_ids`` is None there.
+        A history here means a caller this path does not support, so it is
+        refused rather than silently ignored.
         """
         if output_token_ids is not None:
             raise NotImplementedError(
                 "per-row sampling with penalty history: the serve path never "
                 "sends output_token_ids; a caller that does must use the "
                 "scalar Sampler.sample path")
+        if penalty is not None:
+            logits = penalty[0].apply(logits, penalty[1])
         if rows.all_greedy:
             token_ids = argmax_rows(logits)
         else:
@@ -569,6 +590,8 @@ class Sampler:
                 token_ids = sample_rows_tokens(
                     logits_fp32, rows.temperature, rows.top_p, rows.top_k,
                     rows.min_p)
+        if penalty is not None:
+            penalty[0].update(penalty[1], token_ids)
         finished = torch.zeros(
             token_ids.shape[0], dtype=torch.bool, device=token_ids.device)
         return token_ids, finished
@@ -623,6 +646,20 @@ class Sampler:
         return ids, lps, ranks
 
 
+class TokenHistory(list):
+    """A request's output tokens (the list itself) with its prompt attached.
+
+    The in-process engine (``worker.py``) hands the sampler one per row, so the
+    repetition penalty covers prompt and output, as Hugging Face and vLLM apply it,
+    while frequency and presence count output only. A plain list (no prompt) keeps
+    the old output-only repetition.
+    """
+
+    def __init__(self, output_token_ids=(), prompt_token_ids=()):
+        super().__init__(output_token_ids)
+        self.prompt_token_ids = list(prompt_token_ids)
+
+
 def _apply_penalties(
     logits: torch.Tensor,
     output_token_ids: list[list[int]],
@@ -641,9 +678,16 @@ def _apply_penalties(
     negative logits for seen tokens; frequency subtracts ``freq * count``
     (count-based); presence subtracts ``pres`` once per seen token
     (presence-based).
+
+    A row given as a ``TokenHistory`` with a prompt takes its repetition penalty
+    over prompt and output. The fused kernel counts output only, so such a step
+    with ``repetition_penalty != 1`` takes the torch path below.
     """
+    with_prompt = repetition_penalty != 1.0 and any(
+        getattr(h, "prompt_token_ids", None) for h in output_token_ids)
     if (
-        _cuda_ops_available
+        not with_prompt
+        and _cuda_ops_available
         and logits.is_cuda
         and logits.dtype == torch.float32
         and _cops.available("fused_penalties")
@@ -678,17 +722,320 @@ def _apply_penalties(
     logits = logits.clone()
     vocab = logits.size(1)
     for i, token_ids in enumerate(output_token_ids):
-        if not token_ids:
+        prompt = getattr(token_ids, "prompt_token_ids", None) or []
+        if not token_ids and not prompt:
             continue
-        toks = torch.tensor(token_ids, dtype=torch.long, device=logits.device)
+        toks = torch.tensor(list(token_ids), dtype=torch.long, device=logits.device)
         if repetition_penalty != 1.0:
-            score = logits[i, toks]
+            seen = torch.tensor(sorted(set(prompt) | set(token_ids)), dtype=torch.long,
+                                device=logits.device)
+            score = logits[i, seen]
             score = torch.where(score > 0, score / repetition_penalty, score * repetition_penalty)
-            logits[i, toks] = score
-        if frequency_penalty != 0.0 or presence_penalty != 0.0:
+            logits[i, seen] = score
+        if toks.numel() and (frequency_penalty != 0.0 or presence_penalty != 0.0):
             counts = torch.bincount(toks, minlength=vocab).to(logits.dtype)
             if frequency_penalty != 0.0:
                 logits[i] -= frequency_penalty * counts
             if presence_penalty != 0.0:
                 logits[i] -= presence_penalty * (counts > 0).to(logits.dtype)
     return logits
+
+
+# ===========================================================================
+# Served-path penalty state
+# ===========================================================================
+# Repetition, frequency and presence penalties on the served path.
+#
+# The C++ serve loop gives every penalised request a slot (``ServeLoop::fill_rows``,
+# ``csrc/server/forward_bridge.h`` ``RowSampling``). This module keeps, per slot, the
+# request's token history as two GPU tables over the vocabulary:
+#
+# * ``count``: int16 ``[slots, vocab]``, how often each token was generated (saturates at
+#   32767);
+# * ``prompt_seen``: bool ``[slots, vocab]``, whether the token is in the prompt.
+#
+# The history never crosses the host per step. A slot is filled once (`seed`) from the
+# request's whole prompt and the outputs it has so far, and each step adds the tokens it
+# sampled on the device (`update`), in stream order. On the async serve loop step k+1 is
+# launched before the host has collected step k's token, so only a device update sees
+# that token in time.
+#
+# Math (`apply`), as vLLM and Hugging Face apply it: repetition over prompt and output,
+# frequency and presence over output only, on fp32 logits, before temperature, top-k and
+# top-p. A repetition-penalised logit is divided by the penalty when positive and
+# multiplied by it otherwise (``transformers`` ``RepetitionPenaltyLogitsProcessor``).
+#
+# Cost. A step with no penalised row never builds a `PenaltyStep` (one dict lookup in
+# `penalty_step`). A step with one runs these torch ops on the penalised rows only, eagerly
+# after the step's forward (or graph replay): two gathers of ``[P, vocab]``, the
+# comparisons and selects of the penalties the step uses, and one gather/scatter of ``P``
+# counts.
+#
+# Memory: 3 bytes per slot per vocabulary entry, allocated once, at its final size: no
+# doubling, so no old+new peak. Qwen2.5 (vocab 151,936): 456 KB per slot, 117 MB at 256
+# slots, 234 MB on the async loop (twice the slots). When the server's default penalties are
+# active (``served_default_penalties``) the memory probe allocates the tables at start-up
+# and the KV pool keeps the peak of a penalised sampling step free
+# (``GenerationModelRunner._measure_sampler``, ``_keep_penalised_step``). When they are not,
+# the first request that sends a penalty allocates the tables while the server runs, out of
+# the memory kept free for one step (``seed_from_batch``): nothing priced them.
+#
+# Per step `apply` makes one fp32 copy of the step's logits (the tensor the pick reads) and
+# works on the penalised rows only: the NaN guard, the history gathers and the penalty
+# selects run on ``[P, vocab]``, in place where torch allows. The fp32 copy comes from the
+# caching allocator, not a fixed workspace: steps of the async loop run on two streams and a
+# shared buffer would need a cross-stream wait; the allocator already reuses the block.
+
+#: int16 saturation of the per-token output count.
+COUNT_MAX = 32767
+
+#: fp32 copies of the ``[rows, vocab]`` logits that one penalised sampling step holds at its
+#: worst point, beside the logits themselves. Counted from `Sampler.sample` and
+#: `PenaltyState.apply` with repetition on and all rows but one penalised: the caller's
+#: sanitised copy 1, ``out`` 1, ``sub`` 1, the int16 counts 0.5, three bool masks
+#: (``in_out``, ``seen``, ``head > 0``) 0.75, ``head / rep`` 1, ``head * rep`` 1, the select's
+#: result 1. With every row penalised ``sub`` is ``out`` and the count is 6.25.
+#: `tests/test_sampler_penalty_state.py` counts the live bytes on the CPU. UNMEASURED on a GPU.
+PENALISED_FP32_COPIES = 7.25
+
+
+def penalised_step_bytes(rows: int, vocab: int, logits_bytes: int = 2) -> int:
+    """Device bytes one penalised sampling step takes at ``rows`` rows, counted from the code:
+    the logits (``logits_bytes`` per element) plus `PENALISED_FP32_COPIES`. The start-up probe
+    measures this step and uses the count only when the measurement fails
+    (`GenerationModelRunner._measure_penalised_sampler`)."""
+    return int(int(rows) * int(vocab) * (int(logits_bytes) + 4 * PENALISED_FP32_COPIES))
+
+#: The per-row penalty keys the C++ bridge sets on a step with a penalised row
+#: (forward_bridge.cpp ``put_penalty_rows``). Every per-row slicer of a batch dict carries them.
+PENALTY_ROW_KEYS = ("penalty_slots", "repetition_penalty", "frequency_penalty",
+                    "presence_penalty")
+#: The step's slot seeds (CSR), consumed once at the forward's entry (`seed_from_batch`).
+PENALTY_SEED_KEYS = ("penalty_seed_slots", "penalty_seed_prompt_len", "penalty_seed_offsets",
+                     "penalty_seed_tokens")
+
+
+class PenaltyStep(NamedTuple):
+    """One step's penalised rows, on the device.
+
+    ``rows``: int64 ``[P]`` batch rows that carry a penalty, or None when every row does.
+    ``slots``: int64 ``[P]``. ``rep``/``freq``/``pres``: fp32 ``[P, 1]``.
+    ``use_rep``/``use_freq``/``use_pres``: host bools, whether any row uses that penalty,
+    so a step skips the ops of a penalty no row asked for.
+    ``grammar_mask``: the step's token masks, int32 or uint32 ``[B, words]``, bit 1 = allowed,
+    or None. A caller whose pick applies no mask of its own sets it instead of masking the
+    logits first, and `PenaltyState.apply` masks last.
+    """
+
+    rows: torch.Tensor | None
+    slots: torch.Tensor
+    rep: torch.Tensor
+    freq: torch.Tensor
+    pres: torch.Tensor
+    use_rep: bool
+    use_freq: bool
+    use_pres: bool
+    grammar_mask: torch.Tensor | None = None
+
+
+def _to_device(arr: np.ndarray, device) -> torch.Tensor:
+    t = torch.from_numpy(np.ascontiguousarray(arr))
+    if torch.device(device).type == "cuda":
+        # A pinned staging copy lets the H2D copy run in stream order without the host
+        # waiting; the caching host allocator keeps the block until the copy is done.
+        return t.pin_memory().to(device, non_blocking=True)
+    return t.to(device)
+
+
+def penalty_step(batch, num_reqs: int, device) -> PenaltyStep | None:
+    """The step's penalised rows, or None for a step with none (no keys: one dict lookup).
+
+    The host arrays come from the C++ bridge, in batch-row order; a row with slot -1 is
+    not penalised. The four per-row arrays travel to the device as one packed fp32 copy
+    (slots are exact in fp32 below 2**24).
+    """
+    if batch is None:
+        return None
+    slots_h = batch.get("penalty_slots")
+    if slots_h is None:
+        return None
+    slots_h = np.asarray(slots_h)[:num_reqs]
+    sel = np.flatnonzero(slots_h >= 0)
+    if sel.size == 0:
+        return None
+    rep = np.asarray(batch["repetition_penalty"], dtype=np.float32)[:num_reqs][sel]
+    freq = np.asarray(batch["frequency_penalty"], dtype=np.float32)[:num_reqs][sel]
+    pres = np.asarray(batch["presence_penalty"], dtype=np.float32)[:num_reqs][sel]
+    every = sel.size == num_reqs
+    packed = np.empty((5 if not every else 4, sel.size), dtype=np.float32)
+    packed[0] = slots_h[sel]
+    packed[1] = rep
+    packed[2] = freq
+    packed[3] = pres
+    if not every:
+        packed[4] = sel
+    dev = _to_device(packed, device)
+    return PenaltyStep(
+        rows=None if every else dev[4].long(),
+        slots=dev[0].long(),
+        rep=dev[1].unsqueeze(1),
+        freq=dev[2].unsqueeze(1),
+        pres=dev[3].unsqueeze(1),
+        use_rep=bool((rep != 1.0).any()),
+        use_freq=bool((freq != 0.0).any()),
+        use_pres=bool((pres != 0.0).any()),
+    )
+
+
+class PenaltyState:
+    """Per-slot token history on the device; see the module docstring."""
+
+    def __init__(self, vocab: int, device, max_slots: int):
+        self.vocab = int(vocab)
+        self.device = torch.device(device)
+        self.max_slots = int(max_slots)
+        self.count = torch.zeros((0, self.vocab), dtype=torch.int16, device=self.device)
+        self.prompt_seen = torch.zeros((0, self.vocab), dtype=torch.bool, device=self.device)
+
+    @property
+    def slots(self) -> int:
+        return int(self.count.shape[0])
+
+    def _grow(self, need: int) -> None:
+        """Hold at least ``need`` slots. The first call allocates all ``max_slots`` at once
+        (no doubling later: the memory probe priced the final size, and a doubling would
+        hold old and new tables together in the middle of serving)."""
+        if need <= self.slots:
+            return
+        if need > self.max_slots:
+            raise ValueError(
+                f"penalty slot {need - 1} lies outside the {self.max_slots} slots the serve "
+                f"loop announced (penalty_num_slots)")
+        size = self.max_slots
+        if self.device.type == "cuda" and self.slots:
+            # Steps on other streams (the overlap path's decode stream) may still read
+            # the old tables. Only reachable if max_slots changed, which the loop never does.
+            torch.cuda.synchronize(self.device)
+        count = torch.zeros((size, self.vocab), dtype=torch.int16, device=self.device)
+        seen = torch.zeros((size, self.vocab), dtype=torch.bool, device=self.device)
+        if self.slots:
+            count[:self.slots].copy_(self.count)
+            seen[:self.slots].copy_(self.prompt_seen)
+        self.count, self.prompt_seen = count, seen
+
+    def seed(self, slot_ids, prompt_len, offsets, tokens) -> None:
+        """Fill slots from their requests' histories (host arrays, CSR).
+
+        Seed ``j`` fills slot ``slot_ids[j]`` from ``tokens[offsets[j]:offsets[j+1]]``,
+        whose first ``prompt_len[j]`` are the prompt and the rest outputs. A slot's old
+        content (a previous owner's) is wiped first. Runs on the current stream, before
+        the step's forward.
+        """
+        slot_ids = np.asarray(slot_ids, dtype=np.int64).reshape(-1)
+        n = slot_ids.size
+        if n == 0:
+            return
+        prompt_len = np.asarray(prompt_len, dtype=np.int64).reshape(-1)[:n]
+        offsets = np.asarray(offsets, dtype=np.int64).reshape(-1)[:n + 1]
+        tokens = np.asarray(tokens, dtype=np.int64).reshape(-1)[:int(offsets[-1])]
+        if tokens.size and (tokens.min() < 0 or tokens.max() >= self.vocab):
+            raise ValueError(
+                f"penalty seed tokens lie outside the vocabulary [0, {self.vocab})")
+        self._grow(int(slot_ids.max()) + 1)
+        lens = np.diff(offsets)
+        owner = np.repeat(slot_ids, lens)
+        pos = np.arange(tokens.size, dtype=np.int64) - np.repeat(offsets[:-1], lens)
+        in_prompt = pos < np.repeat(prompt_len, lens)
+        # Output counts per (slot, token), on the host: the seed is the one place the
+        # whole history is at hand.
+        out_key = owner[~in_prompt] * self.vocab + tokens[~in_prompt]
+        keys, cnt = np.unique(out_key, return_counts=True)
+        p_key = np.unique(owner[in_prompt] * self.vocab + tokens[in_prompt])
+        packed = np.concatenate([slot_ids, keys, np.minimum(cnt, COUNT_MAX), p_key])
+        dev = _to_device(packed, self.device)
+        s_t = dev[:n]
+        k_t = dev[n:n + keys.size]
+        c_t = dev[n + keys.size:n + 2 * keys.size]
+        p_t = dev[n + 2 * keys.size:]
+        self.count.index_fill_(0, s_t, 0)
+        self.prompt_seen.index_fill_(0, s_t, False)
+        if keys.size:
+            self.count.view(-1).index_copy_(0, k_t, c_t.to(torch.int16))
+        if p_key.size:
+            self.prompt_seen.view(-1).index_fill_(0, p_t, True)
+
+    def apply(self, logits: torch.Tensor, step: PenaltyStep) -> torch.Tensor:
+        """``logits`` (``[B, vocab]``, any float dtype) with the step's penalties applied,
+        as a new fp32 tensor. Rows without a penalty come out as ``logits.float()``, bit
+        for bit (no NaN guard: the pick that reads them guards as it did before). The
+        penalised rows get the NaN guard and the penalties. ``logits`` itself is never
+        written.
+
+        ``step.grammar_mask`` is applied after the penalties, to every row. A penalty scales
+        a masked entry like any other: at repetition 1e-4 the -65,504 of an fp16 mask becomes
+        -6.6, above an allowed token at -20. Masked last, on fp32, an entry is -1e38, below
+        every value a penalty the server accepts can give (at most 1e30 times the logit).
+
+        One ``[B, vocab]`` fp32 copy; everything else is ``[P, vocab]`` over the penalised
+        rows, in place where possible."""
+        out = logits.float()
+        if out is logits:
+            out = out.clone()
+        # The logits may be wider than the vocabulary the state was sized for (an output
+        # layer padded past the tokenizer) or narrower; a column past either never holds a
+        # history token, so only the common width is penalised.
+        w = min(int(out.shape[1]), self.vocab)
+        # sub: the penalised rows. With every row penalised it is ``out`` itself, and the
+        # in-place ops below write ``out`` directly; otherwise an owned [P, vocab] copy.
+        sub = out if step.rows is None else out.index_select(0, step.rows)
+        torch.nan_to_num_(sub, nan=0.0, posinf=1e4, neginf=-1e4)
+        head = sub[:, :w]
+        cnt = self.count.index_select(0, step.slots)[:, :w]
+        in_out = cnt > 0
+        if step.use_rep:
+            seen = self.prompt_seen.index_select(0, step.slots)[:, :w]
+            seen |= in_out
+            scaled = torch.where(head > 0, head / step.rep, head * step.rep)
+            head.copy_(torch.where(seen, scaled, head))
+            del scaled, seen
+        if step.use_freq:
+            head.sub_(step.freq * cnt)
+        if step.use_pres:
+            head.sub_(step.pres * in_out)
+        if step.rows is not None:
+            out.index_copy_(0, step.rows, sub)
+        if step.grammar_mask is not None:
+            _cops.apply_grammar_penalty(out, step.grammar_mask)
+        return out
+
+    def update(self, step: PenaltyStep, tokens: torch.Tensor) -> None:
+        """Add each penalised row's sampled token (``tokens``: ``[B]``, the whole step) to
+        its slot's count. A request has one row per step, so the (slot, token) pairs are
+        distinct and a gather then scatter needs no atomics."""
+        tok = tokens.reshape(-1)
+        if step.rows is not None:
+            tok = tok.index_select(0, step.rows)
+        # A token past the state's vocabulary (a padded output entry) is never counted.
+        tok = tok.long().clamp(max=self.vocab - 1)
+        flat = step.slots * self.vocab + tok.long()
+        view = self.count.view(-1)
+        cur = view.index_select(0, flat)
+        # Clamp first: the count is int16, and 32,767 + 1 wraps to -32,768.
+        view.index_copy_(0, flat, torch.clamp(cur, max=COUNT_MAX - 1) + 1)
+
+
+def seed_from_batch(state_holder, batch, vocab: int, device) -> None:
+    """Run the step's slot seeds, if it carries any, on ``state_holder._penalty_state``
+    (created here on the first seed). Called once per step at the forward's entry, before
+    any forward or replay, so the sub-batches of a split step never seed again."""
+    if batch is None:
+        return
+    seeds = batch.get("penalty_seed_slots")
+    if seeds is None:
+        return
+    st = getattr(state_holder, "_penalty_state", None)
+    if st is None:
+        st = PenaltyState(vocab, device, int(batch["penalty_num_slots"]))
+        state_holder._penalty_state = st
+    st.seed(seeds, batch["penalty_seed_prompt_len"], batch["penalty_seed_offsets"],
+            batch["penalty_seed_tokens"])

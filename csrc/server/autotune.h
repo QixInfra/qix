@@ -55,7 +55,7 @@ struct AutoTuneSettings {
   int64_t cached_planes = -1;     // TND_V4_WINDOW_PLANES_CACHED in effect; -1 = unknown
   bool pinned_max_prefill_seqs = false; // the operator set TND_MAX_PREFILL_SEQS or the flag
   bool pinned_cached_planes = false;    // the operator set TND_V4_WINDOW_PLANES_CACHED
-  // Rule 4 ( D7). The largest CUDA-graph decode bucket that actually captured
+  // Rule 4 ( D7). The largest CUDA-graph decode bucket that actually captured,
   // exported by serve.py after warmup as TND_DECODE_GRAPH_MAX_BUCKET. 0 = unknown, and rule 4
   // then bounds by kMaxSupportedRows alone. A cap above this bucket decodes eagerly: on an
   // A100-40 on 2026-08-02, raising max_num_seqs 128 -> 256 collapsed graph-executed decode work

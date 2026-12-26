@@ -2,7 +2,8 @@
 
 Qwen3.6-35B-A3B-FP8 on 1x H100 chose 295 rows from the H200 decode price
 and held 17.89 GiB of linear state for them while it served 32. The H100 now scales the H200's
-real price by its own measured dummy-row replay prices. The H200 keeps its 295 rows.
+real price by its own measured dummy-row replay prices; since 2026-12-24 it has its own real-row
+price (8.7846 + 0.1219 ms x rows). The H200 keeps its 295 rows.
 
     PYTHONPATH=python python3 -m pytest tests/test_serve_hybrid_chunk.py -q
 """
@@ -32,11 +33,14 @@ class HybridDecodePrice(unittest.TestCase):
         self.assertEqual((a, c), (15.20, 0.4633))
         self.assertEqual(serve.hybrid_decode_saturation_rows(a, c), 295)
         self.assertIn("measured on 1x H200", src)
+        # 1x H100 now has its own real-row price
+        # (2026-12-24): the scaled H200 price it replaced (17.12 + 0.8276 ms x rows, 186 rows) had
+        # about seven times the measured slope.
         a, c, src = serve.hybrid_decode_price("h100")
-        self.assertAlmostEqual(a, 17.12, delta=0.01)
-        self.assertAlmostEqual(c, 0.8276, delta=0.0005)
-        self.assertEqual(serve.hybrid_decode_saturation_rows(a, c), 186)
-        self.assertIn("UNMEASURED on h100: the 1x H200 decode price scaled by", src)
+        self.assertEqual((a, c), (8.7846, 0.1219))
+        self.assertEqual(serve.hybrid_decode_saturation_rows(a, c), 648)
+        self.assertIn("measured on 1x H100 with real rows", src)
+        self.assertNotIn("UNMEASURED", src)
         # a family with no measurement falls back to the H200 price, and says so
         a, c, src = serve.hybrid_decode_price("b200")
         self.assertEqual((a, c), (15.20, 0.4633))

@@ -268,7 +268,7 @@ def paged_attention_v1_fits(head_size: int, block_size: int, max_num_blocks_per_
 # context (HEAD_SIZE*4 + 512*4 B):
 #   - until 2026-12-17 its reduce step counted partitions as ceil(seq_len / HEAD_SIZE), so
 #     the shorter rows of a mixed-length batch read partition slots nobody wrote. It counts
-# ceil(seq_len / PARTITION_SIZE) now; a GPU run has not checked it yet
+# ceil(seq_len / PARTITION_SIZE) now; a GPU run has not checked it yet;
 #   - it has no fp8 KV kernel (it passes k_scale = v_scale = nullptr) and no block_size 8;
 #   - it caps a sequence at 128 partitions, 65,536 tokens (csrc/torch_bindings.cpp).
 # So the host makes FlashInfer serve every decode step when v1 does not fit (the model runner
@@ -351,7 +351,7 @@ def _v2_available() -> bool:
         return False
 
 
-# P1 (qwen-a100 client gap, plan 2026-06-15): route prompt-prefill rows through
+# Route prompt-prefill rows through
 # FlashInfer's BatchPrefillWithPagedKVCache wrapper instead of the in-tree
 # `flash_attn_varlen_func`. DEFAULT-ON globally — this is the faster prefill
 # path. Eager torch-SDPA / flash_attn varlen is OPT-OUT via

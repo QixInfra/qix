@@ -3753,6 +3753,144 @@ TEST(PrefillBudgetModelTest, BadSamplesAndIllPosedFitsAreNotReady) {
   }
 }
 
+namespace {
+
+// One gpt-oss run on 1x H100
+// had 1,016 prompt steps and 120,993 decode-only steps, so 119
+// decode-only steps follow each prompt step. 213 of the prompt steps started
+// past context 0 (the depth-sample count its last log line printed), so about
+// one prompt step in five carries depth work. The true cost is in the range
+// that run's `step-time model` lines printed: a about 9 ms, b about 0.031 ms
+// per prompt row, c 0.3-0.5 ms per decode row, d about 0.8 ms per 1,000 rows
+// per 1,000 tokens of context.
+constexpr int kLongRunPromptSteps = 1016;
+constexpr int kLongRunDecodeGap = 119;
+constexpr double kLongRunDeepShare = 213.0 / 1016.0;
+
+struct LongRunCost {
+  double a = 9.0;
+  double b = 0.031;
+  double c = 0.4;
+  double d = 0.8 / (1000.0 * 1000.0);
+  double ms(int32_t rows, int32_t decode, double work) const {
+    return a + b * rows + c * decode + d * work;
+  }
+};
+
+// A deterministic number in [0, 1) for integer k (the splitmix64 finaliser).
+double unitHash(uint64_t k) {
+  k += 0x9e3779b97f4a7c15ULL;
+  k = (k ^ (k >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  k = (k ^ (k >> 27)) * 0x94d049bb133111ebULL;
+  k ^= k >> 31;
+  return static_cast<double>(k >> 11) / 9007199254740992.0;  // / 2^53
+}
+
+// Feeds `prompt_steps` prompt steps, each followed by `gap` decode-only steps.
+// A prompt step carries 1..8,192 prompt rows next to 1..64 decode rows; a
+// share kLongRunDeepShare of them start at context 1..32,767, the rest at 0
+// (W = 0). A decode-only step carries 1..64 decode rows. Every time has a
+// deterministic noise of up to +-3 %. `step` numbers the steps across calls,
+// so a second call continues the same sequence. after_step(prompt_steps_so_far)
+// runs after every step.
+template <typename F>
+void feedLongDecodeRun(PrefillBudgetModel &m, const LongRunCost &cost, int prompt_steps,
+                       int gap, uint64_t &step, const F &after_step) {
+  for (int p = 0; p < prompt_steps; ++p) {
+    for (int g = 0; g <= gap; ++g, ++step) {
+      const bool prompt = g == 0;
+      const uint64_t h = step * 5;
+      const int32_t rows = prompt ? 1 + static_cast<int32_t>(8192.0 * unitHash(h)) : 0;
+      const bool deep = prompt && unitHash(h + 4) < kLongRunDeepShare;
+      const int32_t depth = deep ? 1 + static_cast<int32_t>(32767.0 * unitHash(h + 1)) : 0;
+      const int32_t decode = 1 + static_cast<int32_t>(64.0 * unitHash(h + 2));
+      const double work = static_cast<double>(rows) * depth;
+      const double noise = 1.0 + 0.03 * (2.0 * unitHash(h + 3) - 1.0);
+      m.observe_at_depth(rows, decode, work, cost.ms(rows, decode, work) * noise);
+      after_step(p + 1);
+    }
+  }
+}
+
+} // namespace
+
+// That run had the depth fit in use in 6-7 of about 31 log lines.
+// 119 decode-only steps between two prompt steps MUST NOT wash out what the
+// prompt steps taught the fit. After the first 32 prompt steps (and, for the
+// depth fit, once kMinDepthSamples prompt steps carried depth work) both fits
+// are ready at every step, d stays within 20 % of its true value at every
+// step, and the coefficients end near the true cost. With one memory for both
+// kinds of step (before 2026-12-23), d missed its true value by up to 7.3
+// times that value, and the depth fit was not ready in 5,697 of 115,920
+// checks.
+TEST(PrefillBudgetModelTest, DepthFitStaysReadyThroughLongDecodeRuns) {
+  PrefillBudgetModel m;
+  const LongRunCost cost;
+  uint64_t step = 0;
+  int64_t checks = 0, depth_checks = 0, depth_not_ready = 0, not_ready = 0;
+  double worst_d = 0.0;
+  feedLongDecodeRun(m, cost, kLongRunPromptSteps, kLongRunDecodeGap, step,
+                    [&](int prompt_steps) {
+                      if (prompt_steps <= 32)
+                        return;
+                      ++checks;
+                      not_ready += m.ready() ? 0 : 1;
+                      if (m.depth_samples() < PrefillBudgetModel::kMinDepthSamples)
+                        return;
+                      ++depth_checks;
+                      depth_not_ready += m.depth_ready() ? 0 : 1;
+                      worst_d = std::max(worst_d, std::fabs(m.depth_d() - cost.d) / cost.d);
+                    });
+  EXPECT_EQ(m.samples(), int64_t{kLongRunPromptSteps} * (kLongRunDecodeGap + 1));
+  // About 213 of the 1,016 prompt steps carried depth work.
+  EXPECT_GT(m.depth_samples(), 180);
+  EXPECT_LT(m.depth_samples(), 250);
+  // The 16th depth sample arrives long before the last prompt step.
+  ASSERT_GT(depth_checks, checks / 2);
+  EXPECT_EQ(not_ready, 0) << "of " << checks << " checks";
+  EXPECT_EQ(depth_not_ready, 0) << "of " << depth_checks << " checks";
+  EXPECT_LT(worst_d, 0.20);
+  ASSERT_TRUE(m.depth_ready());
+  EXPECT_NEAR(m.depth_d(), cost.d, 0.10 * cost.d);
+  EXPECT_NEAR(m.depth_b(), cost.b, 0.10 * cost.b);
+  // The decode-only steps still teach the decode step, a + c*D.
+  EXPECT_NEAR(m.depth_a(), cost.a, 0.10 * cost.a);
+  EXPECT_NEAR(m.depth_c(), cost.c, 0.05 * cost.c);
+  for (const int32_t dec : {1, 32, 64})
+    EXPECT_NEAR(m.decode_step_ms(dec), cost.a + cost.c * dec,
+                0.03 * (cost.a + cost.c * dec))
+        << "decode rows " << dec;
+}
+
+// The fit still follows a real change of cost: the per-row cost doubles after
+// the long run. A prompt sample keeps 0.99^k of its weight after k more
+// prompt steps. After 230 of them the old samples hold 0.99^230 = 0.099 of
+// the prompt memory's weight, which leaves b at most about 5 % under the new
+// value. Both fits stay ready through the change. The old prompt samples still
+// pull on a and c then: a reads 10.5 ms for a true 9.0. What the scheduler uses
+// is the decode step a + c*D, which is within 5 % at 32 and 64 decode rows.
+TEST(PrefillBudgetModelTest, DepthFitFollowsADoubledRowCost) {
+  PrefillBudgetModel m;
+  LongRunCost cost;
+  uint64_t step = 0;
+  feedLongDecodeRun(m, cost, kLongRunPromptSteps, kLongRunDecodeGap, step, [](int) {});
+  ASSERT_TRUE(m.depth_ready());
+  ASSERT_NEAR(m.depth_b(), cost.b, 0.10 * cost.b);
+  cost.b *= 2.0;
+  int64_t not_ready = 0;
+  feedLongDecodeRun(m, cost, 230, kLongRunDecodeGap, step, [&](int) {
+    not_ready += (m.depth_ready() && m.ready()) ? 0 : 1;
+  });
+  EXPECT_EQ(not_ready, 0);
+  ASSERT_TRUE(m.depth_ready());
+  EXPECT_NEAR(m.depth_b(), cost.b, 0.10 * cost.b);
+  EXPECT_NEAR(m.depth_d(), cost.d, 0.10 * cost.d);
+  for (const int32_t dec : {32, 64})
+    EXPECT_NEAR(m.decode_step_ms(dec), cost.a + cost.c * dec,
+                0.05 * (cost.a + cost.c * dec))
+        << "decode rows " << dec;
+}
+
 // --- L1 `cut` in the scheduler -----------------------------------------------
 
 TEST_F(PrefillChunkBucketTest, BucketListIsSortedPositiveAndDeduplicated) {
@@ -5852,6 +5990,32 @@ TEST(RequestPriority, FitCapRefusalPreemptsALargerValue) {
   EXPECT_EQ(s.get_request(2).status, RequestState::WAITING);
 }
 
+// The output reserve rises as rows leave (OutputReserve). One finished answer of
+// 100 tokens gives mean 100, spread 100: 300 / 242 / 216 tokens for 1 / 2 / 3 rows.
+// Running: request 2 (value 0, 21 blocks) and request 3 (value 5, 18 blocks), pool 39.
+// The arrival needs 18 blocks beside both, but 20 once request 3 is gone, and
+// 21 + 20 > 39: pausing request 3 would not admit it, so nothing is paused.
+TEST(RequestPriority, ArrivalCountsTheReserveOfTheRowsThatStay) {
+  BlockManager bm(39, 16, 32, false);
+  SchedulerCore s(bm, 4096, 32, 16, false);
+  s.set_fit_cap(true);
+  add_prio(s, 1, 32, 0, 100);
+  for (int step = 0; step < 200 && s.num_running() + s.num_waiting() > 0; ++step)
+    prio_fold(s, s.schedule());
+  ASSERT_EQ(s.fit_output_finishes(), 1);
+  ASSERT_DOUBLE_EQ(s.fit_output_estimate(), 100.0);
+  add_prio(s, 2, 32, 0, 1000);
+  prio_fold(s, s.schedule());
+  add_prio(s, 3, 32, 5, 1000);
+  prio_fold(s, s.schedule());
+  ASSERT_EQ(s.num_running(), 2);
+  ASSERT_EQ(s.running_need_blocks(), 39);
+  add_prio(s, 4, 64, 0, 1000);
+  const auto &r = s.schedule();
+  EXPECT_TRUE(preempted_ids(r).empty());
+  EXPECT_EQ(s.get_request(3).status, RequestState::RUNNING);
+}
+
 void add_tokens(SchedulerCore &s, uint64_t id, const std::vector<int32_t> &t,
                 int32_t prio, int32_t max_output) {
   s.add_request(id, t.data(), static_cast<int32_t>(t.size()), max_output,
@@ -5976,6 +6140,541 @@ TEST(SchedulerLpmKey, UpdatePriorityIfChangedCountsOnlyAMovedKey) {
   EXPECT_EQ(pq.pop().second, 0);
   EXPECT_EQ(pq.pop().second, 1);
   EXPECT_EQ(pq.pop().second, 2);
+}
+
+TEST(PrefixCohortCoadmission, IndexTracksLifecycleWithoutLeaks) {
+  PrefixCohortIndex idx;
+  const PrefixCohortIndex::Key kA{11, 22};
+  const PrefixCohortIndex::Key kB{33, 44};
+
+  idx.add_waiting(0, kA);
+  idx.add_waiting(1, kA);
+  idx.add_waiting(2, kB);
+  EXPECT_EQ(idx.active_cohort_count(), 0);
+  EXPECT_EQ(idx.tracked_cohort_count(), 2);
+  EXPECT_EQ(idx.total_waiting_tracked(), 3);
+  EXPECT_EQ(idx.total_running_tracked(), 0);
+
+  // Admit req 0 -> cohort kA becomes active (1 running, 1 waiting).
+  idx.on_admit(0, kA);
+  EXPECT_EQ(idx.active_cohort_count(), 1);
+  EXPECT_TRUE(idx.is_waiting_in_active_cohort(1));
+  EXPECT_FALSE(idx.is_waiting_in_active_cohort(2));
+  EXPECT_EQ(idx.pick_active_waiter([](int32_t) { return true; }), 1);
+
+  // Preempt req 0 -> cohort kA has 0 running, 2 waiting (inactive again).
+  idx.on_preempt(0, kA);
+  EXPECT_EQ(idx.active_cohort_count(), 0);
+  EXPECT_EQ(idx.waiting_count(kA), 2);
+  EXPECT_EQ(idx.running_count(kA), 0);
+
+  // Admit req 1, abort waiting req 0, remove running req 1, abort req 2.
+  idx.on_admit(1, kA);
+  EXPECT_EQ(idx.active_cohort_count(), 1);
+  idx.remove_waiting(0);
+  EXPECT_EQ(idx.active_cohort_count(), 0);
+  idx.remove_running(1);
+  idx.remove_waiting(2);
+  EXPECT_EQ(idx.tracked_cohort_count(), 0);
+  EXPECT_EQ(idx.total_running_tracked(), 0);
+  EXPECT_EQ(idx.total_waiting_tracked(), 0);
+  EXPECT_FALSE(idx.has_active_waiter());
+
+  // Depth K=2 distinguishes prompts sharing block 0 but differing at block 1.
+  BlockManager bm(64, 16, 16, true);
+  SchedulerCore sched(bm, 512, 4, 16, true);
+  sched.set_cohort_coadmission(true, /*depth_blocks=*/2, /*max_defer_steps=*/4);
+  std::vector<int32_t> p1(32, 7), p2(32, 7);
+  for (int i = 16; i < 32; ++i) p2[i] = 99;
+  sched.add_request(1, p1.data(), 32, 2);
+  sched.add_request(2, p2.data(), 32, 2);
+  EXPECT_EQ(sched.cohort_coadmission_stats().tracked_cohorts, 2);
+  sched.abort_request(1);
+  sched.abort_request(2);
+  EXPECT_EQ(sched.cohort_coadmission_stats().tracked_cohorts, 0);
+}
+
+TEST(PrefixCohortCoadmission, BoundedDeferralAndZeroSteadyReorders) {
+  auto make_prompt = [](int32_t prefix_tag, int32_t suffix_tag) {
+    std::vector<int32_t> t(64); // 1 shared block = 25% < 50% (fair first-turn FCFS)
+    for (int i = 0; i < 16; ++i) t[i] = prefix_tag * 100 + i;
+    for (int i = 16; i < 64; ++i) t[i] = suffix_tag * 1000 + i;
+    return t;
+  };
+
+  auto run_fair_case = [&](bool cohort_on, int32_t max_defer) {
+    BlockManager bm(256, 16, 32, true);
+    SchedulerCore sched(bm, 1024, /*max_num_seqs=*/2, 16, true);
+    sched.enable_lpm_scheduling(true);
+    sched.set_kv_fair_admission(true);
+    if (cohort_on)
+      sched.set_cohort_coadmission(true, /*depth_blocks=*/1, max_defer);
+
+    auto pA0 = make_prompt(1, 1);
+    sched.add_request(1, pA0.data(), 64, 25);
+    const auto &s0 = sched.schedule();
+    EXPECT_EQ(s0.num_scheduled, 1);
+    uint64_t fids[] = {1};
+    int32_t ftoks[] = {5};
+    bool ffin[] = {false};
+    sched.update_from_output(ModelOutput{1, fids, nullptr, ftoks, ffin});
+
+    const int64_t qstep = bm.clock();
+    auto pSolo = make_prompt(9, 1);
+    sched.add_request(2, pSolo.data(), 64, 5);
+    for (uint64_t id = 3; id <= 8; ++id) {
+      auto pA = make_prompt(1, static_cast<int32_t>(id));
+      sched.add_request(id, pA.data(), 64, 5);
+    }
+
+    int64_t solo_wait = -1;
+    std::vector<uint64_t> admit_order;
+    absl::flat_hash_map<uint64_t, int32_t> left;
+    left[1] = 20; // keep A0 running so cohort A stays active
+    for (int step = 0; step < 30; ++step) {
+      const auto &res = sched.schedule();
+      if (res.num_scheduled == 0)
+        break;
+      std::vector<uint64_t> ids;
+      std::vector<int32_t> toks;
+      auto fin_buf = std::make_unique<bool[]>(res.num_scheduled);
+      for (int32_t i = 0; i < res.num_scheduled; ++i) {
+        uint64_t id = res.req_ids[i];
+        if (res.is_new_request[i]) {
+          admit_order.push_back(id);
+          left[id] = 1;
+          if (id == 2)
+            solo_wait = bm.clock() - qstep;
+        }
+        ids.push_back(id);
+        toks.push_back(7);
+        fin_buf[i] = (--left[id] <= 0);
+      }
+      sched.update_from_output(
+          ModelOutput{res.num_scheduled, ids.data(), nullptr, toks.data(),
+                      fin_buf.get()});
+    }
+    return std::tuple{admit_order, solo_wait, sched.cohort_coadmission_stats()};
+  };
+
+  auto [off_order, off_wait, off_stats] = run_fair_case(false, 3);
+  EXPECT_EQ(off_stats.cohort_admits, 0);
+  EXPECT_EQ(off_stats.defer_cap_hits, 0);
+  EXPECT_EQ(off_stats.tracked_cohorts, 0);
+  ASSERT_FALSE(off_order.empty());
+  EXPECT_EQ(off_order[0], 2u);
+  EXPECT_EQ(off_wait, 1); // clock ticks once at entry to the next schedule()
+
+  auto [on_order, on_wait, on_stats] = run_fair_case(true, 3);
+  EXPECT_GT(on_stats.cohort_admits, 0);
+  EXPECT_GT(on_stats.defer_cap_hits, 0);
+  ASSERT_FALSE(on_order.empty());
+  EXPECT_NE(on_order[0], 2u);
+  // The cap counts from the first deferral (one step after queueing), so H
+  // waits at most 1 + max_defer steps.
+  EXPECT_LE(on_wait, 1 + 3);
+  EXPECT_EQ(on_stats.tracked_cohorts, 0);
+  EXPECT_EQ(on_stats.active_cohorts, 0);
+
+  // Verify F6: steady waiting queue with cohort co-admission ON adds 0 LPM reorders.
+  {
+    BlockManager bm(256, 16, 32, true);
+    SchedulerCore sched(bm, 1024, /*max_num_seqs=*/1, 16, true);
+    sched.enable_lpm_scheduling(true);
+    sched.set_cohort_coadmission(true, 1, 2);
+    auto pA = make_prompt(1, 1);
+    auto pS = make_prompt(2, 2);
+    auto pB = make_prompt(1, 3);
+    sched.add_request(1, pA.data(), 64, 10);
+    sched.add_request(2, pS.data(), 64, 10);
+    sched.add_request(3, pB.data(), 64, 10);
+    sched.schedule();
+    const int64_t r0 = sched.lpm_reorders();
+    for (int i = 0; i < 5; ++i) {
+      uint64_t ids[] = {1};
+      int32_t toks[] = {9};
+      bool fin[] = {false};
+      sched.update_from_output(ModelOutput{1, ids, nullptr, toks, fin});
+      sched.schedule();
+    }
+    EXPECT_EQ(sched.lpm_reorders(), r0);
+  }
+
+  // Verify priority class boundary: lower-priority cohort waiter cannot bypass
+  // a higher-priority solo waiter.
+  {
+    BlockManager bm(128, 16, 16, true);
+    SchedulerCore sched(bm, 512, /*max_num_seqs=*/2, 16, true);
+    sched.set_cohort_coadmission(true, 1, 10);
+    auto pA0 = make_prompt(1, 1);
+    auto pHi = make_prompt(9, 2);
+    auto pLo = make_prompt(1, 3);
+    sched.add_request(1, pA0.data(), 64, 4, TaskType::GENERATE, nullptr, 0, 0, 0, 0, 0, 0);
+    sched.schedule();
+    uint64_t ids[] = {1};
+    int32_t toks[] = {1};
+    bool fin[] = {false};
+    sched.update_from_output(ModelOutput{1, ids, nullptr, toks, fin});
+    sched.add_request(2, pHi.data(), 64, 4, TaskType::GENERATE, nullptr, 0, 0, 0, 0, 0, 0);
+    sched.add_request(3, pLo.data(), 64, 4, TaskType::GENERATE, nullptr, 0, 0, 0, 0, 0, 5);
+    const auto &res = sched.schedule();
+    bool saw_hi = false, saw_lo = false;
+    for (int32_t i = 0; i < res.num_scheduled; ++i) {
+      if (res.req_ids[i] == 2) saw_hi = true;
+      if (res.req_ids[i] == 3) saw_lo = true;
+    }
+    EXPECT_TRUE(saw_hi);
+    EXPECT_FALSE(saw_lo);
+  }
+}
+
+TEST(PrefixCohortCoadmission, FailedOverrideRollsBackBlocksAndClearsComputedTokens) {
+  auto make_blk = [](int32_t tag, int32_t n_blocks) {
+    std::vector<int32_t> t(n_blocks * 16);
+    for (int i = 0; i < n_blocks * 16; ++i)
+      t[i] = tag * 1000 + i;
+    return t;
+  };
+  auto make_with_prefix = [](int32_t pfx, int32_t sfx, int32_t n_blocks) {
+    std::vector<int32_t> t(n_blocks * 16);
+    for (int i = 0; i < 16; ++i)
+      t[i] = pfx * 1000 + i;
+    for (int i = 16; i < n_blocks * 16; ++i)
+      t[i] = sfx * 10000 + i;
+    return t;
+  };
+
+  // Pool has 8 blocks. A0 (28 tokens -> 2 blocks, stays inside block 1 during
+  // decode) holds shared prefix P0 + unique block; B (76 tokens -> 5 blocks,
+  // stays inside block 4 during decode) holds 5 blocks -> 1 block free. C
+  // shares P0 (cached=1) and needs 5 more blocks (prompt=6 blocks), so
+  // allocate_slots fails with !alloc.success.
+  BlockManager bm(8, 16, 16, true);
+  SchedulerCore sched(bm, 1024, /*max_num_seqs=*/3, 16, true);
+  sched.set_cohort_coadmission(true, /*depth_blocks=*/1, /*max_defer_steps=*/4);
+
+  auto pA0 = make_with_prefix(1, 1, 2);
+  pA0.resize(28);
+  auto pB = make_blk(2, 5);
+  pB.resize(76);
+  auto pH = make_blk(3, 2);
+  auto pC = make_with_prefix(1, 9, 6);
+
+  sched.add_request(1, pA0.data(), static_cast<int32_t>(pA0.size()), 10);
+  sched.add_request(2, pB.data(), static_cast<int32_t>(pB.size()), 10);
+  const auto &s0 = sched.schedule();
+  ASSERT_EQ(s0.num_scheduled, 2);
+  uint64_t ids0[] = {1, 2};
+  int32_t toks0[] = {5, 6};
+  bool fin0[] = {false, false};
+  sched.update_from_output(ModelOutput{2, ids0, nullptr, toks0, fin0});
+  ASSERT_EQ(bm.num_free_blocks(), 1);
+
+  // Queue solo H first, then cohort-A C.
+  sched.add_request(3, pH.data(), static_cast<int32_t>(pH.size()), 4);
+  sched.add_request(4, pC.data(), static_cast<int32_t>(pC.size()), 4);
+
+  // Step 2: C overrides H, fast-forwards to 16 (cached=1), fails allocate_slots.
+  const auto &s1 = sched.schedule();
+  ASSERT_EQ(s1.num_scheduled, 2); // only A0 and B run
+  EXPECT_EQ(bm.num_free_blocks(), 1); // zero leaked blocks
+  EXPECT_EQ(sched.get_request(4).num_computed_tokens, 0);
+  int32_t c_held = -1;
+  bm.get_request_blocks(3, &c_held); // req 4 sits in index 3
+  EXPECT_EQ(c_held, 0);
+  EXPECT_EQ(sched.get_request(3).status, RequestState::WAITING);
+  EXPECT_EQ(sched.get_request(4).status, RequestState::WAITING);
+  EXPECT_EQ(sched.cohort_coadmission_stats().cohort_admits, 0);
+  EXPECT_EQ(bm.debug_validate_block_refs(), "");
+
+  // Step 3: B finishes (freeing 5 blocks -> 6 free total). The failed override
+  // in step 2 admitted nothing, so H has not been deferred yet and a cap above 0
+  // would still let C pass it. With max_defer_steps=0 the cap protects H, and
+  // waiting_has_partial is false (C was rolled back to 0), so H MUST be
+  // admitted first.
+  sched.set_cohort_coadmission(true, /*depth_blocks=*/1, /*max_defer_steps=*/0);
+  bool fin1[] = {false, true};
+  sched.update_from_output(ModelOutput{2, ids0, nullptr, toks0, fin1});
+  const auto &s2 = sched.schedule();
+  bool saw_h = false, saw_c = false;
+  for (int32_t i = 0; i < s2.num_scheduled; ++i) {
+    if (s2.req_ids[i] == 3) saw_h = true;
+    if (s2.req_ids[i] == 4) saw_c = true;
+  }
+  EXPECT_TRUE(saw_h);
+  EXPECT_FALSE(saw_c); // H took 2 of 6 free blocks; C needs 5
+  EXPECT_EQ(bm.num_free_blocks(), 4);
+  // Note: on step 3, H is protected by the zero cap, so C was tried as the
+  // normal (non-override) queue head after H admitted, sharing block 0 with A0
+  // (prefix cache sharing triggers debug_validate_block_refs's non-COW check).
+}
+
+TEST(PrefixCohortCoadmission, SkippedOverrideLeavesHoldsAndStayPinsUntouched) {
+  auto make_blk = [](int32_t pfx, int32_t sfx, int32_t n_blocks) {
+    std::vector<int32_t> t(n_blocks * 16);
+    for (int i = 0; i < 16; ++i)
+      t[i] = pfx * 1000 + i;
+    for (int i = 16; i < n_blocks * 16; ++i)
+      t[i] = sfx * 10000 + i;
+    return t;
+  };
+
+  // Part A: stay-set pin on finished conversation P must survive a skipped
+  // cohort override that fails allocate_slots.
+  {
+    BlockManager bm(6, 16, 16, true);
+    SchedulerCore sched(bm, 1024, /*max_num_seqs=*/3, 16, true);
+    sched.enable_lpm_scheduling(true);
+    sched.set_fit_cap(true);
+    sched.set_kv_stay_set(true);
+    sched.set_kv_fair_admission(true);
+    sched.set_cohort_coadmission(true, /*depth_blocks=*/1, /*max_defer_steps=*/4);
+
+    // Finish turn 1 of conversation P (2 blocks, unique prefix 5) to pin it.
+    auto pP1 = make_blk(5, 1, 2);
+    sched.add_request(1, pP1.data(), static_cast<int32_t>(pP1.size()), 1);
+    ASSERT_EQ(sched.schedule().num_scheduled, 1);
+    uint64_t id1[] = {1};
+    int32_t tok1[] = {7};
+    bool fin1[] = {true};
+    sched.update_from_output(ModelOutput{1, id1, nullptr, tok1, fin1});
+    const auto st_pin = sched.stay_set_stats();
+    // Now run anchor A0 (28 tokens -> 2 blocks, stays inside block 1 on decode).
+    auto pA0 = make_blk(1, 1, 2);
+    pA0.resize(28);
+    sched.add_request(2, pA0.data(), static_cast<int32_t>(pA0.size()), 10);
+    ASSERT_EQ(sched.schedule().num_scheduled, 1);
+    uint64_t id2[] = {2};
+    bool fin2[] = {false};
+    sched.update_from_output(ModelOutput{1, id2, nullptr, tok1, fin2});
+    // Waiter H (solo, 4 blocks) and waiter C (cohort A, 5 blocks -> needs more
+    // free blocks than remain without dropping P's pin).
+    auto pH = make_blk(9, 1, 4);
+    auto pC = make_blk(1, 9, 5);
+    sched.add_request(3, pH.data(), static_cast<int32_t>(pH.size()), 2);
+    sched.add_request(4, pC.data(), static_cast<int32_t>(pC.size()), 2);
+    const int64_t pressure_before = sched.stay_set_stats().pressure;
+    sched.schedule();
+    EXPECT_EQ(sched.stay_set_stats().pressure, pressure_before);
+    EXPECT_EQ(sched.stay_set_stats().pinned, st_pin.pinned);
+    EXPECT_EQ(bm.debug_validate_block_refs(), "");
+  }
+
+  // Part B: LPM hold on head H (and on C itself) must survive a skipped cohort
+  // override when C cannot fit without dropping H's hold.
+  {
+    BlockManager bm(8, 16, 16, true);
+    SchedulerCore sched(bm, 1024, /*max_num_seqs=*/3, 16, true);
+    sched.enable_lpm_scheduling(true);
+    sched.set_fit_cap(true);
+    sched.set_lpm_hold(true);
+    sched.set_kv_fair_admission(true);
+    sched.set_cohort_coadmission(true, /*depth_blocks=*/1, /*max_defer_steps=*/4);
+
+    // Cache Q0 (2 blocks, identical tokens for both blocks of Q0) by finishing
+    // a short request so H shares both full blocks (2 / 7 = 28% < 50%).
+    auto pQ = make_blk(7, 1, 2);
+    sched.add_request(1, pQ.data(), static_cast<int32_t>(pQ.size()), 1);
+    ASSERT_EQ(sched.schedule().num_scheduled, 1);
+    uint64_t id1[] = {1};
+    int32_t tok1[] = {3};
+    bool fin1[] = {true};
+    sched.update_from_output(ModelOutput{1, id1, nullptr, tok1, fin1});
+
+    // Run A0 (28 tokens -> 2 blocks, prefix 1) so Phase 1 allocates no new
+    // block while decoding and cohort A stays active.
+    auto pA0 = make_blk(1, 1, 2);
+    pA0.resize(28);
+    sched.add_request(2, pA0.data(), static_cast<int32_t>(pA0.size()), 10);
+    ASSERT_EQ(sched.schedule().num_scheduled, 1);
+    uint64_t id2[] = {2};
+    bool fin2[] = {false};
+    sched.update_from_output(ModelOutput{1, id2, nullptr, tok1, fin2});
+
+    // H (7 blocks, shares both blocks of Q0 -> 28% < 50%, fair FCFS) holds Q0's
+    // 2 blocks and is refused by fit_cap (2 running + 7 need = 9 > 8).
+    // C (5 blocks, shares P0 -> 20% < 50%) holds P0 and would pass fit_cap
+    // alone (2 + 5 = 7 <= 8), but with H's 2 held blocks (2 + 2 + 5 = 9 > 8)
+    // C would have to evict H's hold — so is_cohort_override skips C cleanly.
+    std::vector<int32_t> pH(7 * 16);
+    std::copy(pQ.begin(), pQ.end(), pH.begin());
+    for (int i = 32; i < 7 * 16; ++i) pH[i] = 20000 + i;
+    auto pC = make_blk(1, 9, 5);
+    sched.add_request(3, pH.data(), static_cast<int32_t>(pH.size()), 0);
+    sched.add_request(4, pC.data(), static_cast<int32_t>(pC.size()), 0);
+    sched.schedule();
+    EXPECT_EQ(sched.lpm_holds_yielded(), 0);
+    EXPECT_EQ(sched.get_request(3).status, RequestState::WAITING);
+    EXPECT_TRUE(sched.get_request(3).lpm_hold);
+    EXPECT_EQ(sched.get_request(4).status, RequestState::WAITING);
+    EXPECT_TRUE(sched.get_request(4).lpm_hold);
+  }
+}
+
+TEST(PrefixCohortCoadmission, StayBoundAndCapHitsRespectEligibilityAndZeroCap) {
+  auto make_prompt = [](int32_t pfx, int32_t sfx) {
+    std::vector<int32_t> t(64);
+    for (int i = 0; i < 16; ++i) t[i] = pfx * 100 + i;
+    for (int i = 16; i < 64; ++i) t[i] = sfx * 1000 + i;
+    return t;
+  };
+
+  // Finding 4a: max_defer_steps = 0 never increments defer_cap_hits.
+  {
+    BlockManager bm(128, 16, 16, true);
+    SchedulerCore sched(bm, 1024, 2, 16, true);
+    sched.enable_lpm_scheduling(true);
+    sched.set_kv_fair_admission(true);
+    sched.set_cohort_coadmission(true, 1, /*max_defer_steps=*/0);
+    auto pA0 = make_prompt(1, 1);
+    sched.add_request(1, pA0.data(), 64, 10);
+    sched.schedule();
+    uint64_t ids[] = {1};
+    int32_t toks[] = {5};
+    bool fin[] = {false};
+    sched.update_from_output(ModelOutput{1, ids, nullptr, toks, fin});
+    auto pS = make_prompt(9, 1);
+    auto pA1 = make_prompt(1, 2);
+    sched.add_request(2, pS.data(), 64, 4);
+    sched.add_request(3, pA1.data(), 64, 4);
+    sched.schedule();
+    EXPECT_EQ(sched.cohort_coadmission_stats().cohort_admits, 0);
+    EXPECT_EQ(sched.cohort_coadmission_stats().defer_cap_hits, 0);
+  }
+
+  // Finding 4b: no eligible waiter (cohort waiter is lower priority class)
+  // must NOT increment defer_cap_hits even when head waited >= W_cohort.
+  {
+    BlockManager bm(128, 16, 16, true);
+    SchedulerCore sched(bm, 1024, 2, 16, true);
+    sched.set_cohort_coadmission(true, 1, /*max_defer_steps=*/1);
+    auto pA0 = make_prompt(1, 1);
+    auto pHi = make_prompt(9, 2);
+    auto pLo = make_prompt(1, 3);
+    sched.add_request(1, pA0.data(), 64, 10, TaskType::GENERATE, nullptr, 0, 0, 0, 0, 0, 0);
+    sched.schedule();
+    uint64_t ids[] = {1};
+    int32_t toks[] = {5};
+    bool fin[] = {false};
+    sched.update_from_output(ModelOutput{1, ids, nullptr, toks, fin});
+    sched.add_request(2, pHi.data(), 64, 4, TaskType::GENERATE, nullptr, 0, 0, 0, 0, 0, 0);
+    sched.add_request(3, pLo.data(), 64, 4, TaskType::GENERATE, nullptr, 0, 0, 0, 0, 0, 5);
+    sched.schedule();
+    EXPECT_EQ(sched.cohort_coadmission_stats().cohort_admits, 0);
+    EXPECT_EQ(sched.cohort_coadmission_stats().defer_cap_hits, 0);
+  }
+
+  // Finding 3: stay_bound protects head even when lpm_age_steps_ is larger.
+  {
+    BlockManager bm(12, 16, 16, true);
+    SchedulerCore sched(bm, 1024, 2, 16, true);
+    sched.enable_lpm_scheduling(true);
+    sched.set_fit_cap(true);
+    sched.set_kv_stay_set(true);
+    sched.set_kv_stay_rounds(1.0);
+    sched.set_lpm_age_steps(1000); // much larger than stay_bound
+    sched.set_cohort_coadmission(true, 1, /*max_defer_steps=*/1000);
+    auto pA0 = make_prompt(1, 1);
+    sched.add_request(1, pA0.data(), 64, 10);
+    sched.schedule();
+    uint64_t ids[] = {1};
+    int32_t toks[] = {5};
+    bool fin[] = {false};
+    sched.update_from_output(ModelOutput{1, ids, nullptr, toks, fin});
+    auto pS = make_prompt(9, 1);
+    auto pA1 = make_prompt(1, 2);
+    sched.add_request(2, pS.data(), 64, 2);
+    sched.add_request(3, pA1.data(), 64, 2);
+    // Drive clock past stay_bound while remaining well below lpm_age_steps_=1000
+    // and max_defer_steps_=1000.
+    const int64_t bound = sched.stay_bound_steps();
+    if (bound > 0 && bound < 1000) {
+      for (int64_t i = 0; i < bound; ++i)
+        bm.tick();
+      const auto &res = sched.schedule();
+      bool saw_s = false;
+      for (int32_t i = 0; i < res.num_scheduled; ++i)
+        if (res.req_ids[i] == 2) saw_s = true;
+      EXPECT_TRUE(saw_s);
+      EXPECT_GT(sched.cohort_coadmission_stats().defer_cap_hits, 0);
+    } else {
+      // With stay_bound inactive (<= 0), ensure max_defer/due_step still guards.
+      EXPECT_TRUE(sched.set_request_wait_budget_steps(2, 1));
+      bm.tick();
+      const auto &res = sched.schedule();
+      bool saw_s = false;
+      for (int32_t i = 0; i < res.num_scheduled; ++i)
+        if (res.req_ids[i] == 2) saw_s = true;
+      EXPECT_TRUE(saw_s);
+      EXPECT_GT(sched.cohort_coadmission_stats().defer_cap_hits, 0);
+    }
+  }
+}
+
+TEST(PrefixCohortCoadmission, DeferCapCountsFromFirstDeferralNotFromQueueing) {
+  auto make_prompt = [](int32_t pfx, int32_t sfx) {
+    std::vector<int32_t> t(64);
+    for (int i = 0; i < 16; ++i) t[i] = pfx * 100 + i;
+    for (int i = 16; i < 64; ++i) t[i] = sfx * 1000 + i;
+    return t;
+  };
+  constexpr int32_t kCap = 4;
+  BlockManager bm(256, 16, 32, true);
+  SchedulerCore sched(bm, 1024, /*max_num_seqs=*/2, 16, true);
+  sched.set_cohort_coadmission(true, /*depth_blocks=*/1, kCap);
+
+  // A0 (cohort A) and F (solo) fill both slots; head H (solo) waits there for
+  // 6 steps, longer than kCap, before any cohort waiter exists.
+  auto pA0 = make_prompt(1, 1);
+  auto pF = make_prompt(8, 1);
+  auto pH = make_prompt(9, 1);
+  sched.add_request(1, pA0.data(), 64, 50);
+  sched.add_request(2, pF.data(), 64, 50);
+  sched.schedule();
+  uint64_t run_ids[] = {1, 2};
+  int32_t run_toks[] = {5, 5};
+  bool run_fin[] = {false, false};
+  sched.update_from_output(ModelOutput{2, run_ids, nullptr, run_toks, run_fin});
+  sched.add_request(3, pH.data(), 64, 5);
+  for (int i = 0; i < 6; ++i) {
+    ASSERT_EQ(sched.schedule().num_scheduled, 2);
+    sched.update_from_output(ModelOutput{2, run_ids, nullptr, run_toks, run_fin});
+  }
+  // Six cohort-A waiters arrive behind H; F finishes and frees one slot.
+  for (uint64_t id = 10; id < 16; ++id) {
+    auto pC = make_prompt(1, static_cast<int32_t>(id));
+    sched.add_request(id, pC.data(), 64, 5);
+  }
+  bool f_done[] = {false, true};
+  sched.update_from_output(ModelOutput{2, run_ids, nullptr, run_toks, f_done});
+
+  // One slot frees per step. Counted from queueing, H (queued 7+ steps ago)
+  // would be protected at once and go first. Counted from the first deferral,
+  // H waits behind exactly kCap cohort admissions.
+  std::vector<uint64_t> admit_order;
+  for (int step = 0; step < 8 && admit_order.size() < 6; ++step) {
+    const auto &res = sched.schedule();
+    std::vector<uint64_t> ids;
+    std::vector<int32_t> toks;
+    auto fin = std::make_unique<bool[]>(res.num_scheduled);
+    for (int32_t i = 0; i < res.num_scheduled; ++i) {
+      const uint64_t id = res.req_ids[i];
+      if (res.is_new_request[i])
+        admit_order.push_back(id);
+      ids.push_back(id);
+      toks.push_back(7);
+      fin[i] = id != 1; // A0 keeps cohort A active; every other row finishes
+    }
+    sched.update_from_output(
+        ModelOutput{res.num_scheduled, ids.data(), nullptr, toks.data(), fin.get()});
+  }
+  ASSERT_GE(admit_order.size(), static_cast<size_t>(kCap) + 1);
+  for (int32_t i = 0; i < kCap; ++i)
+    EXPECT_GE(admit_order[i], 10u) << "cohort waiter " << i << " goes ahead of H";
+  EXPECT_EQ(admit_order[kCap], 3u) << "H is admitted once its cap of " << kCap
+                                   << " deferrals is spent";
+  EXPECT_EQ(sched.cohort_coadmission_stats().cohort_admits, kCap);
+  EXPECT_GT(sched.cohort_coadmission_stats().defer_cap_hits, 0);
 }
 
 } // namespace

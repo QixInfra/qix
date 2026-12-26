@@ -1,5 +1,6 @@
 """Configuration dataclasses for the paged attention engine."""
 
+import functools
 import logging
 import math
 import os
@@ -387,6 +388,37 @@ def expert_fp8_resident_for(fp8q) -> tuple[bool, str]:
         "FP8-resident experts hold ~half the BF16 bytes (GLM-5.2: 88 vs 176 GiB/GPU; "
         "Qwen3.6-35B-A3B: 37.5 vs 71.9 GB); speed effect UNMEASURED"
     )
+
+
+@functools.lru_cache(maxsize=1)
+def _auto_expert_act_fp8() -> tuple[bool, str]:
+    """The W8A8 choice when ``TND_MOE_ACT_FP8`` is not set, with its reason. Cached per process.
+
+    On for compute capability 9.0 (H100, H200) only: that is where it is measured.
+    """
+    import torch
+
+    cap = tuple(torch.cuda.get_device_capability(0)) if torch.cuda.is_available() else None
+    if cap == (9, 0):
+        return True, (
+            "auto: sm_90; W8A8 against W8A16 on 1x H100, Qwen3.6-35B-A3B-FP8, 2026-12-23: expert layer "
+            "885 -> 319 us at 64 tokens, served output +44 to +56 % at 16-128 users"
+        )
+    if cap is None:
+        return False, "auto: no CUDA device"
+    return False, f"auto: W8A8 is UNMEASURED on sm_{cap[0]}{cap[1]}"
+
+
+def expert_act_fp8_decision() -> tuple[bool, str]:
+    """Whether FP8 experts take FP8 activations (W8A8) or bf16 ones (W8A16), and why.
+
+    W8A8 changes numerics: activations are quantized to e4m3 per 128-group, as stock SGLang and
+    vLLM do for block-FP8 MoE. A set ``TND_MOE_ACT_FP8`` wins (``1`` is on, anything else off).
+    """
+    raw = os.environ.get("TND_MOE_ACT_FP8", "")
+    if raw:
+        return raw == "1", f"TND_MOE_ACT_FP8={raw} (explicit A/B override)"
+    return _auto_expert_act_fp8()
 
 
 def expert_fp8_resident() -> bool:
@@ -1200,11 +1232,62 @@ formula yields fewer (tiny card, huge model, huge workspace) the pool is raised
 to this floor. The floor does NOT make the allocator fail: the raised pool fits
 in whatever memory is free (``compute_auto_num_gpu_blocks`` logs a WARNING), so
 the server boots with a small pool. ``TND_REQUIRE_KV_POOL=1`` turns that into an
-error."""
+error.
+
+One exception, at start-up (`start_pool_refusal`): when no share of the card is kept
+and even the whole card cannot pay for the floor beside the measured reserves, the
+runner refuses instead. That is the test the pre-load fit check makes
+(``csrc/serve_auto/serving_profile.cpp:check_fit``), so the two agree."""
+
+
+def util_share_starves_pool(*, total_bytes: int, used_bytes: int, reserve_bytes: int,
+                            per_block_bytes: int, util: float,
+                            floor: int = _AUTO_BLOCKS_FLOOR) -> bool:
+    """Whether the budget ``total * util - used - reserve`` pays for fewer than ``floor``
+    blocks of ``per_block_bytes``: the case where `compute_auto_num_gpu_blocks` would raise
+    the pool to the floor. Pure arithmetic, the same terms that function uses."""
+    if per_block_bytes <= 0:
+        return False
+    for_kv = int(total_bytes * util) - int(used_bytes) - int(reserve_bytes)
+    return for_kv < int(floor) * int(per_block_bytes)
+
+
+def start_pool_refusal(*, total_bytes: int, used_bytes: int, reserve_bytes: int,
+                       per_block_bytes: int, block_size: int, keeps_util_share: bool,
+                       floor: int = _AUTO_BLOCKS_FLOOR) -> str | None:
+    """The reason the runner stops at start-up, or None when it starts.
+
+    It stops when no share of the card is kept (`kv_growth.kv_growth_keeps_util_share`
+    False: one GPU, no operator ``--gpu-memory-utilization``) and the whole card, less what
+    is in use and the measured reserves, cannot hold ``floor`` blocks. The pre-load fit
+    check (``check_fit``) refuses on the same terms, with estimates instead of measurements.
+
+    Before this, such a start raised the pool to the floor anyway and mapped it over the
+    memory the graph captures needed. Qwen3-4B on one 12 GB RTX 5070 (2026-12-17)
+    showed what that costs: the decode graphs
+    ran out of memory, 0 of 2,029 decode steps replayed a graph, and c1 ran at 12.5 tok/s
+    against 41.6 on a 16 GB RTX 5080. (That card had room at the whole card: the refusal
+    did not fire; `start_pool_utilization` fixes it.) A kept share keeps the old floor
+    contract: the operator chose the share, and ``TND_REQUIRE_KV_POOL=1`` is the switch."""
+    if keeps_util_share or per_block_bytes <= 0:
+        return None
+    if not util_share_starves_pool(total_bytes=total_bytes, used_bytes=used_bytes,
+                                   reserve_bytes=reserve_bytes, per_block_bytes=per_block_bytes,
+                                   util=1.0, floor=floor):
+        return None
+    gib = 1024 ** 3
+    left = int(total_bytes) - int(used_bytes) - int(reserve_bytes)
+    return (f"the model does not fit this GPU with a usable KV pool: the whole card "
+            f"{total_bytes / gib:.2f} GiB - in use {used_bytes / gib:.2f} GiB (weights and "
+            f"start-up state) - measured reserves {reserve_bytes / gib:.2f} GiB (graph captures, "
+            f"attention workspaces, one prompt step) leaves {left / gib:.2f} GiB, below the "
+            f"smallest pool the engine starts with: {floor} blocks x {block_size} tokens = "
+            f"{floor * per_block_bytes / gib:.2f} GiB. Use more GPUs (tensor parallelism), a "
+            f"GPU with more memory, or a smaller model.")
 
 
 def start_pool_utilization(util: float, *, holds_request_state: bool,
-                           keeps_util_share: bool) -> float:
+                           keeps_util_share: bool, util_starves: bool = False) -> float:
     """The utilization the start-up pool is priced at (`compute_auto_num_gpu_blocks`).
 
     ``util`` unchanged, except for a model that holds a fixed state per request slot
@@ -1221,9 +1304,17 @@ def start_pool_utilization(util: float, *, holds_request_state: bool,
     `Grower` takes every free byte beyond one prompt step anyway
     (`kv_growth.measured_growth_bytes`), so the cap only decides the first map. At 1.0
     the budget is the card, and the pool is ``free - reserve``: never beyond free memory.
-    A kept share (an operator's util, EP, TP) is a cap and stays. A model with no
-    request state keeps ``util``: its start-up pool is unchanged."""
-    if holds_request_state and not keeps_util_share:
+    A kept share (an operator's util, EP, TP) is a cap and stays.
+
+    The same holds for any model when ``util_starves`` (`util_share_starves_pool`): the
+    util budget pays for fewer than the floor's blocks, so the floor would be mapped over
+    the captures' memory. Qwen3-4B on one 12 GB RTX 5070 (2026-12-17): budget 9.5 GiB
+    (11.5 x 0.82) - used 9.3 GiB - reserves 0.8 GiB = -0.6 GiB, so the pool went to the
+    floor of 512 blocks, the decode graphs then ran out of memory, and 0 of 2,029 decode
+    steps replayed a graph. At 1.0 the same numbers price about 650 blocks. A model with
+    no request state whose util budget pays the floor keeps ``util``: its start-up pool is
+    unchanged."""
+    if (holds_request_state or util_starves) and not keeps_util_share:
         return 1.0
     return util
 
@@ -1568,9 +1659,11 @@ def compute_auto_num_gpu_blocks(
             "KV pool at the floor: the budget fits %d blocks, raised to the "
             "floor of %d (%d tokens). budget %.1f GiB (total %.1f GiB x util "
             "%.2f) - used %.1f GiB (weights and model reserves) - headroom "
-            "%.1f GiB = %.1f GiB for KV at %.2f MiB per block. This is an "
-            "engine defect, not a setting to raise: auto-config sizes the budget, "
-            "so find what holds 'used'. A [TND-MEM] line whose 'reserved' far "
+            "%.1f GiB = %.1f GiB for KV at %.2f MiB per block. With "
+            "--gpu-memory-utilization set by hand, raise it: the runner's "
+            "'the floor wins' line names the value that pays for the floor. "
+            "Otherwise this is an engine defect, not a setting to raise: "
+            "auto-config sizes the budget, so find what holds 'used'. A [TND-MEM] line whose 'reserved' far "
             "exceeds 'torch' is memory the allocator holds and cannot return "
             "(a gpt-oss run: 12.29 GiB from repacking experts on "
             "the GPU).",

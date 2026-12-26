@@ -18,7 +18,7 @@
 //   scales   : [N, K/group_size] fp16, symmetric (w = q * scale).
 // So the numerics gate is identical to the reference test (quantize -> linear).
 //
-// Kernel evolution
+// Kernel evolution:
 //   Phase 2: replace the fp16 B_smem materialization with packed int32 shared
 //   storage and dequantize signed INT4 weights in registers immediately before
 //   mma.sync. Phase 3: A-side and B-side ldmatrix fragment loading.

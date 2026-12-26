@@ -60,6 +60,86 @@ TEST(HostSlotPool, FreeFirstThenLeastRecentlyUsed) {
     EXPECT_EQ(p.debug_check(), "");
 }
 
+// Two conversations, A (keys 1, 2) and B (keys 3, 4), fill a 4-slot pool and
+// come back in turn. A returns and grows by key 5. Plain LRU gives key 5 B's
+// first block, the conversation that returns next; acquire_unless_young
+// refuses key 5 and B's prefix stays whole for its return.
+static void fill_and_return_a(HostSlotPool& p) {
+    p.reset(4);
+    bool ev = false, young = false;
+    for (uint64_t k = 1; k <= 4; ++k) ASSERT_GE(p.acquire_unless_young(k, 9, &ev, &young), 0);
+    p.unpin_all();  // LRU: 1 2 3 4
+    p.pin(p.find(1, 9));  // A returns: a restore reads its two blocks
+    p.pin(p.find(2, 9));
+    p.unpin_all();  // LRU: 3 4 1 2
+    ASSERT_GT(p.max_return_age(), 0u);
+}
+
+TEST(HostSlotPool, AFullPoolRefusesNewContentWhileTheNextReturnerIsYoung) {
+    HostSlotPool lru;
+    fill_and_return_a(lru);
+    bool ev = false, young = false;
+    EXPECT_GE(lru.acquire(5, 9, &ev), 0);  // plain LRU: B's first block is gone
+    EXPECT_TRUE(ev);
+    EXPECT_EQ(lru.find(3, 9), -1);
+
+    HostSlotPool p;
+    fill_and_return_a(p);
+    EXPECT_EQ(p.acquire_unless_young(5, 9, &ev, &young), -1);
+    EXPECT_TRUE(young);
+    EXPECT_FALSE(ev);
+    EXPECT_GE(p.find(3, 9), 0);  // B comes back to its whole prefix
+    EXPECT_GE(p.find(4, 9), 0);
+    EXPECT_EQ(p.find(5, 9), -1);
+    EXPECT_EQ(p.used(), 4);
+    EXPECT_EQ(p.debug_check(), "");
+}
+
+// A return is remembered for two epochs of n_ ticks only: after 2 x 4 ticks
+// with no restore, the rule is off and the pool is plain LRU again.
+TEST(HostSlotPool, ALateReturnIsForgottenAfterTwoEpochs) {
+    HostSlotPool p;
+    fill_and_return_a(p);
+    p.touch(p.find(1, 9));
+    EXPECT_GT(p.max_return_age(), 0u);
+    for (int i = 0; i < 2 * p.size(); ++i) p.touch(p.find(1, 9));
+    EXPECT_EQ(p.max_return_age(), 0u);
+    bool ev = false, young = false;
+    EXPECT_GE(p.acquire_unless_young(5, 9, &ev, &young), 0);  // takes the LRU slot at once
+    EXPECT_FALSE(young);
+    EXPECT_TRUE(ev);
+    EXPECT_EQ(p.find(3, 9), -1);
+    p.unpin_all();
+    EXPECT_EQ(p.debug_check(), "");
+}
+
+// Nothing returns after A: B's slots are dead content. Every refusal ticks the
+// pool's clock, so B ages past kYoungReturnAges return ages within a bounded
+// number of refusals, and from then on new content takes its slots: the pool
+// never freezes full of content no restore wants.
+TEST(HostSlotPool, DeadContentAgesOutAndItsSlotsAreReclaimed) {
+    HostSlotPool p;
+    fill_and_return_a(p);
+    const uint64_t bound = HostSlotPool::kYoungReturnAges * p.max_return_age() + 1;
+    bool ev = false, young = false;
+    uint64_t key = 100, refusals = 0;
+    int32_t s = -1;
+    while ((s = p.acquire_unless_young(key, 9, &ev, &young)) < 0) {
+        ASSERT_TRUE(young);
+        ASSERT_LE(++refusals, bound) << "dead content was never reclaimed";
+    }
+    EXPECT_GT(refusals, 0u);
+    EXPECT_TRUE(ev);
+    EXPECT_EQ(p.find(3, 9), -1);  // the oldest slot went first
+    p.unpin_all();
+    // B's second block is older still: the next new content takes it at once.
+    EXPECT_GE(p.acquire_unless_young(key + 1, 9, &ev, &young), 0);
+    EXPECT_FALSE(young);
+    EXPECT_EQ(p.find(4, 9), -1);
+    p.unpin_all();
+    EXPECT_EQ(p.debug_check(), "");
+}
+
 TEST(HostSlotPool, PinnedSlotIsNeverEvicted) {
     HostSlotPool p;
     p.reset(2);
@@ -1487,6 +1567,47 @@ TEST(KvHostTierGate, WindowRingBackOffIsNotAnEviction) {
         s->run_until_done();
         EXPECT_GT(s->bm.host_tier_stats().spilled, 0u);
         EXPECT_EQ(s->sched.host_spill_gate_stats().evicted_returned, 1);
+    }
+}
+
+// The refill of a window-ring hit re-runs the hit's last blocks on an empty ring,
+// so its hidden states are inexact at first and the full layers must read that
+// span from cached KV. Before 2026-12-22 the host tier restored only the blocks
+// before the backed-off start: the refill wrote inexact full-layer KV under the
+// hit's hashes. The request must hold the whole hit, restored in the step or ahead.
+TEST(KvHostTierScheduler, AWindowRingHitRestoresItsRefillSpanFromTheHost) {
+    for (const bool ahead : {false, true}) {
+        SCOPED_TRACE(ahead ? "restore ahead" : "restore in the step");
+        Sched s(12, 256);
+        s.bm.enable_window_ring(17, 8, 256, 2);  // refill = 2 blocks
+        s.bm.enable_host_tier(64, 64);
+        s.sched.set_host_restore_ahead(ahead);
+        s.sched.set_host_restore_caps(4, 12);
+        const auto a = seq_tokens(100, 4 * kBs + 3);
+        s.sched.add_request(1, a.data(), static_cast<int32_t>(a.size()), 1);
+        s.run_until_done();
+        const auto b = seq_tokens(9000, 11 * kBs);  // takes the whole pool
+        s.sched.add_request(2, b.data(), static_cast<int32_t>(b.size()), 1);
+        s.run_until_done();
+        const Req r = make_req(-1, a);
+        ASSERT_FALSE(s.bm.gpu_cached(r.lo[3], r.hi[3])) << "the hit's tail left the GPU";
+        ASSERT_EQ(s.bm.prefix_hit_blocks(r.lo.data(), r.hi.data(), 4), 4);
+
+        s.sched.add_request(3, a.data(), static_cast<int32_t>(a.size()), 1);
+        const ScheduleResult* out = &s.sched.schedule();
+        if (ahead) {
+            ASSERT_EQ(out->num_scheduled, 0);
+            ASSERT_EQ(s.sched.take_pending_restores().size(), 1u);
+            s.sched.complete_restores({3});
+            out = &s.sched.schedule();
+        }
+        ASSERT_EQ(out->num_scheduled, 1);
+        EXPECT_EQ(out->num_computed_tokens[0], 2 * kBs);
+        EXPECT_EQ(s.bm.window_ring_refill_end(out->req_indices[0]), 4 * kBs);
+        const auto held = blocks_of(s.bm, out->req_indices[0]);
+        ASSERT_GE(held.size(), 4u);
+        EXPECT_TRUE(s.bm.gpu_cached(r.lo[2], r.hi[2]) && s.bm.gpu_cached(r.lo[3], r.hi[3]));
+        EXPECT_EQ(s.bm.host_slots().debug_check(), "");
     }
 }
 

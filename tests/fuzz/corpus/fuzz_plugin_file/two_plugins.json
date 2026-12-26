@@ -1,0 +1,1 @@
+{"version": 1, "plugins": [{"name": "a", "path": "a.so", "kinds": ["admission"]}, {"name": "b", "path": "/b.so", "enabled": false, "kinds": ["routing", "tuning", "kv_tier", "channel_security", "observability"]}]}

@@ -1437,6 +1437,96 @@ TEST_F(BatchAssemblerTest, WindowRingPrefixHitBacksOffAndKeepsTheSharedBlocks) {
     }
 }
 
+// Ring snapshots (BlockManager::enable_ring_snapshots): the row after a
+// request's last prompt row names a save slot keyed by the block ending at
+// floor(P / B) * B. A hit ending there resumes at the hit end and names the
+// same slot as its restore; a hit with no snapshot in its back-off span backs
+// off as before. An aborted request holds nothing: its restore slot serves the
+// next hit again.
+TEST_F(BatchAssemblerTest, RingSnapshotResumesAtTheSavedPromptEndElseBacksOff) {
+    constexpr int32_t W = 24, N = 2, B = block_size_, kHit = 10;
+    std::vector<int32_t> p1(kHit * B + 10);
+    for (size_t i = 0; i < p1.size(); ++i) p1[i] = static_cast<int32_t>(5000 + i);
+    auto follow = [&](int32_t shared, int32_t len, int32_t base) {
+        std::vector<int32_t> p(len);
+        for (int32_t i = 0; i < len; ++i) p[i] = i < shared ? p1[i] : base + i;
+        return p;
+    };
+    BlockManager bm(num_blocks_, B, 256, /*enable_caching=*/true);
+    bm.enable_window_ring(W, max_seqs_, /*max_step_tokens=*/1, /*window_layers=*/N);
+    ASSERT_EQ(bm.window_ring_refill_blocks(), 3);
+    bm.enable_ring_snapshots(4);
+    SchedulerCore sch(bm, max_tokens_, max_seqs_, B, /*enable_caching=*/true);
+    BatchAssembler as(max_seqs_, max_blocks_per_seq_, max_tokens_, B, vocab_size_);
+    auto step = [&]() {
+        auto b = as.assemble(sch.schedule(), bm, sch);
+        std::vector<uint64_t> ids(b.req_ids, b.req_ids + b.num_reqs);
+        std::vector<int32_t> toks(b.num_reqs, 7);
+        std::unique_ptr<bool[]> nf(new bool[b.num_reqs]());
+        sch.update_from_output(
+            ModelOutput{b.num_reqs, ids.data(), nullptr, toks.data(), nf.get()});
+        return b;
+    };
+    auto row_of = [](const BatchAssembler::AssembledBatch& b, uint64_t id) {
+        for (int32_t i = 0; i < b.num_reqs; ++i)
+            if (b.req_ids[i] == id) return i;
+        return -1;
+    };
+
+    sch.add_request(1, p1.data(), static_cast<int32_t>(p1.size()), 64);
+    auto b = step();  // the whole prompt
+    ASSERT_NE(b.ckpt_save_plane, nullptr);
+    ASSERT_NE(b.ckpt_restore_plane, nullptr);
+    EXPECT_EQ(b.ckpt_save_plane[0], -1);
+    b = step();  // the first decode row starts at P = 170: save, key = block ending at 160
+    const int32_t slot = b.ckpt_save_plane[row_of(b, 1)];
+    ASSERT_GE(slot, 0);
+    EXPECT_EQ(bm.ring_snapshot_stats().saved, 1u);
+
+    // A hit ending at 160 resumes there and restores the slot.
+    const auto p2 = follow(kHit * B, kHit * B + 20, 9000);
+    sch.add_request(2, p2.data(), static_cast<int32_t>(p2.size()), 64);
+    b = step();
+    int32_t r = row_of(b, 2);
+    ASSERT_GE(r, 0);
+    EXPECT_EQ(b.query_start_loc[r + 1] - b.query_start_loc[r],
+              static_cast<int32_t>(p2.size()) - kHit * B);
+    EXPECT_EQ(b.ckpt_restore_plane[r], slot);
+    EXPECT_EQ(bm.window_ring_valid_from(b.req_indices[r]), (kHit * B - W + 1) / B * B);
+    EXPECT_EQ(bm.ring_snapshot_stats().restored, 1u);
+    EXPECT_EQ(bm.ring_snapshot_stats().tokens_saved, 3u * B);
+
+    // A hit ending at 144: no snapshot in (96, 144], so the 3-block back-off.
+    const auto p3 = follow((kHit - 1) * B, kHit * B + 20, 12000);
+    sch.add_request(3, p3.data(), static_cast<int32_t>(p3.size()), 64);
+    b = step();
+    r = row_of(b, 3);
+    ASSERT_GE(r, 0);
+    EXPECT_EQ(b.query_start_loc[r + 1] - b.query_start_loc[r],
+              static_cast<int32_t>(p3.size()) - (kHit - 4) * B);
+    EXPECT_EQ(b.ckpt_restore_plane[r], -1);
+    EXPECT_EQ(bm.ring_snapshot_stats().fallback_none, 1u);
+
+    // Abort a request admitted on the snapshot: its ring goes back, the snapshot
+    // stays, and the next hit restores the same slot.
+    const auto p5 = follow(kHit * B, kHit * B + 30, 15000);
+    sch.add_request(5, p5.data(), static_cast<int32_t>(p5.size()), 64);
+    b = step();
+    r = row_of(b, 5);
+    ASSERT_GE(r, 0);
+    EXPECT_EQ(b.ckpt_restore_plane[r], slot);
+    const int32_t idx5 = b.req_indices[r];
+    sch.abort_request(5);
+    EXPECT_EQ(bm.window_ring_of(idx5), -1);
+    sch.add_request(6, p5.data(), static_cast<int32_t>(p5.size()), 64);
+    b = step();
+    r = row_of(b, 6);
+    ASSERT_GE(r, 0);
+    EXPECT_EQ(b.ckpt_restore_plane[r], slot);
+    EXPECT_EQ(bm.ring_snapshot_stats().restored, 3u);
+    EXPECT_EQ(bm.ring_snapshot_stats().fallback_missed, 0u);
+}
+
 // Request slots off (the default): the batch carries no req_slot.
 TEST_F(BatchAssemblerTest, ReqSlotIsNullUnlessEnabled) {
     addRequest(1, 16);
@@ -1811,6 +1901,44 @@ TEST(BatchAssemblerCheckpointSave, AnUnalignedEndIsCutToItsLastEdgeAndAFinishedR
         << "request 1's plane at token 32 only: request 2 attached none without a copy";
 }
 
+// Two prompts share one step's token budget: the second gets the room the first leaves,
+// which is rarely a multiple of the block size. That chunk must still end on a block edge.
+// Off the edge it saved no state, and neither did any later full-budget chunk of the prompt
+// (8,192 is a multiple of 16), so a shared prefix was recomputed. Run of 2026-12-23
+// (1x H100, Qwen3.6-35B-A3B, 25k prompts): 20 mid-prompt states saved over 64 prompts.
+TEST(BatchAssemblerCheckpointSave, AChunkThatSharesTheBudgetStillEndsOnAnEdge) {
+    BlockManager bm(256, 16, 256, /*enable_caching=*/true);
+    bm.enable_state_checkpoints(32);
+    SchedulerCore sched(bm, 128, 4, 16, /*enable_caching=*/true);  // 128 tokens a step
+    sched.set_request_slots(true);
+    auto a = CheckpointRestoreRig::prompt(40);
+    auto b = CheckpointRestoreRig::prompt(600, 5000);
+    sched.add_request(1, a.data(), 40, 4);
+    sched.add_request(2, b.data(), 600, 4);
+    int32_t mid_prompt_chunks = 0;
+    int32_t saves = 0;
+    for (int step = 0; step < 12; ++step) {
+        const auto& s = sched.schedule();
+        std::vector<uint64_t> ids;
+        std::vector<int32_t> toks;
+        for (int32_t j = 0; j < s.num_scheduled; ++j) {
+            const int32_t end = s.num_computed_tokens[j] + s.num_scheduled_tokens[j];
+            if (s.req_ids[j] == 2 && end < 600) {
+                ++mid_prompt_chunks;
+                EXPECT_EQ(end % 16, 0) << "chunk ending at token " << end;
+            }
+            if (s.req_ids[j] == 2 && s.save_plane[j] >= 0) ++saves;
+            ids.push_back(s.req_ids[j]);
+            toks.push_back(7);
+        }
+        const bool fin[4] = {false, false, false, false};
+        sched.update_from_output(ModelOutput{static_cast<int32_t>(ids.size()), ids.data(),
+                                             nullptr, toks.data(), fin});
+    }
+    EXPECT_GE(mid_prompt_chunks, 4);
+    EXPECT_EQ(saves, mid_prompt_chunks) << "each chunk edge saves its state";
+}
+
 // cut_to_save_edge keeps 2+ tokens on both sides: a 1-token row is decode-labelled and
 // would never set the save it was cut for.
 TEST(BatchAssemblerCheckpointSave, TheEdgeCutNeverLeavesAOneTokenRowOrTail) {
@@ -1925,6 +2053,236 @@ TEST(BatchAssemblerCheckpointSave, AFailedStepDropsItsSavePlaneAndTheRetrySavesA
     ASSERT_EQ(again.num_scheduled, 1);
     ASSERT_EQ(again.num_computed_tokens[0], 48);
     EXPECT_GE(again.save_plane[0], 0) << "the retried row saves again";
+}
+
+// Edge saves (BlockManager::enable_state_edge_saves): a prompt that does not end on a
+// block edge runs in one step. The row names a plane and the offset of the edge inside it
+// (32 of 40 tokens), so the model writes the state there; there is no 8-token tail step.
+// The plane is reserved while its block is unhashed and attached at the next schedule.
+TEST(BatchAssemblerCheckpointSave, AnEdgeSaveFinishesAnUnalignedPromptInOneStep) {
+    CheckpointRestoreRig r;
+    EXPECT_THROW(r.bm.enable_state_edge_saves(8), std::invalid_argument) << "not a block multiple";
+    BlockManager off{64, 16, 256, true};
+    EXPECT_THROW(off.enable_state_edge_saves(16), std::invalid_argument) << "checkpoints off";
+    r.bm.enable_state_edge_saves(16);
+    auto t = CheckpointRestoreRig::prompt(40);
+    r.sched.add_request(1, t.data(), 40, 4);
+    const auto& s = r.sched.schedule();
+    ASSERT_EQ(s.num_scheduled, 1);
+    EXPECT_EQ(s.num_scheduled_tokens[0], 40) << "the prompt is not cut";
+    const int32_t p = s.edge_plane[0];
+    ASSERT_GE(p, 0);
+    EXPECT_EQ(s.edge_tokens[0], 32);
+    auto b = r.asm_.assemble(s, r.bm, r.sched);
+    ASSERT_NE(b.ckpt_edge_plane, nullptr);
+    ASSERT_NE(b.ckpt_edge_tokens, nullptr);
+    EXPECT_EQ(b.ckpt_edge_plane[0], p);
+    EXPECT_EQ(b.ckpt_edge_tokens[0], 32);
+    EXPECT_EQ(r.bm.window_plane_stats().held, 1) << "reserved: neither free nor cached";
+    r.fold(1, false);
+    const auto& d = r.sched.schedule();
+    ASSERT_EQ(d.num_scheduled, 1);
+    ASSERT_EQ(d.num_computed_tokens[0], 40) << "the next row is the first decode row";
+    EXPECT_EQ(d.save_plane[0], -1);
+    EXPECT_EQ(d.edge_plane[0], -1) << "a decode row carries no edge save";
+    EXPECT_EQ(r.bm.window_plane_stats().held, 0);
+    EXPECT_EQ(r.bm.window_plane_stats().cached_end, 1) << "attached as the turn end";
+    int32_t nb = 0;
+    const int32_t* blocks = r.bm.get_request_blocks(d.req_indices[0], &nb);
+    ASSERT_GE(nb, 2);
+    EXPECT_EQ(r.bm.plane_of(blocks[1]), p) << "on the block that ends at token 32";
+}
+
+// A request that finishes at its first token still leaves its edge checkpoint: free_request
+// attaches the reserved plane before the blocks go back. The next request on the same
+// prefix restores at token 32.
+TEST(BatchAssemblerCheckpointSave, AnEdgeSaveOfAFinishedRequestIsHitByTheNextOne) {
+    CheckpointRestoreRig r;
+    r.bm.enable_state_edge_saves(16);
+    auto t = CheckpointRestoreRig::prompt(40);
+    r.sched.add_request(1, t.data(), 40, 1);
+    const int32_t p = r.sched.schedule().edge_plane[0];
+    ASSERT_GE(p, 0);
+    r.fold(1, true);
+    EXPECT_EQ(r.bm.window_plane_stats().held, 0);
+    EXPECT_EQ(r.bm.window_plane_stats().cached, 1);
+    auto u = CheckpointRestoreRig::prompt(64);
+    r.sched.add_request(2, u.data(), 64, 4);
+    const auto& s = r.sched.schedule();
+    ASSERT_EQ(s.num_scheduled, 1);
+    EXPECT_EQ(s.num_computed_tokens[0], 32) << "the hit restores at the edge save";
+    EXPECT_EQ(s.restore_plane[0], p);
+}
+
+// A failed step's edge plane was never written: undo_failed_rows frees it, so nothing is
+// held and no block carries it. The retried row reserves a plane again.
+TEST(BatchAssemblerCheckpointSave, AnUndoneStepFreesItsEdgePlaneAndTheRetryReservesAgain) {
+    CheckpointRestoreRig r;
+    r.bm.enable_state_edge_saves(16);
+    auto t = CheckpointRestoreRig::prompt(40);
+    r.sched.add_request(1, t.data(), 40, 4);
+    const auto& s = r.sched.schedule();
+    ASSERT_GE(s.edge_plane[0], 0);
+    const int32_t idx = s.req_indices[0];
+    uint64_t ids[] = {1};
+    int32_t ntok[] = {s.num_scheduled_tokens[0]};
+    uint8_t requeue[] = {1};
+    r.sched.undo_failed_rows(ids, ntok, requeue, 1);
+    EXPECT_EQ(r.bm.reserved_edge_plane(idx), -1);
+    EXPECT_EQ(r.bm.window_plane_stats().held, 0) << "no plane leaks";
+    EXPECT_EQ(r.bm.window_plane_stats().cached, 0) << "no block carries the unwritten plane";
+    EXPECT_EQ(r.bm.window_plane_stats().free, 4);
+    const auto& again = r.sched.schedule();
+    ASSERT_EQ(again.num_scheduled, 1);
+    ASSERT_EQ(again.num_computed_tokens[0], 0);
+    EXPECT_GE(again.edge_plane[0], 0) << "the retry reserves again";
+    EXPECT_EQ(again.edge_tokens[0], 32);
+    EXPECT_EQ(r.bm.window_plane_stats().cached, 0)
+        << "the retry's first schedule attached nothing of the failed step";
+}
+
+TEST(BatchAssemblerCascadeTelemetry, CountsCohortAdmitsPureDecodeStepsAndReset) {
+    BlockManager bm(128, 16, 16, /*enable_caching=*/true);
+    SchedulerCore sched(bm, 512, 8, 16, /*enable_caching=*/true);
+    sched.set_cohort_coadmission(true); // telemetry runs only with the flag on
+    BatchAssembler asm_(8, 32, 512, 16);
+
+    auto make_prompt = [](int32_t prefix_tag, int32_t suffix_tag) {
+        std::vector<int32_t> t(32);
+        for (int i = 0; i < 16; ++i) t[i] = prefix_tag * 100 + i;
+        for (int i = 16; i < 32; ++i) t[i] = suffix_tag * 1000 + i;
+        return t;
+    };
+
+    // Step 1: admit two cohort-A requests and one solo request together.
+    auto pA1 = make_prompt(1, 1);
+    auto pA2 = make_prompt(1, 2);
+    auto pS = make_prompt(9, 3);
+    sched.add_request(1, pA1.data(), 32, 4);
+    sched.add_request(2, pA2.data(), 32, 4);
+    sched.add_request(3, pS.data(), 32, 4);
+    const auto& s1 = sched.schedule();
+    ASSERT_EQ(s1.num_scheduled, 3);
+    asm_.assemble(s1, bm, sched);
+    EXPECT_EQ(asm_.cascade_cohort_admits(), 2);     // reqs 1 and 2 share cohort A
+    EXPECT_EQ(asm_.cascade_pure_decode_steps(), 0); // all prefills
+
+    // Fold step 1 -> all 3 enter decode.
+    uint64_t ids1[] = {1, 2, 3};
+    int32_t toks1[] = {5, 6, 7};
+    bool fin1[] = {false, false, false};
+    sched.update_from_output(ModelOutput{3, ids1, nullptr, toks1, fin1});
+
+    // Step 2: pure-decode step with 2 cohort-A decodes -> counts 1.
+    const auto& s2 = sched.schedule();
+    asm_.assemble(s2, bm, sched);
+    EXPECT_EQ(asm_.cascade_pure_decode_steps(), 1);
+    EXPECT_EQ(asm_.cascade_cohort_admits(), 2);
+
+    // Padded pure-decode step must not count as an unpadded cascade step.
+    asm_.assemble(s2, bm, sched, /*pad_to_tokens=*/6, /*pad_as_prefill=*/false);
+    EXPECT_EQ(asm_.cascade_pure_decode_steps(), 1);
+
+    // Step 3: fold, then admit req 4 (cohort A) alongside active decodes (mixed step).
+    sched.update_from_output(ModelOutput{3, ids1, nullptr, toks1, fin1});
+    auto pA3 = make_prompt(1, 4);
+    sched.add_request(4, pA3.data(), 32, 4);
+    const auto& s3 = sched.schedule();
+    asm_.assemble(s3, bm, sched);
+    EXPECT_EQ(asm_.cascade_cohort_admits(), 3);
+    EXPECT_EQ(asm_.cascade_pure_decode_steps(), 1); // mixed step, not pure decode
+
+    asm_.reset_cascade_telemetry();
+    EXPECT_EQ(asm_.cascade_cohort_admits(), 0);
+    EXPECT_EQ(asm_.cascade_pure_decode_steps(), 0);
+}
+
+TEST(BatchAssemblerCascadeTelemetry, ExcludesSpecRowsAndSurvivesGenWrap) {
+    BlockManager bm(128, 16, 16, /*enable_caching=*/true);
+    SchedulerCore sched(bm, 512, 8, 16, /*enable_caching=*/true);
+    sched.set_cohort_coadmission(true);
+    BatchAssembler asm_(8, 32, 512, 16);
+
+    auto make_prompt = [](int32_t prefix_tag, int32_t suffix_tag) {
+        std::vector<int32_t> t(32);
+        for (int i = 0; i < 16; ++i) t[i] = prefix_tag * 100 + i;
+        for (int i = 16; i < 32; ++i) t[i] = suffix_tag * 1000 + i;
+        return t;
+    };
+
+    // Two cohort-A requests carrying speculative drafts (num_spec_rows > 0):
+    // must NOT count as a cascade pure-decode step (matches cascade_for).
+    auto pA1 = make_prompt(1, 1);
+    auto pA2 = make_prompt(1, 2);
+    sched.add_request(1, pA1.data(), 32, 8, TaskType::GENERATE, nullptr, /*num_spec_tokens=*/2);
+    sched.add_request(2, pA2.data(), 32, 8, TaskType::GENERATE, nullptr, /*num_spec_tokens=*/2);
+    const auto& s1 = sched.schedule();
+    asm_.assemble(s1, bm, sched);
+    uint64_t ids[] = {1, 2};
+    int32_t toks[] = {5, 6, 7, 8};
+    int32_t acc[] = {1, 1};
+    int32_t off[] = {0, 1, 2};
+    bool fin[] = {false, false};
+    sched.update_from_output(ModelOutput{2, ids, nullptr, toks, fin, acc, off});
+
+    const auto& s2 = sched.schedule();
+    const auto b2 = asm_.assemble(s2, bm, sched);
+    ASSERT_GT(b2.num_spec_rows, 0);
+    EXPECT_EQ(asm_.cascade_pure_decode_steps(), 0);
+
+    // Now test cohort_gen_ wraparound (UINT32_MAX -> 0 -> 1) on non-spec decodes.
+    BlockManager bm2(128, 16, 16, /*enable_caching=*/true);
+    SchedulerCore sched2(bm2, 512, 8, 16, /*enable_caching=*/true);
+    sched2.set_cohort_coadmission(true);
+    BatchAssembler asm2(8, 32, 512, 16);
+    sched2.add_request(1, pA1.data(), 32, 8);
+    sched2.add_request(2, pA2.data(), 32, 8);
+    const auto& w1 = sched2.schedule();
+    asm2.set_cohort_gen_for_test(UINT32_MAX - 1);
+    asm2.assemble(w1, bm2, sched2); // gen = UINT32_MAX (populates table slots)
+    EXPECT_EQ(asm2.cascade_cohort_admits(), 2);
+
+    bool fin2[] = {false, false};
+    sched2.update_from_output(ModelOutput{2, ids, nullptr, toks, fin2});
+    const auto& w2 = sched2.schedule();
+    asm2.assemble(w2, bm2, sched2); // wraps UINT32_MAX -> 0 -> 1, clears stale slots
+    EXPECT_EQ(asm2.cascade_pure_decode_steps(), 1);
+    EXPECT_EQ(asm2.cascade_cohort_admits(), 2);
+
+    // Second step post-wrap keeps counting cleanly.
+    sched2.update_from_output(ModelOutput{2, ids, nullptr, toks, fin2});
+    const auto& w3 = sched2.schedule();
+    asm2.assemble(w3, bm2, sched2); // gen = 2
+    EXPECT_EQ(asm2.cascade_pure_decode_steps(), 2);
+}
+
+TEST(BatchAssemblerCascadeTelemetry, FlagOffAssembleLeavesCountersAtZero) {
+    BlockManager bm(128, 16, 16, /*enable_caching=*/true);
+    SchedulerCore sched(bm, 512, 8, 16, /*enable_caching=*/true);
+    ASSERT_FALSE(sched.cohort_coadmission_enabled());
+    BatchAssembler asm_(8, 32, 512, 16);
+
+    auto make_prompt = [](int32_t suffix_tag) {
+        std::vector<int32_t> t(32);
+        for (int i = 0; i < 16; ++i) t[i] = 100 + i; // one shared cohort prefix
+        for (int i = 16; i < 32; ++i) t[i] = suffix_tag * 1000 + i;
+        return t;
+    };
+    auto p1 = make_prompt(1);
+    auto p2 = make_prompt(2);
+    sched.add_request(1, p1.data(), 32, 4);
+    sched.add_request(2, p2.data(), 32, 4);
+    asm_.assemble(sched.schedule(), bm, sched); // two cohort prefills
+    uint64_t ids[] = {1, 2};
+    int32_t toks[] = {5, 6};
+    bool fin[] = {false, false};
+    sched.update_from_output(ModelOutput{2, ids, nullptr, toks, fin});
+    asm_.assemble(sched.schedule(), bm, sched); // two cohort decodes
+
+    // The same two steps count 2 admits and 1 pure-decode step with the flag on
+    // (CountsCohortAdmitsPureDecodeStepsAndReset); off, no row is read.
+    EXPECT_EQ(asm_.cascade_cohort_admits(), 0);
+    EXPECT_EQ(asm_.cascade_pure_decode_steps(), 0);
 }
 
 }  // namespace

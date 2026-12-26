@@ -182,9 +182,11 @@ private:
   // *out set; false with *why holding the text of the 400 (a refusal,
   // min_tokens > 0, or a grammar XGrammar rejects). Throws
   // GrammarCompileTimeout when the compile missed the request's stated
-  // deadline: the handler answers 503. Called only for an active spec.
+  // deadline, and its subclass GrammarCompileBusy when the compile queue is
+  // full: the handler answers 503. `tenant_id` is the request context's (0:
+  // none). Called only for an active spec.
   bool resolve_grammar(const GrammarSpec &spec, const ServerSamplingParams &sp,
-                       const AdmissionDeadline &deadline,
+                       const AdmissionDeadline &deadline, uint64_t tenant_id,
                        std::shared_ptr<tnd::GrammarState> *out, std::string *why);
   std::string next_id(const char *prefix);
   // Record a pre-submit terminal. Only ever called for a request that has no

@@ -495,13 +495,28 @@ TEST(PromRender, MetricsBodyWithThePr4RenderersHasEachFamilyOnce) {
                            render_request_prometheus(request_snapshot(), "m") +
                            render_failure_prometheus(request_snapshot(), "m") +
                            render_vllm_tokens_prometheus(c, "m") +
-                           render_spec_decode_prometheus(c, "m");
+                           render_spec_decode_prometheus(c, "m") +
+                           render_cache_config_prometheus(128, 4096);
   std::map<std::string, int> type;
   for (const auto &l : lines_of(body))
     if (l.rfind("# TYPE ", 0) == 0) ++type[l.substr(7, l.find(' ', 7) - 7)];
   for (const auto &kv : type) EXPECT_EQ(kv.second, 1) << kv.first;
   // engine: 11 families + 10 window-plane families of the host tier
-  EXPECT_EQ(type.size(), 6u + 21u + 11u + 1u + 3u + 4u);
+  EXPECT_EQ(type.size(), 6u + 21u + 11u + 1u + 3u + 4u + 1u);
+}
+
+// vllm:cache_config_info is how a router learns the KV block size (Gateway API inference extension,
+// model server protocol: labels block_size and num_gpu_blocks). A gauge fixed at 1, as vLLM's.
+TEST(PromRenderRequest, CacheConfigInfoCarriesTheBlockSize) {
+  EXPECT_EQ(render_cache_config_prometheus(128, 4096), joined({
+      "# HELP vllm:cache_config_info Information of the LLMEngine CacheConfig",
+      "# TYPE vllm:cache_config_info gauge",
+      "vllm:cache_config_info{block_size=\"128\",engine=\"0\",num_gpu_blocks=\"4096\"} 1",
+  }));
+  // A pool size this process does not know is left out, not rendered as 0.
+  EXPECT_TRUE(has_line(render_cache_config_prometheus(16, 0),
+                       "vllm:cache_config_info{block_size=\"16\",engine=\"0\"} 1"));
+  EXPECT_EQ(render_cache_config_prometheus(0, 4096), "");
 }
 
 // GET /metrics concatenates several renderers (http_server.cpp: window, engine, OOM, request).

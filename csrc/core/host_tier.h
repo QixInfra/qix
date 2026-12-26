@@ -140,6 +140,10 @@ struct HostTierStats {
     uint64_t dropped_no_slot = 0;   // evicted blocks lost: every host slot was pinned this step
     uint64_t dropped_bound = 0;     // evicted blocks lost: past max_spill_per_step this step
     uint64_t dropped_gate = 0;      // evicted blocks not spilled: the spill gate was closed
+    // Evicted blocks not spilled: the host was full and its least recently used
+    // slot was young, touched within kYoungReturnAges return ages
+    // (HostSlotPool::acquire_unless_young).
+    uint64_t dropped_young = 0;
     uint64_t plane_dropped_gate = 0;  // the same for their window planes
     uint64_t rotate_gated = 0;      // host_spill_conversation calls skipped: the gate was closed
     uint64_t host_hits = 0;         // blocks a prefix hit found on the host (restored + refused)
@@ -220,6 +224,26 @@ struct HostTierStats {
 // reuse-first list stays empty and its order is plain LRU. touch() and
 // acquire() put a slot on the main list.
 //
+// Young victims (acquire_unless_young, the block spill path only). Under a
+// closed loop with no think time, conversations come back in a fixed cycle,
+// so the least recently used slot belongs to the conversation that returns
+// next. Once the pool is full, plain LRU evicts exactly that one, every time:
+// the good256 run (gpt-oss-120b, 1x H100, 256 sessions, 311,275 slots) restored
+// 113,857 blocks in the minute before the pool filled and at most 10,928 in any
+// minute after. acquire_unless_young refuses the new content instead while the
+// LRU slot is young, so the conversations already on the host keep whole
+// prefixes, and the refused block is recomputed, as a dropped spill is today.
+// The pool keeps its own clock (one tick per slot made most recent, and per
+// refusal) and the longest return age of the last two epochs: the age a slot
+// had when a restore pinned it. An epoch is n_ ticks, one pool turnover, so a
+// single late return is forgotten after two epochs. A slot is young while its
+// age is at most kYoungReturnAges x max_return_age(). The bound on dead
+// content: every refusal ticks the clock, so the least recently used slot is
+// given up after at most kYoungReturnAges x max_return_age() refusals, and
+// max_return_age() is at most the longest return a restore saw in the last
+// 2 x n_ ticks. With no return in two epochs (and before the first return)
+// max_return_age() is 0 and the rule is off: plain LRU.
+//
 // Low slots first: acquire() takes a
 // given-back slot before a never-used one, and never-used slots go in
 // ascending order. So every slot ever named is below high_water(), and
@@ -228,6 +252,13 @@ struct HostTierStats {
 // LazyPinnedHost); this order keeps the pinned bytes at the slots in use.
 class HostSlotPool {
 public:
+    // How many return ages a slot stays young (acquire_unless_young). UNMEASURED end to end.
+    // CPU replay of the c256 loop (256 cyclic sessions, +111 blocks a turn, 311,275 slots):
+    // with 1 the rule lags the growing round and falls to a 0 % hit by turn 14, like LRU;
+    // with 1.25, 1.5 and 2 the hit share after the fill tracks slots / demand (49 % at turn 15),
+    // and with 10 % of sessions replaced each turn 2 keeps 57 % against LRU's 0 %.
+    static constexpr uint64_t kYoungReturnAges = 2;
+
     HostSlotPool() { reset(0); }
 
     void reset(int32_t num_slots) {
@@ -248,6 +279,10 @@ public:
         fresh_ = 0;
         pin_list_.clear();
         used_ = 0;
+        stamp_.assign(static_cast<size_t>(n_), 0);
+        clock_ = 0;
+        epoch_start_ = 0;
+        return_age_cur_ = return_age_prev_ = 0;
     }
 
     int32_t size() const { return n_; }
@@ -272,6 +307,30 @@ public:
         return take(lo, hi, /*live_ok=*/true, evicted, was_reuse_first);
     }
 
+    // acquire(), except that a full pool whose least recently used slot is
+    // young (see "Young victims" above) gives no slot: -1 with *young set,
+    // and nothing moves. O(1): it reads only the head of the main list.
+    int32_t acquire_unless_young(uint64_t lo, uint64_t hi, bool* evicted, bool* young) {
+        *young = false;
+        *evicted = false;
+        if (free_.empty() && fresh_ >= n_ && next_[n_ + 1] == n_ + 1) {
+            const int32_t head = next_[n_];
+            const uint64_t ret = max_return_age();
+            if (head != n_ && ret > 0 && clock_ - stamp_[head] <= kYoungReturnAges * ret) {
+                tick_();  // a refusal ages the pool, so dead content still ages out
+                *young = true;
+                return -1;
+            }
+        }
+        return take(lo, hi, /*live_ok=*/true, evicted, nullptr);
+    }
+
+    // The longest age (pool clock ticks) a slot had when a restore pinned it,
+    // over this epoch and the one before; 0 = none seen in either.
+    uint64_t max_return_age() const {
+        return return_age_cur_ > return_age_prev_ ? return_age_cur_ : return_age_prev_;
+    }
+
     // The same, but never from the main list: a free slot, else the least
     // recently used reuse-first slot; -1 when neither exists. The slot comes
     // back pinned and goes to the reuse-first list once unpinned, so it is
@@ -283,14 +342,20 @@ public:
     // Pin a cached slot (a restore reads it this step). No-op if pinned.
     void pin(int32_t s) {
         if (pinned_[s]) return;
-        if (async_pin_cnt_[s] == 0) lru_unlink(s);
+        if (async_pin_cnt_[s] == 0) {
+            note_return_(s);
+            lru_unlink(s);
+        }
         pinned_[s] = 1;
         pin_list_.push_back(s);
     }
 
     // Ref-counted pin across steps while a detached async restore reads slot s.
     void pin_async(int32_t s) {
-        if (!pinned_[s] && async_pin_cnt_[s] == 0) lru_unlink(s);
+        if (!pinned_[s] && async_pin_cnt_[s] == 0) {
+            note_return_(s);
+            lru_unlink(s);
+        }
         ++async_pin_cnt_[s];
     }
 
@@ -372,6 +437,7 @@ public:
     // async restore still names them) and become free once unpinned.
     void clear_map() {
         map_.clear();
+        return_age_cur_ = return_age_prev_ = 0;  // the next workload's return ages are its own
         for (int32_t s = 0; s < n_; ++s) {
             if (!mapped_[s]) continue;
             mapped_[s] = 0;
@@ -496,8 +562,28 @@ private:
         prev_[q] = p;
         prev_[s] = next_[s] = -1;
     }
+    // A restore pins slot s while it sits in an LRU list: s returned after
+    // clock_ - stamp_[s] ticks.
+    void note_return_(int32_t s) {
+        if (!mapped_[s] || prev_[s] < 0) return;
+        const uint64_t age = clock_ - stamp_[s];
+        if (age > return_age_cur_) return_age_cur_ = age;
+    }
+    // One clock tick. Every n_ ticks the epoch turns: this epoch's longest
+    // return becomes the previous one's and the old previous one is dropped.
+    void tick_() {
+        ++clock_;
+        if (clock_ - epoch_start_ >= static_cast<uint64_t>(n_)) {
+            return_age_prev_ = return_age_cur_;
+            return_age_cur_ = 0;
+            epoch_start_ = clock_;
+        }
+    }
     // To the tail of the slot's list: the reuse-first list if it is marked so.
+    // Stamps the slot with the next clock tick.
     void lru_push_back(int32_t s) {
+        tick_();
+        stamp_[s] = clock_;
         const int32_t h = cold_[s] ? n_ + 1 : n_;
         const int32_t last = prev_[h];
         next_[last] = s;
@@ -519,6 +605,14 @@ private:
     std::vector<int32_t> free_;     // given-back slots, all below fresh_
     int32_t fresh_ = 0;             // the high-water mark: slots >= fresh_ never named
     std::vector<int32_t> pin_list_;
+    // Young victims: the tick each slot last went to an LRU tail, the pool's
+    // clock, the tick the current epoch began, and the longest return age seen
+    // (note_return_) in the current and the previous epoch.
+    std::vector<uint64_t> stamp_;
+    uint64_t clock_ = 0;
+    uint64_t epoch_start_ = 0;
+    uint64_t return_age_cur_ = 0;
+    uint64_t return_age_prev_ = 0;
 };
 
 }  // namespace tnd

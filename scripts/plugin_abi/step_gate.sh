@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# step_gate.sh -- the step-2 gate on the host replay (D46 step 2; Hillel's decision 2026-11-24).
+# step_gate.sh -- the step-2 gate on the host replay (D46 step 2; decided 2026-11-24).
 #
 # Usage: scripts/plugin_abi/step_gate.sh BASE_REF [HEAD_REF]
 #        scripts/plugin_abi/step_gate.sh --self-test

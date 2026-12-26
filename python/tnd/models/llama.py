@@ -119,31 +119,36 @@ def _try_triton():
 _FUSED_QKV_ROPE: bool | None = None
 
 
-def _try_fused_qkv_rope(qkv, num_heads, num_kv_heads, head_dim, rotary, positions):
+def _try_fused_qkv_rope(qkv, num_heads, num_kv_heads, head_dim, rotary, positions,
+                        default_on=False):
     """Fused split+RoPE+v-contiguous, or None to use the eager path.
 
-    Opt-in (``TND_FUSED_ROPE=1``) and latching: any failure disables it for the
-    process rather than re-raising per layer per step. Only applies to the
+    ``default_on`` is the model's choice (`LlamaAttention._fused_rope_default`);
+    ``TND_FUSED_ROPE=1`` or ``=0`` overrides it for an A/B. Latching: any failure
+    disables it for the process, with one warning, rather than re-raising per
+    layer per step. Only applies to the
     plain NeoX rotary — a scaling variant is fine (the kernel just reads
     whatever cos/sin cache the variant built) but a rotary without the cached
     buffers is not.
     """
     global _FUSED_QKV_ROPE
+    import os
+    switch = os.environ.get("TND_FUSED_ROPE")
+    if not (default_on if switch is None else switch == "1") or not qkv.is_cuda:
+        return None
     if _FUSED_QKV_ROPE is None:
-        import os
-        if os.environ.get("TND_FUSED_ROPE", "0") != "1":
-            _FUSED_QKV_ROPE = False
-        else:
-            try:
-                import triton  # noqa: F401
+        try:
+            import triton  # noqa: F401
 
-                from tnd.kernels.triton_kernels import (  # noqa: F401
-                    fused_qkv_rope_split,
-                )
-                _FUSED_QKV_ROPE = True
-            except Exception:
-                _FUSED_QKV_ROPE = False
-    if not _FUSED_QKV_ROPE or not qkv.is_cuda:
+            from tnd.kernels.triton_kernels import (  # noqa: F401
+                fused_qkv_rope_split,
+            )
+            _FUSED_QKV_ROPE = True
+        except Exception as exc:
+            logger.warning("fused QKV split + RoPE is unavailable (%s: %s); using the separate ops",
+                           type(exc).__name__, exc)
+            _FUSED_QKV_ROPE = False
+    if not _FUSED_QKV_ROPE:
         return None
     cos = getattr(rotary, "cos_cached", None)
     sin = getattr(rotary, "sin_cached", None)
@@ -157,7 +162,9 @@ def _try_fused_qkv_rope(qkv, num_heads, num_kv_heads, head_dim, rotary, position
             sin.to(qkv.device) if sin.device != qkv.device else sin,
             positions,
         )
-    except Exception:
+    except Exception as exc:
+        logger.warning("fused QKV split + RoPE failed (%s: %s); using the separate ops from now on",
+                       type(exc).__name__, exc)
         _FUSED_QKV_ROPE = False
         return None
 
@@ -617,6 +624,13 @@ class LlamaAttention(nn.Module):
             out = self._tp_all_reduce(self._tp_group, out)
         return out
 
+    def _fused_rope_default(self, device) -> bool:
+        """Whether this model runs `fused_qkv_rope_split` with TND_FUSED_ROPE unset.
+
+        Off here: on 1x H100 it changed throughput by -0.09 % against a 0.79-0.92 %
+        control spread (2026-08-03)."""
+        return False
+
     def _project_qkv(self, hidden_states: torch.Tensor, positions: torch.Tensor,
                      rotary: RotaryEmbedding):
         """q/k/v projection, the optional Qwen3 q/k norm, then RoPE. Returns contiguous
@@ -635,8 +649,9 @@ class LlamaAttention(nn.Module):
             # free -> the decode path stays CUDA-graph capturable.
             qkv = self.qkv_proj(hidden_states)
 
-            # Opt-in fused chain (TND_FUSED_ROPE=1): split + view + RoPE +
-            # v-contiguous in ONE kernel, one read of the QKV row. Returns None
+            # Fused chain (on where `_fused_rope_default` says so, or with
+            # TND_FUSED_ROPE=1): split + view + RoPE + v-contiguous in ONE
+            # kernel, one read of the QKV row. Returns None
             # when disabled or unsupported, leaving the eager path below
             # byte-identical. See tnd/kernels/triton_kernels.py for why v1 of
             # this (RoPE alone, under-vectorised) regressed 5.5%.
@@ -651,6 +666,7 @@ class LlamaAttention(nn.Module):
                 fused = _try_fused_qkv_rope(
                     qkv, self.num_heads, self.num_kv_heads, self.head_dim,
                     rotary, positions,
+                    default_on=self._fused_rope_default(qkv.device),
                 )
             if fused is not None:
                 q, k, v = fused
@@ -897,6 +913,10 @@ class TndLlamaForCausalLM(nn.Module):
     # `forward(sample_indices=...)` runs lm_head on those rows only. The model runner reads
     # this flag and passes the rows it samples, so a prompt chunk never builds [T, vocab].
     takes_sample_indices = True
+    # How many output entries name a token; the runner sets it from the tokenizer
+    # (`GenerationModelRunner._bound_answer_ids`). None: all. A class attribute, because
+    # Qwen3.5/3.6 does not run this class's `__init__`.
+    token_count: int | None = None
     # The runner hands each eager forward host copies of `(query_start_loc, positions)`
     # (`_host_rows`) and the verify mask (`_host_verify_mask`) via `_hand_host_inputs`,
     # eliminating the 2*L blocking `.tolist()` D2H syncs on mixed speculative-verify steps.
@@ -1042,12 +1062,20 @@ class TndLlamaForCausalLM(nn.Module):
         fp32 softmax or logit-processor could turn it into a NaN. ``-inf``
         masking would be required only for a per-rank (interleaved) padding
         layout, which the loader never produces.
+
+        A checkpoint can also pad its own output layer: gpt-oss has 201,088
+        entries for 200,019 tokens. Entries from ``token_count`` on name no
+        token, so they get -1e4, the floor the sampler's ``nan_to_num`` uses:
+        finite in fp16, and never the answer. The width stays ``vocab_size``.
+        No launch is added when every entry names a token.
         """
         logits = self.lm_head(hidden_states)
         if self._tp_group is not None:
             logits = self._tp_all_gather(self._tp_group, logits)
             if logits.shape[-1] != self.vocab_size:
                 logits = logits[:, :self.vocab_size]
+        if self.token_count is not None and self.token_count < logits.shape[-1]:
+            logits[..., self.token_count:].fill_(-1e4)
         return logits
 
     def _resolve_verify_split_plan(

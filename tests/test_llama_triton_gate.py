@@ -37,6 +37,7 @@ import subprocess
 import sys
 import textwrap
 import unittest
+from unittest import mock
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPO = os.path.dirname(_HERE)
@@ -147,6 +148,40 @@ class TryTritonBehaviourTest(unittest.TestCase):
             '    raise RuntimeError("codegen exploded")\n'
         )
         self.assertNotIn("GATE: True", out)
+
+
+class FusedRopeDefaultTest(unittest.TestCase):
+    """The fused QKV split + RoPE kernel: on by itself for gpt-oss on Hopper only, and
+    TND_FUSED_ROPE wins either way."""
+
+    def test_only_gpt_oss_on_hopper_turns_it_on(self):
+        import torch
+        from tnd.models.gpt_oss import GptOssAttention
+        from tnd.models.llama import LlamaAttention
+        cuda = torch.device("cuda")
+        for capability, want in (((9, 0), True), ((8, 0), False), ((10, 0), False)):
+            with mock.patch.object(torch.cuda, "get_device_capability", return_value=capability):
+                self.assertEqual(GptOssAttention._fused_rope_default(None, cuda), want, capability)
+                self.assertFalse(LlamaAttention._fused_rope_default(None, cuda))
+        self.assertFalse(GptOssAttention._fused_rope_default(None, torch.device("cpu")))
+
+    def test_the_switch_overrides_the_models_choice(self):
+        from types import ModuleType, SimpleNamespace
+        from tnd.models import llama
+        cache = SimpleNamespace(device="cuda")
+        qkv, rope = SimpleNamespace(is_cuda=True, device="cuda"), SimpleNamespace(cos_cached=cache, sin_cached=cache)
+        kernels = ModuleType("tnd.kernels.triton_kernels")
+        kernels.fused_qkv_rope_split = lambda *a: "fused"
+        modules = {"triton": ModuleType("triton"), "tnd.kernels.triton_kernels": kernels}
+        for switch, default_on, want in ((None, True, "fused"), (None, False, None),
+                                         ("0", True, None), ("1", False, "fused")):
+            env = {} if switch is None else {"TND_FUSED_ROPE": switch}
+            with mock.patch.dict(sys.modules, modules), mock.patch.dict(os.environ, env), \
+                    mock.patch.object(llama, "_FUSED_QKV_ROPE", None):
+                if switch is None:
+                    os.environ.pop("TND_FUSED_ROPE", None)
+                got = llama._try_fused_qkv_rope(qkv, 1, 1, 2, rope, None, default_on=default_on)
+            self.assertEqual(got, want, (switch, default_on))
 
 
 if __name__ == "__main__":

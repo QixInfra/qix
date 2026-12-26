@@ -75,13 +75,15 @@ public:
                          int32_t num_spec_tokens = 0,
                          uint64_t extra_key_lo = 0, uint64_t extra_key_hi = 0,
                          int32_t eos_floor = 0, int64_t deadline_ms = 0,
-                         int32_t priority = 0) {
+                         int32_t priority = 0, bool grammar_late_mask = false) {
         std::lock_guard<std::mutex> lk(engine_mu_);
         // deadline_ms: RequestState::deadline_ms (0 = none).
         // priority: RequestState::client_priority (0 = default, lower first).
+        // grammar_late_mask: RequestState::grammar_late_mask.
         scheduler_.add_request(req_id, ptr, n, max_output, task,
                                std::move(grammar), num_spec_tokens,
-                               extra_key_lo, extra_key_hi, eos_floor, deadline_ms, priority);
+                               extra_key_lo, extra_key_hi, eos_floor, deadline_ms, priority,
+                               grammar_late_mask);
     }
 
     void load_tokenizer(const std::string& path) {
@@ -231,6 +233,19 @@ public:
     void set_overlap_mode(bool on) {
         std::lock_guard<std::mutex> lk(engine_mu_);
         scheduler_.set_overlap_mode(on);
+    }
+
+    // SchedulerCore::set_grammar_late_mask. The async serve loop turns it on
+    // when its forward takes a late token mask (AsyncForwardFns::apply_mask).
+    void set_grammar_late_mask(bool on) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        scheduler_.set_grammar_late_mask(on);
+    }
+
+    // BatchAssembler::fill_deferred_masks for a batch this engine assembled.
+    int32_t fill_deferred_masks(const BatchAssembler::AssembledBatch& batch, uint32_t* out) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return assembler_.fill_deferred_masks(batch, scheduler_, out);
     }
 
     // Overlap mode with drafting requests (SchedulerCore::set_spec_overlap_ok).
@@ -632,6 +647,24 @@ public:
         std::lock_guard<std::mutex> lk(engine_mu_);
         return block_mgr_.window_ring_enabled();
     }
+    // Ring snapshots (BlockManager::enable_ring_snapshots): host copies of a
+    // request's window ring at its prompt end, restored on a prefix hit that
+    // ends there instead of the hit back-off. Call once at startup, after
+    // set_window_ring and before any request. num_slots == 0 keeps them off.
+    // Every batch then names each row's restore slot in ckpt_restore_plane and
+    // its save slot in ckpt_save_plane; the model copies them.
+    void set_ring_snapshots(int32_t num_slots) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        block_mgr_.enable_ring_snapshots(num_slots);
+    }
+    bool ring_snapshots_enabled() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return block_mgr_.ring_snapshots_enabled();
+    }
+    BlockManager::RingSnapshotStats ring_snapshot_stats() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return block_mgr_.ring_snapshot_stats();
+    }
 
     BlockManager::WindowPlaneStats window_plane_stats() {
         std::lock_guard<std::mutex> lk(engine_mu_);
@@ -658,6 +691,17 @@ public:
     void set_state_checkpoints(int32_t num_planes) {
         std::lock_guard<std::mutex> lk(engine_mu_);
         block_mgr_.enable_state_checkpoints(num_planes);
+    }
+    // In-row state saves (BlockManager::enable_state_edge_saves): call right
+    // after set_state_checkpoints, before any request is added. 0 keeps them
+    // off. Every batch then carries ckpt_edge_plane and ckpt_edge_tokens.
+    void set_state_edge_saves(int32_t chunk_tokens) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        block_mgr_.enable_state_edge_saves(chunk_tokens);
+    }
+    int32_t state_edge_chunk_tokens() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return block_mgr_.state_edge_chunk_tokens();
     }
     // Plane id the checkpoint of `req_idx` at `num_tokens` uses, or -1
     // (BlockManager::checkpoint_block).
@@ -1261,6 +1305,49 @@ public:
     int64_t lpm_holds_yielded() const {
         std::lock_guard<std::mutex> lk(engine_mu_);
         return scheduler_.lpm_holds_yielded();
+    }
+
+    // --- Opt-in bounded prefix-cohort co-admission + cascade telemetry (Track A PR 2) ---
+    void set_cohort_coadmission(
+        bool enabled,
+        int32_t depth_blocks = SchedulerCore::kDefaultCohortDepthBlocks,
+        int32_t max_defer_steps = SchedulerCore::kDefaultCohortMaxDeferSteps) {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        scheduler_.set_cohort_coadmission(enabled, depth_blocks, max_defer_steps);
+    }
+    bool cohort_coadmission_enabled() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        return scheduler_.cohort_coadmission_enabled();
+    }
+    struct CohortCoadmissionStats {
+        bool enabled = false;
+        int32_t depth_blocks = SchedulerCore::kDefaultCohortDepthBlocks;
+        int32_t max_defer_steps = SchedulerCore::kDefaultCohortMaxDeferSteps;
+        int32_t active_cohorts = 0;
+        int32_t tracked_cohorts = 0;
+        int64_t cohort_admits = 0;
+        int64_t defer_cap_hits = 0;
+        int64_t cascade_cohort_admits = 0;
+        int64_t cascade_pure_decode_steps = 0;
+    };
+    CohortCoadmissionStats cohort_coadmission_stats() const {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        const auto s = scheduler_.cohort_coadmission_stats();
+        CohortCoadmissionStats out;
+        out.enabled = s.enabled;
+        out.depth_blocks = s.depth_blocks;
+        out.max_defer_steps = s.max_defer_steps;
+        out.active_cohorts = s.active_cohorts;
+        out.tracked_cohorts = s.tracked_cohorts;
+        out.cohort_admits = s.cohort_admits;
+        out.defer_cap_hits = s.defer_cap_hits;
+        out.cascade_cohort_admits = assembler_.cascade_cohort_admits();
+        out.cascade_pure_decode_steps = assembler_.cascade_pure_decode_steps();
+        return out;
+    }
+    void reset_cascade_telemetry() {
+        std::lock_guard<std::mutex> lk(engine_mu_);
+        assembler_.reset_cascade_telemetry();
     }
 
     // --- Prefix-cache stats + runtime flush (Gap 5) ---

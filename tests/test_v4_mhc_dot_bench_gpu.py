@@ -2,7 +2,7 @@
 (M1).
 
 On 4x B300 the tiled post+pre kernel took 105.5 ms of an 8,192-row chunk's 530 ms
-: its fp32 dot with TF32 off runs on the CUDA cores. This test
+its fp32 dot with TF32 off runs on the CUDA cores. This test
 runs every `DOT_MODES` entry at several tiles and prints one line per variant:
 
     [mhc-dot] B=8192 dot=tf32-split block_m=64 warps=4 ms=0.21 err=1.1e-06 ...

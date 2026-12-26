@@ -74,6 +74,80 @@ if(TND_TSAN)
     add_link_options(-fsanitize=thread)
 endif()
 
+# Parser fuzz targets: one libFuzzer-style target per parser that reads bytes from
+# outside the process, under tests/fuzz. Off by default: with the option off nothing below
+# adds a flag, a target or a test, and the serving binaries are the same.
+#   cmake -S . -B build-fuzz -DTND_BUILD_FUZZERS=ON -DTND_DISABLE_CUDA=ON -DTND_BUILD_TESTS=OFF \
+#         -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+#   cmake --build build-fuzz --target fuzzers && ctest --test-dir build-fuzz -L fuzz --output-on-failure
+# TND_FUZZ_ENGINE: `libfuzzer` (clang with -fsanitize=fuzzer: coverage-guided), `standalone`
+# (tests/fuzz/standalone_driver.cpp: any compiler, replays the corpus and mutates it blindly), or
+# `auto`, which takes libFuzzer when the compiler links it.
+# TND_FUZZ_SANITIZERS: the -fsanitize= list for the whole build; empty for none. The flags are
+# global, like TND_ASAN's, so use -DTND_DISABLE_CUDA=ON: they must not reach the .cu targets.
+option(TND_BUILD_FUZZERS "Build the parser fuzz targets under tests/fuzz (host-only)" OFF)
+set(TND_FUZZ_ENGINE "auto" CACHE STRING "Fuzz engine: auto, libfuzzer or standalone")
+set(TND_FUZZ_SANITIZERS "address,undefined" CACHE STRING "-fsanitize= list for a fuzz build; empty for none")
+if(TND_BUILD_FUZZERS)
+    if(TND_TSAN)
+        message(FATAL_ERROR "TND_BUILD_FUZZERS and TND_TSAN are mutually exclusive")
+    endif()
+    if(TND_FUZZ_ENGINE STREQUAL "auto")
+        include(CheckCXXSourceCompiles)
+        set(_tnd_fuzz_saved_flags "${CMAKE_REQUIRED_FLAGS}")
+        set(_tnd_fuzz_saved_link "${CMAKE_REQUIRED_LINK_OPTIONS}")
+        set(CMAKE_REQUIRED_FLAGS "-fsanitize=fuzzer")
+        set(CMAKE_REQUIRED_LINK_OPTIONS "-fsanitize=fuzzer")
+        check_cxx_source_compiles(
+            "#include <cstddef>\n#include <cstdint>\nextern \"C\" int LLVMFuzzerTestOneInput(const uint8_t *, size_t) { return 0; }\n"
+            TND_HAVE_LIBFUZZER)
+        set(CMAKE_REQUIRED_FLAGS "${_tnd_fuzz_saved_flags}")
+        set(CMAKE_REQUIRED_LINK_OPTIONS "${_tnd_fuzz_saved_link}")
+        if(TND_HAVE_LIBFUZZER)
+            set(TND_FUZZ_ENGINE_RESOLVED "libfuzzer")
+        else()
+            set(TND_FUZZ_ENGINE_RESOLVED "standalone")
+        endif()
+    elseif(TND_FUZZ_ENGINE STREQUAL "libfuzzer" OR TND_FUZZ_ENGINE STREQUAL "standalone")
+        set(TND_FUZZ_ENGINE_RESOLVED "${TND_FUZZ_ENGINE}")
+    else()
+        message(FATAL_ERROR "TND_FUZZ_ENGINE must be auto, libfuzzer or standalone, got '${TND_FUZZ_ENGINE}'")
+    endif()
+    message(STATUS "Fuzzers: engine=${TND_FUZZ_ENGINE_RESOLVED} sanitizers='${TND_FUZZ_SANITIZERS}'")
+    if(NOT CMAKE_BUILD_TYPE)
+        set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "" FORCE)
+    endif()
+    if(NOT TND_FUZZ_SANITIZERS STREQUAL "")
+        add_compile_options(-fsanitize=${TND_FUZZ_SANITIZERS} -fno-omit-frame-pointer -g)
+        add_link_options(-fsanitize=${TND_FUZZ_SANITIZERS})
+        if(TND_FUZZ_SANITIZERS MATCHES "undefined")
+            # A UBSan report ends the run, like an ASan one. `vptr` and `function` need every
+            # library built with RTTI and type metadata; the fetched dependencies are not.
+            add_compile_options(-fno-sanitize-recover=undefined -fno-sanitize=vptr,function)
+            add_link_options(-fno-sanitize=vptr,function)
+            if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+                # UBSan checks a 128-bit multiply with __muloti4, which libgcc does not have.
+                # compiler-rt's builtins do (Ubuntu: libclang-rt-<N>-dev).
+                add_link_options(-rtlib=compiler-rt -unwindlib=libgcc)
+            endif()
+        endif()
+    endif()
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        # XGrammar builds with -Werror, and clang 18 with libstdc++ 13 reports std::result_of
+        # as deprecated in its thread pool. The fuzz build is the only clang build CI makes.
+        add_compile_options(-Wno-deprecated-declarations)
+    endif()
+    # XGrammar compiles with -flto=auto. Under LTO the shared library's coverage counters are
+    # emitted without -fPIC and lld refuses the link (seen on aarch64, clang 18). A later
+    # -fno-lto wins, and a fuzz build has no use for LTO.
+    add_compile_options(-fno-lto)
+    if(TND_FUZZ_ENGINE_RESOLVED STREQUAL "libfuzzer")
+        # Coverage counters in every library the targets link; -fsanitize=fuzzer (which also
+        # brings libFuzzer's main) goes on the fuzz executables only, in tests/fuzz.
+        add_compile_options(-fsanitize=fuzzer-no-link)
+    endif()
+endif()
+
 include(CheckLanguage)
 if(NOT TND_DISABLE_CUDA)
     check_language(CUDA)
@@ -1064,7 +1138,7 @@ target_link_libraries(tnd_paged_core
 )
 tnd_pin_cxx11_abi(tnd_paged_core)
 
-# The plugin host
+# The plugin host:
 # config, loading hygiene, dlopen, the provider table. Compiled into
 # libtnd_paged_core (and, in later PRs, tnd-serve and tnd-node-router), so the
 # default path gains no library and no DT_NEEDED. With no config it opens no file.
@@ -1118,6 +1192,7 @@ if(TND_HAS_CUDA AND NOT TND_TORCHFREE)
         csrc/sampling/fused_sample.cu
         csrc/sampling/spec_verify.cu
         csrc/norm/rmsnorm.cu
+        csrc/moe/moe_align.cu
         csrc/cutlass_kernels/fused_linear_gelu.cu
         csrc/cutlass_kernels/fused_linear_bias.cu
         csrc/cutlass_kernels/fused_linear_bias_residual.cu
@@ -1778,9 +1853,13 @@ tnd_pin_cxx11_abi(tnd_server_core)
 # Design: docs/design/cpp_openai_server.md §4.3–4.5.
 add_library(tnd_server_engine STATIC
     csrc/server/serve_loop.cpp
-    # Structured output: the process-wide XGrammar compiler. Here
+    # Structured output: the process-wide XGrammar compiler. Here,
     # not in tnd_server_core, because it needs xgrammar (through tnd_paged_core).
     csrc/server/grammar_compiler.cpp
+    # What a constraint will cost to compile, read from its text, and the two
+    # compile lanes (short, long) that decide which compile runs next.
+    csrc/server/grammar_cost.cpp
+    csrc/server/grammar_compile_lanes.cpp
 )
 target_include_directories(tnd_server_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(tnd_server_engine PUBLIC tnd_paged_core tnd_server_core)
@@ -1947,7 +2026,10 @@ if(TND_BUILD_TESTS)
         tests/test_server_prom_render.cpp
         tests/test_server_engine_metrics_loop.cpp
         tests/test_server_http_metrics.cpp
+        tests/test_server_request_id.cpp
         tests/test_server_structured_output.cpp
+        tests/test_server_grammar_cost.cpp
+        tests/test_server_grammar_lanes.cpp
         tests/test_graph_planner.cpp
         tests/test_convoy_plan.cpp
         tests/test_convoy_buckets.cpp
@@ -1971,7 +2053,9 @@ if(TND_BUILD_TESTS)
         TND_TEST_TOKENIZER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/tokenizer"
         # Byte-level BPE with characters split across tokens, for the
         # streaming-decode tests (step H3).
-        TND_TEST_BYTELEVEL_TOKENIZER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/tokenizer_bytelevel")
+        TND_TEST_BYTELEVEL_TOKENIZER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/tokenizer_bytelevel"
+        # The corpus of real patterns no cost limit may refuse (test_server_grammar_cost.cpp).
+        TND_TEST_GRAMMAR_COST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/server_grammar_cost")
     # DeepSeek-V4 chat format parity fixture (expected.json from the vendored
     # encoder) and a stand-in tokenizer that carries V4's format tokens.
     target_compile_definitions(tnd_paged_core_tests PRIVATE
@@ -1991,6 +2075,13 @@ if(TND_BUILD_TESTS)
     target_link_libraries(tnd_serve_loop_replay PRIVATE tnd_paged_core tnd_server_core
         tnd_server_engine nlohmann_json::nlohmann_json)
     tnd_pin_cxx11_abi(tnd_serve_loop_replay)
+    # Fits grammar_cost.h's model: XGrammar compile time against the estimate.
+    # Not a test: no ctest entry.
+    add_executable(tnd_grammar_compile_cost_bench tests/bench_server_grammar_compile_cost.cpp)
+    target_include_directories(tnd_grammar_compile_cost_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(tnd_grammar_compile_cost_bench PRIVATE tnd_paged_core tnd_server_core
+        tnd_server_engine nlohmann_json::nlohmann_json)
+    tnd_pin_cxx11_abi(tnd_grammar_compile_cost_bench)
     # Its fake monotonic clock, preloaded by step_gate.sh so the schedule does not
     # depend on how fast the run went (tests/tools/fake_steady_clock.cpp).
     add_library(tnd_fake_steady_clock SHARED tests/tools/fake_steady_clock.cpp)
@@ -2065,6 +2156,8 @@ if(TND_BUILD_TESTS)
         add_dependencies(tnd_paged_core_tests tnd_fx_${_fx_lower})
     endforeach()
     target_sources(tnd_paged_core_tests PRIVATE tests/test_plugin_host.cpp)
+    # The EVENTS queue families of GET /metrics: EventBus::stats and render_events_prometheus.
+    target_sources(tnd_paged_core_tests PRIVATE tests/test_plugin_event_metrics.cpp)
     # The replay binary and the gate script: test_plugin_host.cpp runs the replay with a
     # refused plugin config (exit status 2) and the gate's --self-test.
     add_dependencies(tnd_paged_core_tests tnd_serve_loop_replay)
@@ -2171,6 +2264,12 @@ if(TND_BUILD_TESTS)
             gtest_discover_tests(tnd_trt_gpu_allocator_tests DISCOVERY_MODE PRE_TEST)
         endif()
     endif()
+endif()
+
+# Parser fuzz targets; the option and its flags are near the top of this file.
+if(TND_BUILD_FUZZERS)
+    enable_testing()
+    add_subdirectory(tests/fuzz)
 endif()
 
 # =========================================================================
@@ -2668,7 +2767,7 @@ set(CPACK_PACKAGE_VERSION "${C_TND_VERSION}")
 set(CPACK_PACKAGE_VENDOR "TensorNative")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "TensorNativeDriver paged attention inference engine")
 set(CPACK_PACKAGE_CONTACT "support@tensornative.ai")
-set(CPACK_PACKAGE_HOMEPAGE_URL "https://tensornative.ai")
+set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/Iturainfra/qix")
 
 # DEB-specific
 set(CPACK_GENERATOR "DEB")

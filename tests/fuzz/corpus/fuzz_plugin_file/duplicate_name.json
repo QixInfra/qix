@@ -1,0 +1,1 @@
+{"version": 1, "plugins": [{"name": "a", "path": "a.so", "kinds": ["kernels"]}, {"name": "a", "path": "b.so", "kinds": ["kernels"]}]}

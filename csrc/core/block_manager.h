@@ -332,7 +332,7 @@ public:
     // num_planes == 0 turns planes off (as enable_window_planes(0, ...)).
     // With the host tier on, a cached checkpoint plane spills to a host plane
     // slot like a window plane (host_spill_plane). Three rules keep a restore
-    // from reading a wrong state ( W5.4)
+    // from reading a wrong state ( W5.4):
     //  * A plane attached this schedule is save-pending (plane_save_pending_):
     //    its bytes are written only when the step runs, so it is never copied
     //    out before take_host_copies (HostTierStats::plane_unsaved_skipped).
@@ -384,6 +384,58 @@ public:
     // check: the copy it came from holds the same wrong state, and every later
     // hit would restore it and rewind again; HostTierStats::plane_host_dropped_bad).
     bool drop_checkpoint_plane(int32_t plane, bool drop_host_copy = false);
+    // ---- In-row state saves (edge saves) ----
+    //
+    // A prompt row that finishes its prompt can carry its own checkpoint: the
+    // model writes the state after token E of the row (a block edge inside the
+    // row) straight into a plane during the row's forward
+    // (AssembledBatch::ckpt_edge_plane, ckpt_edge_tokens). Without it the
+    // scheduler cut the prompt's last chunk at that edge and ran the few tokens
+    // after it as one more step (SchedulerCore::cut_to_save_edge).
+    // The block that ends at E is not hashed when the row is scheduled, so the
+    // plane is reserved first (reserve_edge_plane) and attached to its block
+    // later (attach_edge_planes at the next schedule, or free_request).
+    // A reserved plane is neither free nor cached: window_plane_stats counts it
+    // as held, and no take_plane can take it.
+    //
+    // enable_state_edge_saves: `chunk_tokens` is the step of the model's
+    // in-row save points; E is the row start plus a multiple of it. It must be
+    // a positive multiple of block_size, and state checkpoints must be on, else
+    // std::invalid_argument. 0 turns edge saves off (the default). Call after
+    // enable_state_checkpoints, which turns them off again.
+    void enable_state_edge_saves(int32_t chunk_tokens);
+    // chunk_tokens while edge saves and state checkpoints are on, else 0.
+    int32_t state_edge_chunk_tokens() const {
+        return state_checkpoints_enabled() ? edge_chunk_ : 0;
+    }
+    // Reserve a plane for the request's block that ends at token `num_tokens`
+    // (a positive multiple of block_size). `turn_end` as for checkpoint_block:
+    // the end class, and the refusal rule of a non-end save (no free and no
+    // interior plane left: refused, counted as starved). A plane taken from an
+    // older block lists that block's spill in this step's host copies, so the
+    // spill reads the old bytes before the forward overwrites them. Returns the
+    // plane, or -1 (edge saves off, a bad request or position, or no plane).
+    // A request holds at most one reservation; a second call first attaches
+    // the earlier one.
+    int32_t reserve_edge_plane(int32_t req_idx, int32_t num_tokens, bool turn_end);
+    // Attach every reserved plane to its block. The caller guarantees that the
+    // step which wrote each plane has run or has been undone
+    // (SchedulerCore calls it at the top of schedule()). A block that already
+    // has a plane keeps it (same tokens, same state); a block that is gone or
+    // unhashed cannot carry one. In both cases the reserved plane goes back to
+    // the free list. One empty() test when nothing is reserved.
+    void attach_edge_planes() {
+        if (!edge_pending_.empty()) attach_edge_planes_();
+    }
+    // Give back the request's reserved plane without attaching it: the step
+    // that was to write it failed (SchedulerCore::undo_failed_rows). Returns
+    // true when a plane was freed.
+    bool cancel_edge_plane(int32_t req_idx);
+    // The plane reserved for the request, or -1 (tests).
+    int32_t reserved_edge_plane(int32_t req_idx) const {
+        if (req_idx < 0 || static_cast<size_t>(req_idx) >= req_entries_.size()) return -1;
+        return req_entries_[req_idx].edge_plane;
+    }
     int32_t num_window_planes() const { return num_planes_; }
     int32_t window_tokens() const { return window_tokens_; }
     // The plane block_id holds, or -1.
@@ -580,6 +632,15 @@ public:
     // (block-aligned) minus refill blocks * B, at least 0. Unchanged with the
     // ring off.
     int32_t window_ring_resume(int32_t advance) const;
+
+    // Blocks a request admitted at num_computed must hold before its first
+    // step: num_computed / B, and with the window ring on the rest of the hit
+    // too. The refill re-runs [num_computed, hit end) on an empty ring, so its
+    // hidden states are inexact at first; the full layers must read that span
+    // from cached KV, never write it (slot -1 before window_ring_refill_end).
+    // The host tier restores up to here. Counts blocks on the GPU or the host.
+    int32_t resume_hold_blocks(int32_t num_computed, const uint64_t* hash_lo,
+                               const uint64_t* hash_hi, int32_t num_hashes) const;
     // End of the request's refill span: positions [valid_from, refill_end)
     // are re-run for the ring and their full-layer KV stays in the cached
     // blocks (slot -1). The leading hashed blocks the request held when it got
@@ -623,6 +684,102 @@ public:
         uint64_t starved = 0;  // allocate_slots found no free ring
     };
     WindowRingStats window_ring_stats() const;
+
+    // ---- Ring snapshots (gpt-oss window ring, prefix hits) ----
+    //
+    // A ring snapshot is a host copy of one request's whole ring (R blocks of
+    // every window layer), taken right after the request's last prompt chunk
+    // and before its first decode step writes the ring. A later request whose
+    // prefix hit ends at the snapshot's block copies it into its own ring and
+    // starts at the hit end, instead of re-running the hit back-off
+    // (window_ring_refill_blocks() * B tokens, 2,288 on gpt-oss-120b).
+    //
+    // Which block. The last prompt chunk ends at P. The ring then holds the
+    // newest R logical blocks: positions from ((P - 1) / B - R + 1) * B to
+    // P - 1. The snapshot is keyed by the hash of the block that ends at
+    // e = floor(P / B) * B. A hit ending at e reads [e - W + 1, e), whose
+    // first block starts at e - W + 1 rounded down to B. (R - 1) * B >= W +
+    // S - 2 >= W - 1 puts that block at or after the ring's oldest held block
+    // for every P (P % B == 0: oldest = e - R * B; else oldest = e - (R - 1) *
+    // B). Positions [e, P) the snapshot also holds are rewritten by the hit's
+    // first step before any query reads them.
+    //
+    // Same layout in every ring. Logical block k lives in ring block
+    // r * R + k mod R, so ring block j of the saved ring holds the same
+    // positions as ring block j of the restored ring: the copy is R blocks
+    // in order, no remap.
+    //
+    // The key. The block hash chains every token before it and the cache salt,
+    // so a snapshot is a function of the tokens [0, e): any request whose hit
+    // reaches the block reads exact window KV (a shared system prompt too).
+    //
+    // Resume. ring_snapshot_resume picks the deepest block at or before the
+    // hit end that has a snapshot, if it lies inside the back-off span
+    // (advance - refill * B, advance]; positions between it and the hit end
+    // are re-run like a refill (full-layer slot -1, window_ring_refill_end).
+    // No snapshot there: the back-off, as with snapshots off.
+    //
+    // Slots. A HostSlotPool of num_slots slots, LRU, keyed by (hash_lo,
+    // hash_hi). A slot a save or restore names this schedule is pinned until
+    // the next schedule's hand-over, so no save in the same step overwrites a
+    // slot a restore reads. The runner copies a step's saves before its
+    // restores, on the forward stream before the forward, so a restore never
+    // reads a slot before the copy that filled it ran (stream order). Nothing
+    // is held per request: finish, abort and preemption free nothing here, and
+    // the slot count bounds the memory.
+    //
+    // Batch transport: a row's restore slot rides ScheduleResult::restore_plane
+    // and its save slot ScheduleResult::save_plane (the state checkpoint
+    // fields; the two features never run together: enable_ring_snapshots
+    // refuses planes). The row's ring is its window block table's first id / R.
+    //
+    // num_slots == 0 (the default) turns it off; no path changes then.
+    void enable_ring_snapshots(int32_t num_slots);
+    bool ring_snapshots_enabled() const { return ring_snaps_.size() > 0; }
+    int32_t ring_snapshot_slots() const { return ring_snaps_.size(); }
+    // The resume position of a block-aligned prefix hit of `advance` tokens:
+    // the deepest snapshot block in (advance - refill * B, advance] (its end
+    // goes to *out_snap_tokens), else window_ring_resume(advance) and
+    // *out_snap_tokens = 0. Snapshots off: window_ring_resume(advance).
+    int32_t ring_snapshot_resume(const uint64_t* hash_lo, const uint64_t* hash_hi,
+                                 int32_t num_hashes, int32_t advance,
+                                 int32_t* out_snap_tokens) const;
+    // After allocate_slots gave the request its ring at num_computed =
+    // `num_tokens`: find the snapshot of the request's block ending there,
+    // pin its slot for this step and mark the ring exact. Returns the slot,
+    // or -1 (counted as fallback_missed) when the snapshot is gone, the
+    // request has no ring, or the block is not hashed.
+    int32_t ring_snapshot_restore(int32_t req_idx, int32_t num_tokens);
+    // The request's prompt of `prompt_tokens` tokens was computed by the step
+    // before: name the slot its ring is saved into, keyed by the block that
+    // ends at floor(prompt_tokens / B) * B. -1 for no copy: snapshots off, no
+    // ring, a block not hashed, the ring not exact over [e - W + 1, e)
+    // (save_inexact), the content already saved (save_dedup), or every slot
+    // pinned (save_skipped).
+    int32_t ring_snapshot_save(int32_t req_idx, int32_t prompt_tokens);
+    // A listed save whose copy never ran (a failed step): its slot holds no
+    // valid bytes, so no later hit may find it.
+    void drop_ring_snapshot(int32_t slot);
+    // A prefix hit admitted with snapshots on that ran the back-off.
+    void note_ring_snapshot_fallback() { ++ring_snap_stats_.fallback_none; }
+    // Unpin the slots the previous schedule named (its copies are enqueued
+    // ahead of this schedule's on the forward stream).
+    void unpin_ring_snapshots() { ring_snaps_.unpin_all(); }
+
+    struct RingSnapshotStats {
+        int32_t slots = 0;
+        int32_t used = 0;              // slots holding a snapshot
+        uint64_t saved = 0;            // saves named to the runner
+        uint64_t save_dedup = 0;       // the same content was already saved
+        uint64_t save_inexact = 0;     // ring not exact over the key window
+        uint64_t save_skipped = 0;     // every slot pinned
+        uint64_t restored = 0;         // hits that resumed at a snapshot
+        uint64_t fallback_none = 0;    // hits that ran the back-off: no snapshot in its span
+        uint64_t fallback_missed = 0;  // the snapshot left between the decision and the restore
+        uint64_t dropped = 0;          // saves of failed steps dropped
+        uint64_t tokens_saved = 0;     // back-off tokens the restores did not re-run
+    };
+    RingSnapshotStats ring_snapshot_stats() const;
 
     // ---- Host tier ----
     //
@@ -1084,8 +1241,25 @@ private:
         int32_t ring = -1;                 // window ring held, or -1
         int32_t ring_valid_from = 0;        // first position the ring holds (admission num_computed)
         int32_t ring_refill_end = 0;        // full-layer KV of [valid_from, this) stays cached
+        // Ring snapshots: the first position from which every window layer's
+        // ring KV is exact (0 = all of it). A hit refill starting at c makes it
+        // c + (N - 1)(W - 1); a snapshot restore makes it 0.
+        int32_t ring_exact_from = 0;
+        // Edge saves: the plane reserved for the block ending at edge_tokens,
+        // -1 for none; edge_end: it goes in the end class (turn end).
+        int32_t edge_plane = -1;
+        int32_t edge_tokens = 0;
+        bool edge_end = false;
     };
     std::vector<RequestEntry> req_entries_;
+    // Edge saves (enable_state_edge_saves): chunk_tokens, 0 = off. The
+    // requests that hold a reserved plane, in reservation order.
+    int32_t edge_chunk_ = 0;
+    std::vector<int32_t> edge_pending_;
+    void attach_edge_planes_();
+    // Attach (attach = true) or free the request's reserved plane, and take
+    // the request off edge_pending_.
+    void settle_edge_plane_(int32_t req_idx, bool attach);
 
     // ---- Window ring internals (see the public section) ----
     int32_t ring_window_ = 0;    // W
@@ -1096,6 +1270,10 @@ private:
     int32_t ring_refill_blocks_ = 0;   // ceil(N * (W - 1) / B)
     std::vector<int32_t> ring_free_;  // free ring indices; back() is taken next
     uint64_t ring_starved_ = 0;
+    // Ring snapshots (see the public section): host slots keyed by the hash of
+    // the block a snapshot ends at. size() == 0 = off.
+    HostSlotPool ring_snaps_;
+    RingSnapshotStats ring_snap_stats_;
     // The request's ring, or -1 (bounds-checked).
     int32_t ring_index(int32_t req_idx) const;
     // First logical block the ring holds after seq_len tokens: the newest R.

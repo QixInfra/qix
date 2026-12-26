@@ -18,7 +18,7 @@ live and not silently degrading to plain decode every step).
 Raw output token ids are captured via the ``TND_EXPOSE_OUTPUT_TOKENS=1`` worker
 hook (the public API returns decoded text, which loses the exact token stream).
 
-GPU-gated. Run on sapir-dev:
+GPU-gated. Run on a machine with torch and CUDA:
   TND_EXPOSE_OUTPUT_TOKENS=1 PYTHONPATH=~/Inference/build_t28 \
     python -m pytest tests/test_spec_decode_parity.py -v -s
 """

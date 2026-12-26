@@ -106,7 +106,7 @@ _MTP_CHUNK_ROWS = ("all", "needed")
 def mtp_chunk_rows() -> str:
     """``TND_V4_MTP_CHUNK_ROWS``: which rows of a later prompt chunk the MTP block
     runs on (step 1; the default since
-    , D4).
+    D4).
 
     ``needed`` (the default) runs it on the rows a later step can read
     (`mtp_needed_rows`), and only when the window lives in planes and the store's
@@ -462,7 +462,7 @@ class V4LayerStack(nn.Module):
         (and the MTP block). Called by `V4ForCausalLM.attach_tp_group` and the
         CPU parity rig.
 
-        ``sequence_parallel`` (T2 of)
+        ``sequence_parallel`` (T2 of):
         the main blocks' attention and MoE emit their PARTIAL sums (no
         all-reduce), and the layer loops reduce-scatter them and all-gather
         the rows back around each sub-layer (`deepseek_v4_seqpar.ShardCtx`),

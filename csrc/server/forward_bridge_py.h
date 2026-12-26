@@ -39,10 +39,13 @@ TND_SERVER_EXPORT ForwardSampleFn make_python_forward_bridge(
 // sp dict as the synchronous bridge. `mark_cb(slot, rows)` (None: absent) is
 // AsyncForwardFns::mark_cut: the rollback mark for the cut rows that survive
 // the fold (`rows`: int32 array of row indices into the collected step).
+// `mask_cb(slot, rows, masks)` (None: absent) is AsyncForwardFns::apply_mask:
+// `rows` an int32 array (n,), `masks` a uint32 array (n, words).
 TND_SERVER_EXPORT AsyncForwardFns make_python_async_bridge(
     pybind11::object launch_cb, pybind11::object collect_cb,
     int32_t max_blocks_per_seq, int32_t vocab_size = 0,
-    pybind11::object mark_cb = pybind11::none());
+    pybind11::object mark_cb = pybind11::none(),
+    pybind11::object mask_cb = pybind11::none());
 
 // Detached async host-tier restore-ahead callbacks:
 //   poll_cb() -> list[int] of completed req_ids (non-blocking)

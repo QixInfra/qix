@@ -1,23 +1,20 @@
 # Cloud recipes
 
 Each recipe starts qix on one rented GPU with one command or one form, and serves the OpenAI API on port 8000.
-Every recipe runs the same public container image, `ghcr.io/iturintel/qix:0.1.3-cu12`, and reads the same settings. The files are in
-[`deploy/recipes/`](https://github.com/Iturintel/qix/tree/main/deploy/recipes) of the repository.
+Every recipe runs the same container image, `ghcr.io/iturainfra/qix:0.1.4-cu12`, and reads the same settings.
+That tag is not published yet: use `0.1.3-cu12` in its place until it is. The files are in
+[`deploy/recipes/`](https://github.com/Iturainfra/qix/tree/main/deploy/recipes) of the repository.
 
 | Cloud | Recipe | Start it with |
 |---|---|---|
-| A VM cloud SkyPilot reaches (AWS, GCP, Azure, Lambda, Nebius and others; not RunPod or Kubernetes, where the task has no Docker) | [`skypilot/qix.yaml`](https://github.com/Iturintel/qix/blob/main/deploy/recipes/skypilot/qix.yaml) | `sky launch -c qix deploy/recipes/skypilot/qix.yaml` |
-| RunPod | [`runpod/`](https://github.com/Iturintel/qix/tree/main/deploy/recipes/runpod): a pod template and its README | the console's template form; the REST commands target RunPod's retired v1 API (see below) |
-| Vast.ai | [`vast/`](https://github.com/Iturintel/qix/tree/main/deploy/recipes/vast): docker options, a start script and a README | `vastai create instance` |
-| Modal | [`modal/qix_modal.py`](https://github.com/Iturintel/qix/blob/main/deploy/recipes/modal/qix_modal.py) | `modal deploy deploy/recipes/modal/qix_modal.py` |
-| Hugging Face Inference Endpoints | [`hf-endpoints/README.md`](https://github.com/Iturintel/qix/blob/main/deploy/recipes/hf-endpoints/README.md) | the endpoint form, custom container |
+| A VM cloud SkyPilot reaches (AWS, GCP, Azure, Lambda, Nebius and others; not RunPod or Kubernetes, where the task has no Docker) | [`skypilot/qix.yaml`](https://github.com/Iturainfra/qix/blob/main/deploy/recipes/skypilot/qix.yaml) | `sky launch -c qix deploy/recipes/skypilot/qix.yaml` |
+| RunPod | [`runpod/`](https://github.com/Iturainfra/qix/tree/main/deploy/recipes/runpod): a pod template and its README | the console's template form, or RunPod's REST API v2 (`POST /v2/templates`, then `POST /v2/pods`) |
+| Vast.ai | [`vast/`](https://github.com/Iturainfra/qix/tree/main/deploy/recipes/vast): docker options, a start script and a README | `vastai create instance` |
+| Modal | [`modal/qix_modal.py`](https://github.com/Iturainfra/qix/blob/main/deploy/recipes/modal/qix_modal.py) | `modal deploy deploy/recipes/modal/qix_modal.py` |
+| Hugging Face Inference Endpoints | [`hf-endpoints/README.md`](https://github.com/Iturainfra/qix/blob/main/deploy/recipes/hf-endpoints/README.md) | the endpoint form, custom container |
 
 The image needs no registry login. It is about 10.1 GB compressed and for `linux/amd64` only; `docker pull` took
-4 min 14 s on a GCP g2-standard-8. The recipes pin the `0.1.3-cu12` tag, because `latest` is an older build of
-0.1.3. You can also install qix from PyPI or with the install script on the machine ([installation.md](installation.md)).
-
-None of these recipes has been run on a GPU yet. Each was checked only for syntax and against the provider's
-documented format.
+4 min 14 s on a GCP g2-standard-8. The recipes pin a version tag rather than `latest`. You can also install qix from PyPI or with the install script on the machine ([installation.md](installation.md)).
 
 ## Settings every recipe reads
 
@@ -63,7 +60,7 @@ lists what qix listens on.
 
 ## SkyPilot
 
-[`qix.yaml`](https://github.com/Iturintel/qix/blob/main/deploy/recipes/skypilot/qix.yaml) asks for one GPU, the
+[`qix.yaml`](https://github.com/Iturainfra/qix/blob/main/deploy/recipes/skypilot/qix.yaml) asks for one GPU, the
 cheapest of L4, L40S, A100-80GB, A100 and H100 that SkyPilot finds, and 200 GB of disk. The task needs Docker on
 the host, so it runs on VM clouds only, not on RunPod or Kubernetes.
 
@@ -78,7 +75,7 @@ sky down qix                    # stop paying
   VM mounted at `/cache`.
 - The container runs as your VM user's uid, so it can write `~/qix-cache`. The settings reach it through a file,
   `~/.qix.env` (mode 600), so they survive the `sudo docker` fallback.
-- `--image-id docker:ghcr.io/iturintel/qix:0.1.3-cu12` (running the task inside the image, as on Kubernetes or RunPod)
+- `--image-id docker:ghcr.io/iturainfra/qix:0.1.4-cu12` (running the task inside the image, as on Kubernetes or RunPod)
   is not supported. SkyPilot installs its runtime inside such a container with root or sudo, and the qix image runs
   as uid 1000 without sudo.
 - For a gated model, add `--secret HF_TOKEN`; SkyPilot reads the value from your shell and hides it in its output.
@@ -87,7 +84,7 @@ sky down qix                    # stop paying
 
 ## Modal
 
-[`qix_modal.py`](https://github.com/Iturintel/qix/blob/main/deploy/recipes/modal/qix_modal.py) is a Modal app with one
+[`qix_modal.py`](https://github.com/Iturainfra/qix/blob/main/deploy/recipes/modal/qix_modal.py) is a Modal app with one
 web function. Modal pulls the image, starts `qix-serve` on port 8000 and routes the endpoint's traffic to it.
 
 ```bash
@@ -103,12 +100,10 @@ container that has had no request for 15 minutes stops, and the next request sta
 ## RunPod, Vast.ai and Hugging Face Inference Endpoints
 
 Each has a README beside its files with the exact form fields:
-[RunPod](https://github.com/Iturintel/qix/blob/main/deploy/recipes/runpod/README.md),
-[Vast.ai](https://github.com/Iturintel/qix/blob/main/deploy/recipes/vast/README.md),
-[Hugging Face Inference Endpoints](https://github.com/Iturintel/qix/blob/main/deploy/recipes/hf-endpoints/README.md).
+[RunPod](https://github.com/Iturainfra/qix/blob/main/deploy/recipes/runpod/README.md),
+[Vast.ai](https://github.com/Iturainfra/qix/blob/main/deploy/recipes/vast/README.md),
+[Hugging Face Inference Endpoints](https://github.com/Iturainfra/qix/blob/main/deploy/recipes/hf-endpoints/README.md).
 
-**RunPod's REST commands do not work today.** The RunPod README's `curl` commands and `qix-template.json` use
-RunPod's REST API v1 (`rest.runpod.io`). RunPod retired that API on 2026-11-15, and `rest.runpod.io` no longer
-resolves. These commands have not been ported to its current API.
-Creating the template in RunPod's web console, from the table in the README, does not use that API, so the retired
-API does not affect it.
+RunPod's REST commands in the README and `qix-template.json` use RunPod's REST API v2. RunPod retired v1
+(`rest.runpod.io`) on 2026-11-15. The template and the pod request pass RunPod's published v2 schema, and neither has
+been sent to RunPod yet. Creating the template in the web console, from the table in the README, needs no API.

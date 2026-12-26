@@ -202,8 +202,35 @@ TEST(TokenizerSanitizeMerges,
 
   EXPECT_EQ(parsed["model"]["merges"], nlohmann::json::array({"a b", "c d"}));
   EXPECT_FALSE(parsed["model"].contains("ignore_merges"));
-  EXPECT_FALSE(parsed["model"].contains("byte_fallback"));
+  EXPECT_EQ(parsed["model"]["byte_fallback"], true);  // the pinned library reads it
   EXPECT_FALSE(parsed.contains("ignore_merges"));
+}
+
+// Llama 2, TinyLlama and Mistral keep a character that is not in the vocabulary as its UTF-8 bytes, one "<0xNN>" token a
+// byte. The ids are Llama's: byte NN is id 3 + NN, so a newline is 13 and a tab is 12.
+TEST(TokenizerSanitizeMerges, ByteFallbackKeepsNewlinesTabsAndUnknownCharacters) {
+  nlohmann::json vocab = {{"<unk>", 0}, {"<s>", 1}, {"</s>", 2}, {"a", 259}, {"b", 260}};
+  for (int b = 0; b < 256; ++b) {
+    char name[8];
+    std::snprintf(name, sizeof(name), "<0x%02X>", b);
+    vocab[name] = 3 + b;
+  }
+  const nlohmann::json blob = {
+      {"version", "1.0"}, {"truncation", nullptr}, {"padding", nullptr}, {"added_tokens", nlohmann::json::array()},
+      {"normalizer", nullptr}, {"pre_tokenizer", nullptr}, {"post_processor", nullptr},
+      {"decoder", {{"type", "Sequence"}, {"decoders", {{{"type", "ByteFallback"}}, {{"type", "Fuse"}}}}}},
+      {"model", {{"type", "BPE"}, {"dropout", nullptr}, {"unk_token", "<unk>"}, {"fuse_unk", true},
+                 {"byte_fallback", true}, {"vocab", vocab}, {"merges", nlohmann::json::array()}}}};
+  const std::string dir = ::testing::TempDir() + "tnd_byte_fallback_tok";
+  std::system(("mkdir -p '" + dir + "'").c_str());
+  std::ofstream(dir + "/tokenizer.json") << blob.dump();
+  auto tok = Tokenizer::from_pretrained(dir, 1);
+  EXPECT_EQ(tok->encode("a\nb"), std::vector<int32_t>({259, 13, 260}));
+  EXPECT_EQ(tok->encode("a\tb"), std::vector<int32_t>({259, 12, 260}));
+  // The euro sign, E2 82 AC: three byte tokens, and the text comes back.
+  const std::string euro = "a\xE2\x82\xAC";
+  EXPECT_EQ(tok->encode(euro), std::vector<int32_t>({259, 3 + 0xE2, 3 + 0x82, 3 + 0xAC}));
+  EXPECT_EQ(tok->decode(tok->encode(euro), false), euro);
 }
 
 TEST(TokenizerSanitizeMerges, StringMergesUnchanged) {

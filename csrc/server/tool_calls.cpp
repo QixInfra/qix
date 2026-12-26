@@ -321,11 +321,8 @@ void check_tool_request(const ChatCompletionRequest& r, ToolFormat format) {
 
 void check_structured_output_request(const ChatCompletionRequest& r, ToolFormat format) {
   if (!r.grammar.active()) return;
-  if (format == ToolFormat::kHarmony)
-    throw std::invalid_argument(
-        "`response_format` and `structured_outputs` are not served for a Harmony model on this "
-        "server: the grammar constrains the reply from its first token, and a Harmony reply "
-        "opens with channel markup, so the JSON would not land in `content`. Omit them.");
+  // A Harmony reply is served: its grammar starts at the final channel (GrammarState::
+  // constrain_answer_only), so the reasoning before it is free text.
   if (format == ToolFormat::kDeepseekV4 && dsv4_options_from_request(r).thinking)
     throw std::invalid_argument(
         "`response_format` and `structured_outputs` are not served for a DeepSeek-V4 request in "

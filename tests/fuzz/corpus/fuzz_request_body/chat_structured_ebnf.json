@@ -1,0 +1,1 @@
+{"model": "m", "messages": [{"role": "user", "content": "x"}], "structured_outputs": {"grammar": "root ::= \"a\" | \"b\" root"}}

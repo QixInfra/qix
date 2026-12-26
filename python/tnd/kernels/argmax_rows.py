@@ -23,7 +23,8 @@ try:
 except Exception:  # noqa: BLE001 -- no Triton: torch.argmax serves
     _HAS_TRITON = False
 
-__all__ = ["argmax_rows", "argmax_rows_mirror", "chunk_for", "fast_ok", "parts_for"]
+__all__ = ["argmax_rows", "argmax_rows_mirror", "argmax_variants", "chunk_for", "fast_ok", "parts_for",
+           "warm_argmax_rows"]
 
 _BIG = 2147483647
 BLOCK = 1024
@@ -119,6 +120,35 @@ def argmax_rows(x: torch.Tensor) -> torch.Tensor:
     _argmax_part_kernel[(R, NP)](x, x.stride(0), V, pv, pi, pn, NP, CH=CH, BLOCK=BLOCK, num_warps=4)
     _argmax_join_kernel[(R,)](pv, pi, pn, out, NP, NP2=triton.next_power_of_2(NP), num_warps=1)
     return out
+
+
+def argmax_variants(max_rows: int, vocab: int, sms: int) -> dict:
+    """``{(CH, NP2): rows}``: every kernel variant `argmax_rows` can reach over rows 1 .. ``max_rows``, each
+    with the smallest row count that reaches it. ``CH`` and ``NP2`` are the two kernels' constexprs. Empty
+    for a vocabulary below `MIN_VOCAB`, which keeps torch.argmax."""
+    out: dict = {}
+    if vocab < MIN_VOCAB:
+        return out
+    for rows in range(1, int(max_rows) + 1):
+        CH = chunk_for(vocab, parts_for(rows, vocab, sms))
+        NP = -(-vocab // CH)
+        # without Triton (a CPU) no kernel runs; the list is still the same
+        NP2 = triton.next_power_of_2(NP) if _HAS_TRITON else 1 << (NP - 1).bit_length()
+        out.setdefault((CH, NP2), rows)
+    return out
+
+
+def warm_argmax_rows(device, *, max_rows: int, vocab: int, dtype: torch.dtype) -> int:
+    """Run `argmax_rows` once per `argmax_variants` entry, so Triton compiles before the first served step.
+    Returns the number of variants run: 0 where `argmax_rows` keeps torch.argmax. The largest allocation is
+    the logits, ``rows x vocab`` of ``dtype``, at most ``max_rows`` rows; it is freed before the next one."""
+    if not fast_ok(torch.empty(1, vocab, dtype=dtype, device=device)):
+        return 0
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    variants = argmax_variants(max_rows, vocab, sms)
+    for rows in variants.values():
+        argmax_rows(torch.zeros(rows, vocab, dtype=dtype, device=device))
+    return len(variants)
 
 
 def argmax_rows_mirror(x: torch.Tensor, parts: int) -> torch.Tensor:

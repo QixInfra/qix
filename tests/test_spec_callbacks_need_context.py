@@ -1,6 +1,6 @@
 """The speculative callbacks skip the token history for a self-drafting model.
 
-, phase R build step 6. The serve
+phase R build step 6. The serve
 callback (`serve.make_forward_cb`) and the offline worker
 (`InferenceWorker._prepare_verify_batch`) used to keep every request's tokens
 in a Python list and copy the batch's whole token array each step to write

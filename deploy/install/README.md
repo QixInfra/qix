@@ -3,7 +3,7 @@
 A one-line installer for Linux x86_64 machines with an NVIDIA GPU.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Iturintel/qix/main/deploy/install/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Iturainfra/qix/main/deploy/install/install.sh | sh
 ```
 
 | File | What it is |

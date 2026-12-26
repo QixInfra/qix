@@ -53,6 +53,7 @@
 #include "csrc/server/engine_metrics_page.h"
 #include "csrc/server/prom_render.h"
 #include "csrc/server/autotune.h"
+#include "csrc/server/load_snapshot.h"
 #include "csrc/server/request_ctx.h"
 #include "csrc/server/nb_log.h"
 #include "csrc/server/window_stats.h"
@@ -83,9 +84,10 @@ struct ServeConfig {
   // scheduler reserve K+1 positions per verify step.
   // The model's logits width (the LM head's output dimension), which can be
   // larger than vocab_size (= len(tokenizer)): Qwen2.5 has 151,936 logits and
-  // 151,665 tokens. 0 = not stated. Read only by grammar_refusal(): the mask
-  // kernels take their row stride from the logits width, the host mask from
-  // vocab_size, so a grammar is served only when both give the same word count.
+  // 151,665 tokens. 0 = not stated. Read only by grammar_refusal(): the host
+  // mask has vocab_size bits per row and the kernels read it at that width, so
+  // wider logits are served. A grammar is refused
+  // only when the logits are narrower than the mask by a word or more.
   int logits_width = 0;
   // C1: the most blocks the KV pool can ever hold. With KV growth the
   // engine starts with num_blocks mapped and grows up to this; 0 means num_blocks.
@@ -196,7 +198,8 @@ int64_t queue_cap_within_http(int64_t cap, int64_t cap_at_longest, int64_t http_
 // The KV blocks a waiting request counts for in submit's pool check:
 // ceil((prompt_tokens + max_new_tokens) / block_size), at most
 // max_blocks_per_seq (a request past it is refused later, at placement).
-// max_new_tokens <= 0 (no limit stated) counts max_blocks_per_seq.
+// max_new_tokens <= 0 counts max_blocks_per_seq. submit passes one block of
+// output for a request that named no limit (output_limit_given false).
 int64_t queue_blocks_for(int64_t prompt_tokens, int64_t max_new_tokens, int block_size,
                          int max_blocks_per_seq);
 
@@ -267,13 +270,20 @@ public:
   // tokens fits this engine. Otherwise the reason it never can: prompt plus
   // output past the per-sequence capacity (max_blocks_per_seq x block_size),
   // or past the KV pool's ceiling (the blocks mapped now plus what KV growth
-  // may still map, EngineCore::kv_pool_ceiling_blocks;), or, under
-  // atomic prefill, past what one step holds. admit_pending refuses such a
+  // may still map, EngineCore::kv_pool_ceiling_blocks), or, under atomic prefill,
+  // past what one step holds. admit_pending refuses such a
   // request with "prompt_too_long"; the HTTP handlers call this before submit
   // and answer 400 with the text. The pool ceiling only falls once
   // growth stops, so the later check refuses whatever the earlier one did.
   // Thread-safe.
   std::string length_refusal(int64_t prompt_tokens, int max_new_tokens) const;
+  // The most output tokens a request with this prompt can have: the smallest
+  // room length_refusal allows (per-sequence capacity, the KV pool ceiling, one
+  // atomic-prefill step), minus the prompt. 0 when the prompt alone does not
+  // fit. The HTTP handlers use it as the output limit of a request that names
+  // none, as vLLM uses max_model_len - prompt_len; a fixed 128 cut answers short
+  // for every client that leaves max_tokens out. Thread-safe.
+  int output_room(int64_t prompt_tokens) const;
 
   SubmitResult submit(std::vector<int32_t> prompt_tokens,
                       ServerSamplingParams sp,
@@ -464,6 +474,8 @@ public:
             router_snapshot_.waiting.load(std::memory_order_relaxed),
             router_snapshot_.conversations.load(std::memory_order_relaxed)};
   }
+  // The load snapshot a headroom reader subscribes to and reads (load_snapshot.h).
+  LoadSnapshot &load_snapshot() { return load_snapshot_; }
   EngineCore::MetricsSnapshot engine_metrics_snapshot() const {
     return engine_.metrics_snapshot();
   }
@@ -479,7 +491,7 @@ public:
     e.kv_host_restored = k.host.restored;
     e.kv_host_hits = k.host.host_hits;
     e.kv_host_evictions = k.host.host_evictions;
-    e.kv_host_dropped = k.host.dropped_no_slot;
+    e.kv_host_dropped = k.host.dropped_no_slot + k.host.dropped_young;
     e.kv_host_plane_spilled = k.host.plane_spilled;
     e.kv_host_plane_spill_present = k.host.plane_spill_present;
     e.kv_host_plane_dropped_gate = k.host.plane_dropped_gate;
@@ -579,8 +591,14 @@ public:
                           int32_t window_layers) {
     return engine_.set_window_ring(window_tokens, max_step_tokens, window_layers);
   }
-  // State checkpoint planes of a hybrid model (EngineCore::set_state_checkpoints,
-  //). set_state_checkpoints: call before start; 0 keeps them off.
+  // Ring snapshots of the window ring (EngineCore::set_ring_snapshots). Call
+  // after set_window_ring and before start(); 0 keeps them off.
+  void set_ring_snapshots(int32_t num_slots) { engine_.set_ring_snapshots(num_slots); }
+  BlockManager::RingSnapshotStats ring_snapshot_stats() const {
+    return engine_.ring_snapshot_stats();
+  }
+  // State checkpoint planes of a hybrid model, as in
+  // EngineCore::set_state_checkpoints. set_state_checkpoints: call before start(); 0 keeps them off.
   // The other three are called by the model from forward_cb. step_once and
   // step_once_async hold no lock while forward_ runs (engine_mu_ is taken and
   // released inside each engine_ step call, and mu_ is taken only after the
@@ -588,6 +606,9 @@ public:
   // no self-deadlock, and a call serialises against admission only for its own
   // duration. They add nothing to the step path.
   void set_state_checkpoints(int32_t num_planes) { engine_.set_state_checkpoints(num_planes); }
+  // In-row state saves (EngineCore::set_state_edge_saves): call right after
+  // set_state_checkpoints, before start(); 0 keeps them off.
+  void set_state_edge_saves(int32_t chunk_tokens) { engine_.set_state_edge_saves(chunk_tokens); }
   int32_t checkpoint_block(int32_t req_idx, int32_t num_tokens, bool turn_end) {
     return engine_.checkpoint_block(req_idx, num_tokens, turn_end);
   }
@@ -771,6 +792,31 @@ public:
   // Returns whether async mode is now on.
   bool set_async_forward(AsyncForwardFns fns);
   bool async_active() const { return async_on_; }
+  // Whether this loop's forward applies repetition, frequency and presence
+  // penalties. It does: fill_rows hands each penalised row a slot of
+  // the runner's PenaltyState and seeds it from the request's prompt and
+  // outputs (RowSampling's penalty arrays). admit_one reads it: a verify row
+  // spans K + 1 positions, each needing its own history (the drafts before it),
+  // and no verify path builds that, so a penalised request is admitted with
+  // K = 0. An earlier forward applied no penalty at all, and this constant was
+  // false then, so the ignored penalty did not take the draft away
+  // (Qwen2.5's generation_config.json sets repetition_penalty 1.1 as the server
+  // default).
+  // A request that sends repetition_penalty 1.0 drafts.
+  static constexpr bool kForwardAppliesPenalties = true;
+  // Test hook: makes admit_one behave as if the forward did (or did not) apply
+  // penalties. Admission only; the forward still gets the penalty columns.
+  // Production never calls it; the default is the constant.
+  void set_forward_applies_penalties_for_test(bool v) {
+    forward_applies_penalties_ = v;
+  }
+  // Penalty slots taken from another request (take_penalty_slot_). While every
+  // request has the same priority, the scheduler resumes a preempted request
+  // before it admits a newer one, so slot holders never outnumber the slots and
+  // this stays 0; a test asserts it. A preempted request keeps its slot, so
+  // requests of a more urgent `priority` that preempt others can make it rise.
+  // The evicted request is seeded again from its history on its next row.
+  uint64_t penalty_evictions_for_test() const { return penalty_evictions_; }
   // Requests admitted on a speculating server, and those of them admitted with K = 0
   // (admit_one). Both 0 on a server that does not speculate.
   uint64_t spec_admitted() const { return spec_admitted_; }
@@ -857,6 +903,20 @@ private:
     // Pending::queue_blocks, taken out of never_placed_blocks_ when the
     // request is placed or finishes unplaced.
     int64_t queue_blocks = 0;
+    // PENALTIES (fill_rows). `penalised`: sp.penalties_active(), read
+    // once at admission. `penalty_slot`: the runner's PenaltyState slot this
+    // request's counts live in, -1 when it holds none (never used one yet, or
+    // evicted, or its last row was undone: a step out of memory, a state restore
+    // that missed). `penalty_hist`: the prompt then every token streamed so far,
+    // what a slot is seeded from;
+    // `penalty_prompt_len` of them are the prompt. `penalty_last_fill`: the
+    // fill_rows call that last used the slot (ServeLoop::penalty_fill_seq_).
+    // All empty for a request without a penalty.
+    bool penalised = false;
+    int32_t penalty_slot = -1;
+    uint32_t penalty_prompt_len = 0;
+    uint64_t penalty_last_fill = 0;
+    std::vector<int32_t> penalty_hist;
   };
 
   // Drain the admit queue into the engine (driver thread only).
@@ -972,7 +1032,19 @@ private:
   void stamp_ep_lockstep(const tnd::ConvoyState &cs, int32_t pad_target);
   // Fill the per-row sampling arrays for batch_ (see step_once). Throws when a
   // real row has no ReqState.
-  void fill_rows(RowSampling &rows);
+  // `sched` (null on a pad-only step): the step's schedule, whose rows that emit
+  // no token (an intermediate prompt chunk) get no penalty slot.
+  void fill_rows(RowSampling &rows, const ScheduleResult *sched = nullptr);
+  // The penalty columns of fill_rows: give each penalised row a slot (seeding a
+  // new one), fill the four arrays, set rows.penalty_* and rows.seed_*.
+  void fill_penalty_rows_(RowSampling &rows, const ScheduleResult *sched);
+  // A free PenaltyState slot for `rid`, evicting a holder no step in flight
+  // uses when none is free. Throws when every slot is in use by such a step.
+  int32_t take_penalty_slot_(uint64_t rid);
+  // Give `st`'s slot back (finish, abort, and every undo of a row whose sampled
+  // token the client never gets: recover_forward_oom_, apply_pending_undos_).
+  // No-op without one.
+  void release_penalty_slot_(ReqState &st);
   // Detokenize, emit and retire stop strings for the n collected rows of an
   // async slot. Mirrors the synchronous fan-out minus its debug profilers.
   // collect_ns is the collect's own clock read (t_collect).
@@ -1001,6 +1073,15 @@ private:
   // prompt-shaped pad rows included), or under convoy_pads_pairs_() this
   // rank's real prompt rows (rows of `s` labelled prefill).
   int32_t step_prompt_rows_(const ScheduleResult &s) const;
+  // THE LATE TOKEN MASK (AsyncForwardFns::apply_mask). A decode-only step
+  // launched with deferred grammar rows (AssembledBatch::mask_deferred_rows)
+  // gets their masks here, after the step before it was folded: fill them from
+  // the advanced grammars into late_masks_ and hand them to the forward on
+  // `slot`. False after fail_forward.
+  bool deliver_late_masks_(int32_t slot);
+  // late_masks_: one mask row per batch row, sized when apply_mask is set
+  // (set_async_forward); empty otherwise.
+  std::vector<uint32_t> late_masks_;
   // The prompt tokens of the step-time sample (L2) of the step just assembled
   // from `s`. Without convoy_pads_pairs_(): 0 on a convoy round where no rank
   // prefills (`group_no_prompt`), else the padded width (the tokens past the
@@ -1055,8 +1136,8 @@ private:
   // again if a request of that run is then failed (see oom_chain_caps_).
   // Prints one [TND-OOM] line. False when the collect failed (fail_forward ran).
   bool recover_forward_oom_(const ScheduleResult &s, const ForwardOutOfMemory &e);
-  // Apply the rows undo_failed_rows recorded to the engine. Driver thread only.
-  // One relaxed-load check when nothing is pending.
+  // Apply the rows undo_failed_rows recorded to the engine, and give their
+  // penalty slots back. Driver thread only. One flag load when nothing is pending.
   void apply_pending_undos_();
   // Process the engine's finish snapshots (length / EOS retirements).
   void process_finished();
@@ -1313,11 +1394,29 @@ private:
   std::vector<int32_t> row_top_k_;
   std::vector<float> row_min_p_;
   std::vector<uint8_t> row_ignore_eos_;
-  // The step's shared settings when every row agrees; row 0's otherwise.
+  // The step's shared settings when every row agrees; row 0's otherwise. Its
+  // three penalties are always neutral: penalties travel per row.
   ServerSamplingParams step_sp_;
+  // PENALTY SLOTS (fill_penalty_rows_). The runner keeps one row of
+  // token counts per slot; the loop decides which request owns which slot.
+  // penalty_num_slots_: fixed at the first penalised step, max_num_seqs on the
+  // sync loop and twice that on the async loop (a slot is evictable only when
+  // its request is in neither the step being filled nor the one in flight).
+  // penalty_free_: a min-heap, so the lowest free slot goes out first. The
+  // runner allocates all penalty_num_slots_ rows at the first seed (the start-up
+  // memory probe prices that size when the server's default penalties are active).
+  int32_t penalty_num_slots_ = 0;
+  uint64_t penalty_evictions_ = 0;
+  std::vector<int32_t> penalty_free_;
+  uint64_t penalty_fill_seq_ = 0;
+  std::vector<int32_t> row_pen_slot_;
+  std::vector<float> row_pen_rep_, row_pen_freq_, row_pen_pres_;
+  std::vector<int32_t> pen_seed_slot_, pen_seed_plen_, pen_seed_off_, pen_seed_tok_;
+  std::vector<uint64_t> pen_no_emit_; // fill_penalty_rows_ scratch
 
   // True iff a and b agree on every setting the sampler applies to a whole
-  // batch: temperature, top_p, top_k, min_p, the three penalties, logprobs.
+  // batch: temperature, top_p, top_k, min_p, logprobs. Penalties travel per
+  // row (RowSampling) and are not compared.
   // seed, ignore_eos, max_new_tokens, min_tokens and stop strings are per row.
   static bool same_batch_sampling(const ServerSamplingParams &a,
                                   const ServerSamplingParams &b);
@@ -1443,6 +1542,9 @@ private:
   int32_t convoy_force_pad_tokens_ = 0;
   // force_next_convoy_pad_target_for_test; 0 = off.
   int32_t convoy_pad_target_for_test_ = 0;
+  // What admit_one passes to no_draft_reason as penalties_applied:
+  // kForwardAppliesPenalties unless a test overrides it.
+  bool forward_applies_penalties_ = kForwardAppliesPenalties;
   // TND_V4_CONTEXT_BATCH=1: report every context row (a multi-token row whose
   // first position is past 0) of a step as ONE multi-token forward
   // (ep_row_shape.h), matching DeepSeek-V4's batched context route.
@@ -1506,6 +1608,17 @@ private:
   std::vector<PendingUndo> pending_undos_;
   std::atomic<bool> has_pending_undos_{false};
   std::queue<Pending> admit_queue_;
+  // admit_queue_.size(), stored under mu_ at every change of the queue. The
+  // driver reads it for the waiting gauge without taking mu_ (publish_gauges
+  // runs every iteration, autotune_tick when due). It may be one change behind
+  // the queue; a gauge needs no more.
+  std::atomic<int64_t> admit_queued_{0};
+  // The load snapshot (load_snapshot.h). Written by publish_gauges only while
+  // it has a subscriber. The window and the two words below are driver-only.
+  LoadSnapshot load_snapshot_;
+  StepTimeWindow load_window_;
+  uint64_t load_last_ns_ = 0; // when the last iteration with running rows was written; 0 = none
+  uint64_t load_steps_ = 0;
   std::unordered_set<uint64_t> cancel_set_;
   // Chunked prefill: per-step req-ids whose row was an intermediate chunk
   // (no token emitted). Scratch — rebuilt every step from ScheduleResult.

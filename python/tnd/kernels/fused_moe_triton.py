@@ -92,6 +92,7 @@ import torch
 import triton
 import triton.language as tl
 
+from tnd.config import expert_act_fp8_decision
 from tnd.kernels.fp8_moe_quant import (
     FP8_MOE_BLOCK,
     assert_fp8_launch,
@@ -1014,10 +1015,13 @@ def _same_capability_devices(device_name: str,
                   if cap == capability and name != device_name)
 
 
-# Weight dtype tag of the tuned tables for the WEIGHT_FP8 arm: e4m3 expert
-# weights with 128x128 block scales, bf16/fp16 activations. The W8A8 opt-in
-# (TND_MOE_ACT_FP8=1) reads the same table.
+# Dtype tags of the tuned tables for the WEIGHT_FP8 arm: e4m3 expert weights with
+# 128x128 block scales, and bf16/fp16 (W8A16) or e4m3 (W8A8) activations. The two arms
+# want different tiles: at 8,192 tokens on H100 the W8A16 table's row takes 1,956.8 us
+# under W8A8 and 64/64/128, group 32, takes 1,334.3 us (`benchmarks/bench_moe_act_fp8.py
+# --tiles`, 1x H100, 2026-12-24, E=256 I=512 K=2048).
 FP8_CONFIG_DTYPE = "fp8_w8a16"
+FP8_ACT_CONFIG_DTYPE = "fp8_w8a8"
 
 
 def _config_filename(E: int, N: int, device_name: str,
@@ -1086,6 +1090,12 @@ def get_default_config(M: int, E: int, N: int, K: int, topk: int) -> dict:
 
 
 @functools.lru_cache(maxsize=32)
+def _filtered_tuned_configs_w8a8(E: int, N: int, device_name: str) -> dict | None:
+    """``device_name``'s W8A8 table, fp8-eligible rows only, or ``None``."""
+    tuned = _load_tuned_configs(E, N, device_name, FP8_ACT_CONFIG_DTYPE)
+    return {m: c for m, c in (tuned or {}).items() if fp8_config_eligible(c)} or None
+
+
 def _filtered_tuned_configs_fp8(E: int, N: int, device_name: str) -> dict | None:
     """The FP8 tuned table (``,dtype=fp8_w8a16``) restricted to fp8-eligible
     tiles (BK | 128, BN | 128, so every [BK, BN] B-tile lies inside one
@@ -1122,7 +1132,7 @@ def _filtered_tuned_configs_fp8(E: int, N: int, device_name: str) -> dict | None
 
 @functools.lru_cache(maxsize=64)
 def _resolve_tile_table(E: int, N: int, device_name: str,
-                        fp8: bool) -> dict | None:
+                        fp8: bool, act_fp8: bool = False) -> dict | None:
     """The tuned ``{M: config}`` table for one (E, N) on this device, or
     ``None`` when ``_default_rule_config`` applies. Order, first hit wins:
 
@@ -1133,6 +1143,9 @@ def _resolve_tile_table(E: int, N: int, device_name: str,
        name order;
     3. ``None``.
 
+    With ``act_fp8`` (W8A8) the W8A8 tables go through steps 1 and 2 first: a table
+    timed on this arm beats this device's own W8A16 table. With none, the order above.
+
     The ``lru_cache`` makes this log exactly once per (E, N, dtype), and keeps
     the per-call cost of ``get_default_config`` at one dict lookup. The
     capability read lives here, not in the callers, for the same reason: the
@@ -1141,6 +1154,15 @@ def _resolve_tile_table(E: int, N: int, device_name: str,
     A same-capability or default pick is UNMEASURED on this GPU. The gate is
     expert GEMM time against vLLM at M = 32, 256, 4,160 and 8,192.
     """
+    if act_fp8:
+        capability = _device_capability()
+        for name in (device_name, *_same_capability_devices(device_name, capability)):
+            table = _filtered_tuned_configs_w8a8(E, N, name)
+            if table:
+                logger.info("MoE tiles (E=%d, N=%d, %s): tuned table for %s, on %s%s", E, N,
+                            FP8_ACT_CONFIG_DTYPE, name, device_name,
+                            "" if name == device_name else " (UNMEASURED on this GPU)")
+                return table
     read = _filtered_tuned_configs_fp8 if fp8 else _load_tuned_configs
     dtype = FP8_CONFIG_DTYPE if fp8 else "bf16/fp16"
     exact = read(E, N, device_name)
@@ -1164,17 +1186,23 @@ def _resolve_tile_table(E: int, N: int, device_name: str,
     return None
 
 
-def get_fp8_config(M: int, E: int, N: int, K: int, topk: int) -> dict:
+def get_fp8_config(M: int, E: int, N: int, K: int, topk: int,
+                   act_fp8: bool | None = None) -> dict:
     """Tile config for the WEIGHT_FP8 arm: the FP8 tuned table
     (``benchmarks/tune_moe.py --weight-dtype fp8``) restricted to fp8-eligible
     tiles (the 128x128 scale-grid alignment), same lookup order and M-snapping
     rule as ``get_default_config`` (exact device, same compute capability,
     vLLM's default rule; every default-rule tile is eligible). Pure
     function of the host int ``M`` — CUDA-graph-capturable like the bf16 path.
+
+    ``act_fp8``: whether the launch takes e4m3 activations (W8A8), which has its own
+    tables. ``None`` is what ``fused_experts_fp8`` picks for this shape.
     """
     dev = _device_name()
     if dev is not None and os.environ.get("TND_DISABLE_TUNED_MOE", "0") != "1":
-        tuned = _resolve_tile_table(E, N, dev, True)
+        if act_fp8 is None:
+            act_fp8 = _act_fp8_for_shape(K, N)
+        tuned = _resolve_tile_table(E, N, dev, True, act_fp8)
         if tuned:
             key = min(tuned.keys(), key=lambda x: abs(x - M))
             return tuned[key]
@@ -1410,31 +1438,52 @@ def invoke_fused_moe_kernel(
     )
 
 
-@triton.jit
+# Rows and 128-value groups one quantiser program covers. One program per group spent its
+# time on program starts. Measured on 1x H100 (2026-12-24, benchmarks/bench_moe_quant_align.py),
+# us a call, 1 row x 1 group -> 8 x 4: 8,192 x 2,048 values 82.4 -> 25.1; 65,536 x 512 161.1 -> 37.5;
+# 64 x 2,048 26.9 -> 26.4; 512 x 512 26.1 -> 26.0. 16 x 4 and 32 x 4 are not faster at 8,192 rows.
+_QUANT_ACT_ROWS = 8
+_QUANT_ACT_GROUPS = 4
+
+
 def _quant_act_e4m3_group_kernel(
     x_ptr,        # [M, K] fp16/bf16 in, row-major contiguous
     q_ptr,        # [M, K] e4m3 out
     s_ptr,        # [M, K/GROUP] fp32 out
-    K,
-    n_groups,
+    M,
+    K: tl.constexpr,
     GROUP: tl.constexpr,
+    ROWS: tl.constexpr,
+    GROUPS: tl.constexpr,
 ):
     """Per-(row, 128-group) e4m3 quantization of an activation tensor.
 
     Same convention as the weight side (`quantize_expert_tensor`):
     ``s = amax / 448`` (an all-zero group stores ``s = 1`` and zeros),
-    ``q = cast_e4m3(clamp(x / s, ±448))``. One program per (row, group).
+    ``q = cast_e4m3(clamp(x / s, ±448))``. One program per ``ROWS`` rows of
+    ``GROUPS`` neighbouring groups.
     """
-    row = tl.program_id(0)
-    grp = tl.program_id(1)
-    offs = tl.arange(0, GROUP)
-    base = row * K + grp * GROUP
-    x = tl.load(x_ptr + base + offs).to(tl.float32)
-    amax = tl.max(tl.abs(x), axis=0)
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    first = tl.program_id(1) * GROUPS
+    cols = first * GROUP + tl.arange(0, GROUPS * GROUP)
+    offs = rows[:, None] * K + cols[None, :]
+    live = rows < M
+    x = tl.load(x_ptr + offs, mask=live[:, None], other=0.0).to(tl.float32)
+    x = tl.reshape(x, (ROWS, GROUPS, GROUP))
+    amax = tl.max(tl.abs(x), axis=2)
     s = tl.where(amax > 0, amax / 448.0, 1.0)
-    q = tl.minimum(tl.maximum(x / s, -448.0), 448.0)
-    tl.store(q_ptr + base + offs, q)   # implicit cast to e4m3 (satfinite)
-    tl.store(s_ptr + row * n_groups + grp, s)
+    q = tl.minimum(tl.maximum(x / s[:, :, None], -448.0), 448.0)
+    q = tl.reshape(q, (ROWS, GROUPS * GROUP))
+    tl.store(q_ptr + offs, q, mask=live[:, None])   # implicit cast to e4m3 (satfinite)
+    s_offs = rows[:, None] * (K // GROUP) + first + tl.arange(0, GROUPS)[None, :]
+    tl.store(s_ptr + s_offs, s, mask=live[:, None])
+
+
+@functools.lru_cache(maxsize=None)
+def _quant_act_jit():
+    """The kernel jitted once, lazily (see ``_align_fused_jit``). ``M`` changes every prompt
+    step, so it must not pick a Triton variant."""
+    return triton.jit(do_not_specialize=["M"])(_quant_act_e4m3_group_kernel)
 
 
 def quant_act_e4m3_group128(x: torch.Tensor):
@@ -1458,8 +1507,10 @@ def quant_act_e4m3_group128(x: torch.Tensor):
     n_groups = K // FP8_MOE_BLOCK
     q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
     s = torch.empty((M, n_groups), dtype=torch.float32, device=x.device)
-    _quant_act_e4m3_group_kernel[(M, n_groups)](
-        x, q, s, K, n_groups, GROUP=FP8_MOE_BLOCK,
+    # A group count the width does not divide by runs one group per program.
+    groups = _QUANT_ACT_GROUPS if n_groups % _QUANT_ACT_GROUPS == 0 else 1
+    _quant_act_jit()[(triton.cdiv(M, _QUANT_ACT_ROWS), n_groups // groups)](
+        x, q, s, M, K=K, GROUP=FP8_MOE_BLOCK, ROWS=_QUANT_ACT_ROWS, GROUPS=groups,
     )
     return q, s
 
@@ -1860,15 +1911,8 @@ def fused_experts_w4a16(
 
 
 def act_fp8_enabled() -> bool:
-    """W8A8 opt-in (`TND_MOE_ACT_FP8=1`). Default OFF.
-
-    Unlike the GEMM1+SiLU fusion this CHANGES NUMERICS — activations are
-    quantized to e4m3 per 128-group, which is what stock SGLang/vLLM
-    block-FP8 MoE does (W8A8), where TND's default is W8A16. The default may
-    flip only after the accuracy eval and the sibling-parity read, per the
-    campaign plan's measurement-first rule.
-    """
-    return os.environ.get("TND_MOE_ACT_FP8", "0") == "1"
+    """W8A8 or W8A16 for FP8 experts: `tnd.config.expert_act_fp8_decision` without its reason."""
+    return expert_act_fp8_decision()[0]
 
 
 @functools.lru_cache(maxsize=1)
@@ -1886,8 +1930,25 @@ def _act_fp8_device_ok() -> bool:
 @functools.lru_cache(maxsize=None)
 def _warn_act_fp8_unavailable(reason: str) -> None:
     logger.warning(
-        "TND_MOE_ACT_FP8=1 but the W8A8 arm is unavailable: %s. "
+        "W8A8 experts were chosen but the arm is unavailable: %s. "
         "Running W8A16 (weight-only FP8) instead.", reason)
+
+
+def _act_fp8_for_shape(K: int, inter: int) -> bool:
+    """Whether ``fused_experts_fp8`` runs W8A8 for this shape. Every gate miss degrades to
+    W8A16 with a reason logged once, never an exception on the hot path."""
+    if not act_fp8_enabled():
+        return False
+    if not _act_fp8_device_ok():
+        reason = "device below sm_89"
+    elif K % FP8_MOE_BLOCK or inter % FP8_MOE_BLOCK:
+        reason = f"K={K} / I={inter} not {FP8_MOE_BLOCK}-aligned"
+    elif not gemm1_silu_fused_enabled():
+        reason = "the fused GEMM1+SiLU path is off (W8A8 rides it)"
+    else:
+        return True
+    _warn_act_fp8_unavailable(reason)
+    return False
 
 
 @functools.lru_cache(maxsize=None)
@@ -2197,9 +2258,9 @@ def fused_experts_fp8(
     topk_ids: torch.Tensor,        # [T, top_k] int32
     w1_scale: torch.Tensor,        # [E, 2I/128, K/128] fp32 block scales
     w2_scale: torch.Tensor,        # [E, K/128, I/128]   fp32 block scales
-    drop_out_of_slice: bool = False,
+    drop_out_of_slice: bool = False, shared=None, shared_gate=None, shared_stream=None,
 ) -> torch.Tensor:                 # [T, K]
-    """FP8-resident twin of ``fused_experts`` (plan-fp8-resident-moe-gemm P0).
+    """FP8 twin of ``fused_experts`` (plan-fp8-resident-moe-gemm P0); ``shared*``: `_reduce_topk_into`.
 
     Identical pipeline (aligner, caches, SiLU-mul, top_k reduce) with the B
     operands carried as e4m3 payloads + fp32 128x128 block scales and
@@ -2209,7 +2270,7 @@ def fused_experts_fp8(
     CUDA-graph-capturable, gated loudly on the operand/scale contract before
     any device work (composition rule 3 — no silent fallback).
 
-    ``TND_MOE_ACT_FP8=1`` (opt-in, sm_89+) additionally quantizes the
+    W8A8 (`expert_act_fp8_decision`: auto on sm_90, sm_89+ by request) also quantizes the
     activations per 128-group and runs both GEMMs on the native fp8 MMA
     (W8A8 — stock SGLang/vLLM block-FP8 numerics, double MMA throughput).
     Every gate miss degrades to W8A16 with a named reason.
@@ -2264,7 +2325,13 @@ def fused_experts_fp8(
 
     # fp8-eligible config (BK | 128, BN | 128), keyed on N = I like the bf16
     # path; ineligible tuned rows are dropped with a loud log line.
-    config = get_fp8_config(T, E, inter, K, top_k)
+    # W8A8 (`expert_act_fp8_decision`): the activations are quantized per 128-group and both
+    # GEMMs run on the native fp8 MMA, with that arm's own tiles.
+    use_act_fp8 = _act_fp8_for_shape(K, inter)
+    if use_act_fp8 and not hidden_states.is_contiguous():
+        _warn_act_fp8_unavailable("non-contiguous activations")
+        use_act_fp8 = False
+    config = get_fp8_config(T, E, inter, K, top_k, act_fp8=use_act_fp8)
     BM = config["BLOCK_SIZE_M"]
 
     # Drop arm — same contract and same reasoning as fused_experts.
@@ -2296,24 +2363,6 @@ def fused_experts_fp8(
     use_fused_gemm1 = gemm1_silu_fused_enabled() and inter % FP8_MOE_BLOCK == 0
     if gemm1_silu_fused_enabled() and not use_fused_gemm1:
         _warn_fp8_fused_gemm1_shape(inter)
-
-    # W8A8 (opt-in): quantize the activations per 128-group and run both
-    # GEMMs on the native fp8 MMA. Every gate miss degrades to W8A16 with a
-    # named reason — never an exception on the hot path.
-    use_act_fp8 = False
-    if act_fp8_enabled():
-        if not _act_fp8_device_ok():
-            _warn_act_fp8_unavailable("device below sm_89")
-        elif K % FP8_MOE_BLOCK or inter % FP8_MOE_BLOCK:
-            _warn_act_fp8_unavailable(
-                f"K={K} / I={inter} not {FP8_MOE_BLOCK}-aligned")
-        elif not use_fused_gemm1:
-            _warn_act_fp8_unavailable(
-                "the fused GEMM1+SiLU path is off (W8A8 rides it)")
-        elif not hidden_states.is_contiguous():
-            _warn_act_fp8_unavailable("non-contiguous activations")
-        else:
-            use_act_fp8 = True
 
     if use_fused_gemm1:
         # ---- GEMM1 + SiLU-mul in one pass -> [T*top_k, I] ----
@@ -2412,9 +2461,9 @@ def fused_experts_fp8(
             b_scale=w2_scale,
         )
 
-    # ---- Reduce over the top_k axis ----
+    # ---- Reduce over the top_k axis, plus the gated shared expert when given ----
     out = torch.empty((T, K), dtype=hidden_states.dtype, device=hidden_states.device)
-    torch.sum(cache3, dim=1, out=out)
+    _reduce_topk_into(out, cache3, hidden_states, shared, shared_gate, shared_stream)
     return out
 
 
@@ -2613,7 +2662,7 @@ def fused_experts_slots_fp8(
 
     # Same fp8-eligible config source as fused_experts_fp8, keyed on the
     # host-known capacity C (the real slot count is device-resident by design).
-    config = get_fp8_config(C, E_loc, inter, K, 1)
+    config = get_fp8_config(C, E_loc, inter, K, 1, act_fp8=False)   # this path runs W8A16
     BM = config["BLOCK_SIZE_M"]
 
     # Block-align slot->local-expert routing (same BM for both GEMMs + align).
@@ -3108,6 +3157,10 @@ def _moe_align_fused(topk_ids: torch.Tensor, block_size: int, num_experts: int,
                 if expert_ids.dtype != torch.int32:
                     expert_ids = expert_ids.to(torch.int32)
                 return consts[0], expert_ids, consts[1]
+    from tnd import _cuda_ops
+    if (numel <= _cuda_ops.MOE_ALIGN_MAX_SLOTS and num_experts <= _cuda_ops.MOE_ALIGN_MAX_EXPERTS
+            and topk_ids.is_cuda and topk_ids.dtype == torch.int32 and _cuda_align_on()):
+        return _cuda_ops.moe_align(topk_ids, block_size, num_experts)
     max_blocks = triton.cdiv(max_padded, block_size)
     sorted_ids = torch.empty((max_padded,), dtype=torch.int32, device=device)
     expert_ids = torch.empty((max_blocks,), dtype=torch.int32, device=device)
@@ -3174,8 +3227,11 @@ def _moe_align_fused(topk_ids: torch.Tensor, block_size: int, num_experts: int,
 # a net win. The scaling with E follows from the two cost terms above: the tile
 # cost is constant in E, the 4-stage fixed cost is linear in E. UNMEASURED: the
 # crossover between 8 and 42 tiles (the pair has no point there), the
-# aligner-alone crossover (the pair mixes four fixes: split it with the A/B
-# arms below), and every E other than 128. The constant 16 is the one number
+# aligner-alone crossover on H200 (the pair mixes four fixes). Measured alone on
+# 1x H100 (2026-12-24, benchmarks/bench_moe_quant_align.py), us a call, fused against
+# 4-stage: E = 256, top_k 8, TILE_S 64: 82.0 / 95.3 at 1,024 slots (16 tiles, the limit)
+# and 118.7 / 101.1 at 1,536; E = 128, top_k 4: 80.5 / 105.5 at 1,024 (8 tiles, the
+# limit). The limit holds at both. The constant 16 is the one number
 # fitted: 128 experts / 8 tiles. Gate, next Qwen run: the planner's D(665) back
 # at or below 25.2 ms with F kept at <= 5.6 ms (it was 5.532 ms), and the
 # plateau (windows after the first 40 % of a cell) of
@@ -3239,8 +3295,143 @@ def _use_fused_aligner(numel: int, num_experts: int) -> bool:
             and numel <= _align_fused_max_slots(num_experts, _MOE_ALIGN_FUSED_MAX_SLOTS))
 
 
+#: GPU families (compute capability) that sort with the CUDA kernel `_cuda_ops.moe_align`
+#: (``csrc/moe/moe_align.cu``) in place of `moe_align_fused_kernel`, up to its 1,024 slots and
+#: 256 experts. Same output bit for bit. On one H100 (2026-12-24, alone
+#: in a CUDA graph; 64, 128 and 256 experts, 8 to 1,024 slots, blocks of 16 to 128) it takes 3.0 to
+#: 10.1 us against 12.4 to 87.8 us, and at most 0.49 times the Triton kernel's time at every size.
+#: Every other family keeps the Triton kernel: the CUDA one is UNMEASURED there.
+_CUDA_ALIGN_FAMILIES = frozenset({(9, 0)})
+
+
+@functools.lru_cache(maxsize=None)
+def _cuda_align_on() -> bool:
+    """Whether this GPU family sorts with the CUDA kernel and the build has it. An older
+    package, and the torch-free ops build, have no such op and keep the Triton kernel."""
+    from tnd import _cuda_ops
+    return _device_capability() in _CUDA_ALIGN_FAMILIES and _cuda_ops.moe_align_ready()
+
+
 def _align_runtime_numel() -> bool:
     """Stage variant of the 4-stage path. Under ``TND_MOE_ALIGN_LEGACY=1`` (the A/B
     arm) ``TND_MOE_ALIGN_RUNTIME_NUMEL`` decides, as before the fused kernel. Without
     it the path is the size dispatch's large arm: run-time numel."""
     return _MOE_ALIGN_RUNTIME_NUMEL or not _MOE_ALIGN_LEGACY
+
+
+# ----------------------------------------------------------------------
+# The top-k sum and the shared expert's gated add in one launch.
+#
+# Qwen3.5/3.6 add a shared expert to the routed sum, scaled by a sigmoid gate:
+# ``out = sum(cache3, dim=1) + sigmoid(x @ w_gate.T) * shared``. Before this kernel that
+# was five launches a layer: `aten::sum`, the gate's two cuBLAS kernels (`dot_kernel`,
+# `reduce_1Block_kernel`), `sigmoid` and `addcmul`. Measured on one H100 in a 30-row answer
+# step replayed from a CUDA graph (2026-12-24): `aten::sum` 0.23 ms over 40 layers, the
+# gate 0.15 ms, sigmoid + addcmul 0.17 ms. In a 4,600-token prompt step `aten::sum` alone
+# was 3.3 ms (83 us a call). This kernel's own time is UNMEASURED.
+#
+# One program reads one row. It runs two loops: the gate's dot product over the row, then
+# the sum over the top-k slots and the add. Rounding follows the five-launch path: the dot
+# and the slot sum accumulate in fp32, and the logit, the gate and the routed sum are each
+# rounded to the model dtype before the add, as the five launches store them. Only the
+# order of the fp32 additions differs (cuBLAS's split dot, torch's reduction tree), so an
+# element can be one model-dtype step away from the five-launch output.
+#
+# It sits at the end of the file: Triton puts a kernel's starting line number into its
+# cache key, so no line may be added above another kernel here (see the ``*_rt`` block).
+# ----------------------------------------------------------------------
+_TOPK_GATED_BLOCK = 1024   # values a loop step reads per slot: UNMEASURED
+_TOPK_GATED_WARPS = 4      # UNMEASURED
+
+
+def _topk_sum_gated_kernel(
+    c3_ptr,       # [T, TOP_K, K] model dtype, contiguous: the weighted expert outputs
+    x_ptr,        # [T, K] model dtype, unit column stride: the layer input
+    wg_ptr,       # [K] model dtype: the shared expert's gate weight
+    sh_ptr,       # [T, K] model dtype, unit column stride: the shared expert's output
+    out_ptr,      # [T, K] model dtype, contiguous
+    stride_x,
+    stride_sh,
+    TOP_K: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    dt = out_ptr.dtype.element_ty
+    cols = tl.arange(0, BLOCK_K)
+    dot = tl.zeros([BLOCK_K], dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        c = k0 + cols
+        m = c < K
+        xv = tl.load(x_ptr + row * stride_x + c, mask=m, other=0.0).to(tl.float32)
+        wv = tl.load(wg_ptr + c, mask=m, other=0.0).to(tl.float32)
+        dot += xv * wv
+    logit = tl.sum(dot, axis=0).to(dt).to(tl.float32)        # the gate Linear's output
+    gate = tl.sigmoid(logit).to(dt).to(tl.float32)           # `torch.sigmoid`'s output
+    for k0 in range(0, K, BLOCK_K):
+        c = k0 + cols
+        m = c < K
+        acc = tl.zeros([BLOCK_K], dtype=tl.float32)
+        for j in tl.static_range(TOP_K):
+            acc += tl.load(c3_ptr + (row * TOP_K + j) * K + c, mask=m, other=0.0).to(tl.float32)
+        routed = acc.to(dt).to(tl.float32)                    # `torch.sum`'s output
+        sh = tl.load(sh_ptr + row * stride_sh + c, mask=m, other=0.0).to(tl.float32)
+        tl.store(out_ptr + row * K + c, (routed + gate * sh).to(dt), mask=m)
+
+
+@functools.lru_cache(maxsize=None)
+def _topk_sum_gated_jit():
+    """The kernel jitted once, lazily (see ``_align_fused_jit``). It takes no per-step
+    integer: the row count is the grid."""
+    return triton.jit(_topk_sum_gated_kernel)
+
+
+def _reduce_topk_into(out, cache3, x, shared=None, shared_gate=None, shared_stream=None):
+    """Write ``sum(cache3, dim=1)`` into ``out`` [T, K]; with ``shared``, add the shared
+    expert's gated output in the same launch (`_topk_sum_gated_kernel`).
+
+    - ``shared=None``: one ``torch.sum``, the path every model without a folded shared
+      expert runs. ``shared_gate`` and ``shared_stream`` must be None too.
+    - ``shared`` [T, K] in ``out``'s dtype, unit column stride: the shared expert's output.
+    - ``shared_gate`` [1, K] or [K] in ``out``'s dtype, contiguous: the weight of the
+      bias-free gate Linear. ``x`` [T, K] is that Linear's input.
+    - ``shared_stream``: the stream that wrote ``shared``, or None. The current stream
+      waits for it before the launch; inside a CUDA-graph capture the wait joins that
+      stream back into the capture.
+
+    The result is ``out = sum + sigmoid(x @ shared_gate.T) * shared`` with the rounding of
+    the five-launch path (see the block comment above). A shape or dtype that does not fit
+    raises: the caller chose the fold and keeps the plain path for every other case."""
+    if shared is None:
+        if shared_gate is not None or shared_stream is not None:
+            raise ValueError("_reduce_topk_into: shared_gate or shared_stream given without "
+                             "shared")
+        torch.sum(cache3, dim=1, out=out)
+        return
+    T, top_k, K = cache3.shape
+    if shared_gate is None:
+        raise ValueError("_reduce_topk_into: shared needs its gate weight (shared_gate)")
+    gate_w = shared_gate.reshape(-1)
+    bad = []
+    if tuple(shared.shape) != (T, K) or shared.stride(1) != 1:
+        bad.append(f"shared {tuple(shared.shape)} stride {tuple(shared.stride())}")
+    if tuple(x.shape) != (T, K) or x.stride(1) != 1:
+        bad.append(f"x {tuple(x.shape)} stride {tuple(x.stride())}")
+    if gate_w.numel() != K or not gate_w.is_contiguous():
+        bad.append(f"shared_gate {tuple(shared_gate.shape)}")
+    if not cache3.is_contiguous() or not out.is_contiguous():
+        bad.append("cache3 or out not contiguous")
+    if len({t.dtype for t in (out, cache3, x, shared, gate_w)}) != 1:
+        bad.append("dtypes differ: " + ", ".join(
+            str(t.dtype) for t in (out, cache3, x, shared, gate_w)))
+    if bad:
+        raise ValueError(f"_reduce_topk_into: expected [T={T}, K={K}] tensors of one dtype; "
+                         + "; ".join(bad))
+    if shared_stream is not None:
+        torch.cuda.current_stream(out.device).wait_stream(shared_stream)
+    if T == 0:
+        return
+    block = min(triton.next_power_of_2(K), _TOPK_GATED_BLOCK)
+    _topk_sum_gated_jit()[(T,)](
+        cache3, x, gate_w, shared, out, x.stride(0), shared.stride(0),
+        TOP_K=top_k, K=K, BLOCK_K=block, num_warps=_TOPK_GATED_WARPS)

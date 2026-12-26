@@ -1,5 +1,5 @@
 """The ragged step under tensor parallelism with data-parallel attention (A1 of
-, F1 of), on the CPU.
+F1 of), on the CPU.
 
 Two rank models (world 2, `TND_V4_TP_DPA=1`, sequence parallel) run the same
 step as one full model through `V4ForCausalLM.forward` with `TND_V4_RAGGED=1`:

@@ -37,7 +37,7 @@ WHEN IT RUNS. ``enabled(q)`` is True only when all five hold:
      can);
   3. ``q`` is on a compute-capability 10.x device (B200, B300);
   4. ``q`` is bf16 ``[T, 64, 512]`` (DeepSeek-V4 with all 64 heads on the rank);
-  5. the start-up probe passed on this device and head count (`probe`)
+  5. the start-up probe passed on this device and head count (`probe`):
      FlashMLA launched, matched ``sparse_attn_2src`` within `PROBE_MAX_REL_ERR`
      and was faster at `PROBE_SHAPE`.
 

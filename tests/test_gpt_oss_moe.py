@@ -158,8 +158,9 @@ class GptOssLayoutTest(unittest.TestCase):
         blocks, scales, bias = mxfp4_stack(2 * INTER, HIDDEN, seed=3)
         packed, scales_sm90, out_bias = load_expert_stack(
             blocks, scales, bias, interleaved_gate_up=True)
-        n_pad, k_pad = moe_gemm.pad128(2 * INTER), moe_gemm.pad128(HIDDEN)   # padded to 128
-        self.assertEqual(packed.shape, (E, n_pad, k_pad // 2))
+        # The weights keep their rows and K (whole 16 x 64 word blocks); the scales pad to 128.
+        w_rows, w_k, n_pad, k_pad = moe_gemm.sm90_stored_shape(2 * INTER, HIDDEN)
+        self.assertEqual(packed.shape, (E, w_rows, w_k // 2))
         self.assertEqual(scales_sm90.shape, (E, n_pad // 64, k_pad // 128, 256))  # fold blocks
         self.assertEqual(scales_sm90.dtype, torch.uint8)                    # raw E8M0, not converted
         self.assertTrue(scales_sm90.is_contiguous())

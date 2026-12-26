@@ -1,0 +1,3 @@
+{"model": "m", "prompt": [1, 15043, 3186], "max_tokens": 4, "seed": 0}
+---FUZZ---
+host:99999

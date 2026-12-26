@@ -32,7 +32,7 @@ one's blocks have exited, never while they run, so it takes no SM from them.
 THE SWITCH. ``TND_PDL``: ``1`` or unset on where it runs (sm_90+ CUDA, a Triton with
 the ``launch_pdl`` launch option), ``0`` off. ON by default since 2026-11-22: it passed its
 GPU tests on a B200 and shortened the decode step alone and with every other change of
-; the full matrix is not run.
+the full matrix is not run.
 ``griddepcontrol`` needs sm_90+, so the constexpr is never True on Ampere/Ada: the
 kernels compile as before there.
 """

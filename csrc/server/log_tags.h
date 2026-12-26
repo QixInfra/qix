@@ -25,7 +25,9 @@
 // prefill admission cap, the step-time model that prices a chunk.
 #define TND_TAG_SERVE_PREFILL "[TND-SERVE-PREFILL] "
 // One request's fate before it runs: rejected for its length, or timed out in the queue; the queue
-// cap; whether structured output can constrain a request.
+// cap; whether structured output can constrain a request. Also the HTTP layer's `done` line, one
+// per finished request when TND_SERVER_REQUEST_LOG=1 (csrc/server/request_id_http.h). A line about
+// one request carries ` request_id=<its X-Request-Id>` when the request came over HTTP.
 #define TND_TAG_SERVE_REQUEST "[TND-SERVE-REQUEST] "
 // The server stops: a forward crossing or a rendezvous failed and every request is failed.
 #define TND_TAG_SERVE_FATAL "[TND-SERVE-FATAL] "

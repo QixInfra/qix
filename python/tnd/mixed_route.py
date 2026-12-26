@@ -316,7 +316,7 @@ class RoutePrice:
         (P, D) grid, clamped at its edges; a missing grid entry takes its nearest present
         neighbour on the same P row. A row or column that carries no weight (the step sits on
         a grid point) is not read: with no price in the next P row, a step of exactly 4,096
-        tokens was NaN, because NaN x 0 is NaN (ctx 4096: P4096 priced
+        tokens was NaN, because NaN x 0 is NaN (ctx 4096: P4096 priced,
         P8192 empty)."""
         b = self.buckets[self.bucket(ctx)]
         P, D, ms = b["P"], b["D"], b["ms"][route]

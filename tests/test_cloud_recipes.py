@@ -20,7 +20,7 @@ yaml = pytest.importorskip("yaml")
 
 ROOT = Path(__file__).resolve().parents[1]
 RECIPES = ROOT / "deploy" / "recipes"
-IMAGE = "ghcr.io/iturintel/qix:0.1.4-cu12"
+IMAGE = "ghcr.io/iturainfra/qix:0.1.4-cu12"
 PORT = 8000
 # docs/user/installation.md: the GPUs qix has code for.
 SUPPORTED_GPUS = {"A100", "A100-80GB", "L4", "L40S", "H100", "H200", "B200", "B300"}
@@ -62,13 +62,16 @@ def test_skypilot_task_serves_qix_on_port_8000_with_health_probe():
 
 def test_container_recipes_share_image_port_and_settings():
     template = json.loads((RECIPES / "runpod" / "qix-template.json").read_text())
-    assert template["imageName"] == IMAGE
+    # RunPod REST API v2 field names (v1, with imageName/volumeMountPath, was retired on 2026-11-15)
+    assert template["image"] == IMAGE
     assert template["ports"] == [f"{PORT}/http"]
     assert template["env"]["QIX_HOST"] == "0.0.0.0" and template["env"][
         "QIX_PORT"
     ] == str(PORT)
-    assert template["env"]["QIX_CACHE_DIR"].startswith(template["volumeMountPath"])
-    assert template["env"]["HF_HOME"].startswith(template["volumeMountPath"])
+    mount = template["mounts"]["persistent"]["path"]
+    assert template["env"]["QIX_CACHE_DIR"].startswith(mount)
+    assert template["env"]["HF_HOME"].startswith(mount)
+    assert not ({"imageName", "volumeMountPath", "containerDiskInGb", "isPublic"} & template.keys())
 
     modal_src = (RECIPES / "modal" / "qix_modal.py").read_text()
     tree = ast.parse(modal_src)

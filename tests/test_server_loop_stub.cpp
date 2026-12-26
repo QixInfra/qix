@@ -2935,7 +2935,7 @@ TEST(ServeLoopGrammar, TheAsyncLoopNeverAssemblesAGrammarRowAheadOfItsToken) {
 }
 
 // Structured output: a server that runs speculative decoding, tensor parallelism or a
-// model whose logits are wider than its token mask says so, once, at start.
+// model whose logits are narrower than its token mask says so, once, at start.
 TEST(ServeLoopGrammar, TheLoopNamesWhyItCannotMask) {
   ForwardSampleFn unused = [](const tnd::BatchAssembler::AssembledBatch&,
       const ServerSamplingParams&, const std::vector<std::vector<int32_t>>*,
@@ -2954,8 +2954,17 @@ TEST(ServeLoopGrammar, TheLoopNamesWhyItCannotMask) {
   }
   {
     // Qwen2.5: 151,936 logits, 151,665 tokens: 4,748 mask words against 4,740.
+    // Served: the kernels read the mask at its own width and never
+    // allow a logit column past it.
     ServeConfig c = cfg; c.logits_width = 151936;
-    EXPECT_NE(ServeLoop(c, unused, decode).grammar_refusal().find("4748"), std::string::npos);
+    EXPECT_EQ(ServeLoop(c, unused, decode).grammar_refusal(), "");
+  }
+  {
+    // Logits narrower than the mask by a word or more: refused, with both widths.
+    ServeConfig c = cfg; c.logits_width = 151600;
+    const std::string why = ServeLoop(c, unused, decode).grammar_refusal();
+    EXPECT_NE(why.find("4738"), std::string::npos) << why;
+    EXPECT_NE(why.find("narrower"), std::string::npos) << why;
   }
   {
     // Wider logits inside the same last word share the stride: served.
@@ -3260,14 +3269,16 @@ TEST(ServeLoop, ShortRequestsWaitPastTheQueueCapWhileTheyFitThePool) {
   std::vector<std::shared_ptr<CollectingSink>> sinks;
   for (int i = 0; i < 120; ++i) {
     auto s = std::make_shared<CollectingSink>();
-    ServerSamplingParams sp; sp.max_new_tokens = 4;
+    // The client named its limit, as the HTTP parser records it: without the mark a
+    // request counts as its prompt plus one block (ServeLoop::submit).
+    ServerSamplingParams sp; sp.max_new_tokens = 4; sp.output_limit_given = true;
     ASSERT_TRUE(loop.submit({1, 2, 3}, sp, s).accepted) << "short request " << i << " was refused";
     sinks.push_back(s);
   }
   EXPECT_EQ(loop.num_never_placed(), 120);
 
   // 3 + 200 tokens = 13 blocks; 120 + 13 > 128, so it is refused.
-  ServerSamplingParams longer; longer.max_new_tokens = 200;
+  ServerSamplingParams longer; longer.max_new_tokens = 200; longer.output_limit_given = true;
   auto over = std::make_shared<CollectingSink>();
   const SubmitResult r = loop.submit({1, 2, 3}, longer, over);
   ASSERT_TRUE(r.refused);
@@ -3286,4 +3297,129 @@ TEST(ServeLoop, ShortRequestsWaitPastTheQueueCapWhileTheyFitThePool) {
   EXPECT_TRUE(loop.submit({1, 2, 3}, longer, again).accepted);
   loop.run_until_drained_for_test(/*max_steps=*/2000);
   EXPECT_TRUE(again->done);
+}
+
+// ---- The load snapshot (csrc/server/load_snapshot.h) ------------------------
+
+// One writer, two readers: every snapshot a reader gets is one the writer
+// wrote whole. The writer makes all eight fields equal, so a mix of two writes
+// shows as two different values.
+TEST(LoadSnapshot, AReaderNeverSeesAHalfWrittenSnapshot) {
+  LoadSnapshot snap;
+  LoadSnapshotView v;
+  EXPECT_FALSE(snap.read(&v)) << "nothing was written yet";
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> reads{0}, torn{0};
+  auto reader = [&] {
+    LoadSnapshotView r;
+    while (!stop.load(std::memory_order_relaxed)) {
+      if (!snap.read(&r)) continue;
+      reads.fetch_add(1, std::memory_order_relaxed);
+      const uint64_t k = r.steps;
+      if (static_cast<uint64_t>(r.running) != k || static_cast<uint64_t>(r.waiting) != k ||
+          static_cast<uint64_t>(r.kv_free_blocks) != k || static_cast<uint64_t>(r.kv_total_blocks) != k ||
+          r.step_ns_p50 != k || r.step_ns_p99 != k || r.window_steps != k)
+        torn.fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+  std::thread r1(reader), r2(reader);
+  for (uint64_t k = 1; k <= 400000; ++k) {
+    LoadSnapshotView w;
+    w.steps = k;
+    w.running = w.waiting = w.kv_free_blocks = w.kv_total_blocks = static_cast<int64_t>(k);
+    w.step_ns_p50 = w.step_ns_p99 = w.window_steps = k;
+    snap.write(w);
+  }
+  while (reads.load() < 1000) std::this_thread::yield();
+  stop.store(true);
+  r1.join();
+  r2.join();
+  EXPECT_EQ(torn.load(), 0u);
+  ASSERT_TRUE(snap.read(&v));
+  EXPECT_EQ(v.steps, 400000u);
+}
+
+TEST(StepTimeWindow, QuantilesAreNearestRankOverTheLastWindow) {
+  StepTimeWindow w;
+  uint64_t p50 = 9, p99 = 9;
+  w.quantiles(&p50, &p99);
+  EXPECT_EQ(p50, 0u);
+  EXPECT_EQ(p99, 0u);
+  for (uint64_t i = 100; i >= 1; --i) w.add(i); // 1..100, out of order
+  w.quantiles(&p50, &p99);
+  EXPECT_EQ(p50, 50u);
+  EXPECT_EQ(p99, 99u);
+  EXPECT_EQ(w.size(), 100u);
+  // Older entries leave: after kSize adds of 7 the window holds only 7s.
+  for (size_t i = 0; i < StepTimeWindow::kSize; ++i) w.add(7);
+  w.quantiles(&p50, &p99);
+  EXPECT_EQ(p50, 7u);
+  EXPECT_EQ(p99, 7u);
+  EXPECT_EQ(w.size(), StepTimeWindow::kSize);
+}
+
+// The driver writes the snapshot only while a reader is subscribed. The waiting
+// count includes a request that is still in the admit queue when the gauges are
+// published; the driver reads that length without the queue lock.
+TEST(ServeLoop, TheLoadSnapshotIsWrittenOnlyForASubscriberAndCountsTheQueue) {
+  ServeLoop *loop_ptr = nullptr;
+  std::atomic<int> submit_from_forward{0};
+  std::vector<std::shared_ptr<CollectingSink>> late;
+  ForwardSampleFn stub = [&](const tnd::BatchAssembler::AssembledBatch& b,
+      const ServerSamplingParams&, const std::vector<std::vector<int32_t>>*, const RowSampling*,
+      uint64_t* rid, int32_t* tok, bool* fin, int32_t*, int32_t*, int32_t*) -> int32_t {
+    // A request that arrives during the forward is still queued when this
+    // iteration publishes its gauges.
+    if (submit_from_forward.fetch_sub(1) > 0) {
+      auto s = std::make_shared<CollectingSink>();
+      ServerSamplingParams sp; sp.max_new_tokens = 2;
+      loop_ptr->submit({7, 8, 9}, sp, s);
+      late.push_back(s);
+    }
+    for (int i = 0; i < b.num_reqs; ++i) { rid[i] = b.req_ids[i]; tok[i] = 5; fin[i] = false; }
+    return b.num_reqs;
+  };
+  DecodeFn decode = [](const std::vector<int32_t>& ids) { return std::string(ids.size(), 'x'); };
+  ServeConfig cfg; cfg.num_blocks = 256; cfg.max_num_seqs = 8; cfg.max_num_tokens = 4096;
+  ServeLoop loop(cfg, stub, decode);
+  loop_ptr = &loop;
+  loop.open_for_test();
+  std::vector<std::shared_ptr<CollectingSink>> sinks;
+  for (int i = 0; i < 3; ++i) {
+    auto s = std::make_shared<CollectingSink>();
+    ServerSamplingParams sp; sp.max_new_tokens = 40;
+    ASSERT_TRUE(loop.submit({1, 2, 3}, sp, s).accepted);
+    sinks.push_back(s);
+  }
+  LoadSnapshotView v;
+  loop.run_iteration_for_test();
+  EXPECT_FALSE(loop.load_snapshot().read(&v)) << "no subscriber: nothing is written";
+
+  loop.load_snapshot().subscribe();
+  submit_from_forward.store(1);
+  loop.run_iteration_for_test();
+  ASSERT_TRUE(loop.load_snapshot().read(&v));
+  EXPECT_EQ(v.steps, 1u);
+  EXPECT_EQ(v.running, 3);
+  EXPECT_EQ(v.waiting, 1) << "the request submitted during the forward is in the admit queue";
+  EXPECT_EQ(loop.router_snapshot().waiting, 1);
+  EXPECT_EQ(v.kv_total_blocks, 256);
+  EXPECT_LT(v.kv_free_blocks, 256);
+  EXPECT_GT(v.kv_free_blocks, 0);
+  EXPECT_EQ(v.window_steps, 0u) << "one written iteration gives no interval yet";
+
+  for (int i = 0; i < 5; ++i) loop.run_iteration_for_test();
+  ASSERT_TRUE(loop.load_snapshot().read(&v));
+  EXPECT_EQ(v.steps, 6u);
+  EXPECT_EQ(v.waiting, 0);
+  EXPECT_EQ(v.window_steps, 5u);
+  EXPECT_GT(v.step_ns_p50, 0u);
+  EXPECT_GE(v.step_ns_p99, v.step_ns_p50);
+
+  loop.load_snapshot().unsubscribe();
+  loop.run_iteration_for_test();
+  ASSERT_TRUE(loop.load_snapshot().read(&v));
+  EXPECT_EQ(v.steps, 6u) << "no subscriber: the last snapshot stands";
+  loop.run_until_drained_for_test(/*max_steps=*/200);
+  for (auto& s : sinks) EXPECT_TRUE(s->done);
 }

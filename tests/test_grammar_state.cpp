@@ -87,5 +87,66 @@ TEST(GrammarStateTest, AfterTheStopTokenTheMaskIsAllOnes) {
     EXPECT_TRUE(ok);
 }
 
+// A gpt-oss reply reasons on the analysis channel first. The grammar reads nothing and masks
+// nothing until `<|channel|>final ... <|message|>` has passed; then it constrains from its start.
+TEST(GrammarStateTest, AHarmonyReplyIsConstrainedOnlyInItsFinalChannel) {
+    // 0 a, 1 b, 2 c, 3 <stop>, 4 <|channel|>, 5 final, 6 analysis, 7 <|message|>, 8 <|constrain|>
+    std::vector<std::string> vocab = {"a", "b", "c", "<stop>", "", "final", "analysis", "", ""};
+    const int n = static_cast<int>(vocab.size());
+    xgrammar::TokenizerInfo info(vocab, xgrammar::VocabType::RAW, n, std::vector<int32_t>{3});
+    xgrammar::GrammarCompiler compiler(info);
+    GrammarState state(compiler.CompileRegex("ab"));
+    state.constrain_answer_only({/*channel=*/4, /*final_channel=*/5, /*message=*/7});
+
+    std::vector<uint32_t> mask(xgrammar::GetBitmaskSize(n), 0);
+    // The analysis message, which even says "final" in its text, then the final header.
+    for (int32_t tok : {4, 6, 7, 5, 7, 2, 4, 5, 8, 2, 7}) {
+        EXPECT_FALSE(state.fill_next_token_bitmask(mask.data(), n));
+        EXPECT_EQ(mask[0], 0xFFFFFFFFu);
+        EXPECT_TRUE(state.is_waiting_for_answer());
+        EXPECT_TRUE(state.advance(tok));
+    }
+    ASSERT_FALSE(state.is_waiting_for_answer());
+    auto copy = state.fork();
+    EXPECT_FALSE(copy->is_waiting_for_answer());
+    EXPECT_TRUE(state.fill_next_token_bitmask(mask.data(), n));
+    EXPECT_EQ(mask[0], 0x1u);  // only "a" starts "ab"
+    EXPECT_FALSE(state.advance(2));
+    EXPECT_TRUE(state.advance(0));
+    EXPECT_TRUE(state.advance(1));
+    state.fill_next_token_bitmask(mask.data(), n);
+    EXPECT_EQ(mask[0], 0x8u);  // then only the stop token
+}
+
+// The async serve loop schedules a row before its last token is folded. A row may do so with no
+// deferred mask only when that one unknown token cannot change its mask: before a Harmony
+// reply's answer can open, and after the grammar has ended.
+TEST(GrammarStateTest, OneUnknownTokenCannotConstrainTheFreePartOfAReply) {
+    // 0 a, 1 b, 2 c, 3 <stop>, 4 <|channel|>, 5 final, 6 analysis, 7 <|message|>
+    std::vector<std::string> vocab = {"a", "b", "c", "<stop>", "", "final", "analysis", ""};
+    const int n = static_cast<int>(vocab.size());
+    xgrammar::TokenizerInfo info(vocab, xgrammar::VocabType::RAW, n, std::vector<int32_t>{3});
+    xgrammar::GrammarCompiler compiler(info);
+
+    GrammarState plain(compiler.CompileRegex("ab"));
+    EXPECT_FALSE(plain.stays_free_for_one_token());  // constrained from its first token
+
+    GrammarState reply(compiler.CompileRegex("ab"));
+    reply.constrain_answer_only({/*channel=*/4, /*final_channel=*/5, /*message=*/7});
+    EXPECT_TRUE(reply.stays_free_for_one_token());   // no header open
+    reply.advance(4);
+    EXPECT_TRUE(reply.stays_free_for_one_token());   // `<|channel|>`: one token reaches the header
+    reply.advance(5);
+    EXPECT_FALSE(reply.stays_free_for_one_token());  // `<|message|>` would open the answer
+    reply.advance(7);
+    EXPECT_FALSE(reply.stays_free_for_one_token());  // the answer
+    reply.advance(0);
+    reply.advance(1);
+    EXPECT_FALSE(reply.stays_free_for_one_token());  // only the stop token is allowed now
+    reply.advance(3);
+    ASSERT_TRUE(reply.is_terminated());
+    EXPECT_TRUE(reply.stays_free_for_one_token());   // ended: every later mask is all ones
+}
+
 } // namespace
 } // namespace tnd

@@ -1,0 +1,1 @@
+<tool_call>{"name":"a","arguments":{}}</tool_call><tool_call>{"name":"b","arguments":{"x":[1,2,{"y":null}]}}</tool_call>tail

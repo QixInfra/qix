@@ -1,16 +1,23 @@
 #include "csrc/server/grammar_compiler.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
+#include <limits>
+#include <list>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -49,55 +56,68 @@ const char *vocab_type_name(xgrammar::VocabType t) {
 
 } // namespace
 
-// A counting semaphore (C++17 has none): `free` slots, a waiter blocks until one
-// is free or its deadline passes.
-struct CompileSlotsHold::Slots {
-  explicit Slots(int n) : total(n), free(n) {}
-  void acquire() {
-    std::unique_lock<std::mutex> lk(mu);
-    cv.wait(lk, [&] { return free > 0; });
-    --free;
-  }
-  bool acquire_until(std::chrono::steady_clock::time_point deadline) {
-    std::unique_lock<std::mutex> lk(mu);
-    if (!cv.wait_until(lk, deadline, [&] { return free > 0; }))
-      return false;
-    --free;
-    return true;
-  }
-  void release(int n = 1) {
-    {
-      std::lock_guard<std::mutex> lk(mu);
-      free += n;
-    }
-    cv.notify_all();
-  }
-  const int total;
-  int free;
-  std::mutex mu;
-  std::condition_variable cv;
-};
-
-CompileSlotsHold::CompileSlotsHold(std::shared_ptr<Slots> slots, int n)
-    : slots_(std::move(slots)), n_(n) {}
+CompileSlotsHold::CompileSlotsHold(std::shared_ptr<CompileLanes> lanes, int n)
+    : lanes_(std::move(lanes)), n_(n) {}
 CompileSlotsHold::CompileSlotsHold(CompileSlotsHold &&o) noexcept
-    : slots_(std::move(o.slots_)), n_(o.n_) {
+    : lanes_(std::move(o.lanes_)), n_(o.n_) {
   o.n_ = 0;
 }
 CompileSlotsHold::~CompileSlotsHold() { release(); }
 void CompileSlotsHold::release() {
-  if (slots_ && n_ > 0)
-    slots_->release(n_);
+  if (lanes_ && n_ > 0)
+    lanes_->unblock_slots(n_);
   n_ = 0;
 }
+
+// One compile in flight, and what the requests that joined it wait for. The
+// request that started it is its leader (Lead, below).
+struct GrammarCompilerService::InFlight {
+  enum class State {
+    kRunning,
+    kCompiled,  // `compiled`
+    kRejected,  // `error`: a GrammarCompileError, the same for every request with this text
+    kAbandoned, // the leader gave up for a reason of its own: compile it again
+    kBusy,      // its place passed its wait limit (rule 8): every request that waits is refused as busy
+  };
+  std::string key; // Impl::key_of
+  std::mutex mu;   // guards what follows
+  std::condition_variable cv;
+  State state = State::kRunning;
+  xgrammar::CompiledGrammar compiled{xgrammar::NullObj{}};
+  std::string error;
+  // The compile's lane, set once the compile has its place in that lane's
+  // queue: it says how long a joiner may hold its HTTP worker (rule 8 of the
+  // lanes). A joiner takes its seat only then, so the leader's own joiners
+  // never count against the leader's place.
+  std::optional<CompileLane> lane;
+  // When the place was taken. Rule 8 refuses a joiner only once the compile
+  // has had its place for short_run_limit (CompileLanes::take_seat).
+  std::chrono::steady_clock::time_point lane_at{};
+  // The last deadline of the requests that wait, the leader's included. The
+  // place in the queue is given up at that time and not before.
+  std::chrono::steady_clock::time_point give_up_at = std::chrono::steady_clock::time_point::min();
+  void keep_until(std::chrono::steady_clock::time_point deadline) {
+    std::lock_guard<std::mutex> lk(mu);
+    give_up_at = std::max(give_up_at, deadline);
+  }
+  // Called once, after CompileLanes::enter gave the place.
+  void runs_in(CompileLane l) {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      lane_at = std::chrono::steady_clock::now();
+      lane = l;
+    }
+    cv.notify_all();
+  }
+};
 
 struct GrammarCompilerService::Impl {
   // cache_enabled = true, with the cap the options carry (derive(): 512 MiB).
   // compile_threads: XGrammar's own thread pool inside one compile.
   Impl(const xgrammar::TokenizerInfo &ti, const GrammarCompilerOptions &o)
-      : slots(std::make_shared<CompileSlotsHold::Slots>(std::max(1, o.compile_slots))),
-        compiler(ti, std::max(1, o.compile_threads), /*cache_enabled=*/true,
-                 o.cache_limit_bytes) {}
+      : compiler(ti, std::max(1, o.compile_threads), /*cache_enabled=*/true,
+                 o.cache_limit_bytes),
+        vocab(ti.GetDecodedVocab()), cache_limit_bytes(o.cache_limit_bytes) {}
 
   xgrammar::CompiledGrammar compile_locked(const GrammarSpec &spec) {
     switch (spec.kind) {
@@ -124,11 +144,14 @@ struct GrammarCompilerService::Impl {
     throw GrammarCompileError("no structured-output constraint to compile");
   }
 
-  // Compile and build the matcher; the caller holds a slot.
-  std::shared_ptr<tnd::GrammarState> build_locked(const GrammarSpec &spec) {
+  // Compile; the caller holds a lane ticket. What XGrammar rejects is a
+  // GrammarCompileError. Out of memory is not: another request may do better.
+  xgrammar::CompiledGrammar compile_with_ticket(const GrammarSpec &spec) {
     try {
-      return std::make_shared<tnd::GrammarState>(compile_locked(spec));
+      return compile_locked(spec);
     } catch (const GrammarCompileError &) {
+      throw;
+    } catch (const std::bad_alloc &) {
       throw;
     } catch (const std::exception &e) {
       throw GrammarCompileError(std::string("the structured-output constraint did not compile: ") +
@@ -136,15 +159,255 @@ struct GrammarCompilerService::Impl {
     }
   }
 
-  std::shared_ptr<CompileSlotsHold::Slots> slots; // see compile()
+  // XGrammar's own reading of the text, and no compile: the text becomes a
+  // grammar, no token of the vocabulary is looked at. XGrammar parses without
+  // compiling; a full compile can take far longer.
+  // Throws GrammarCompileError with XGrammar's error when XGrammar rejects the
+  // text. (XGrammar checks the pattern of a `Regex("...")` macro only when it
+  // compiles, so a wrong one passes here.)
+  void parse_only(const GrammarSpec &spec) {
+    try {
+      switch (spec.kind) {
+      case GrammarSpec::Kind::kJsonSchema:
+        (void)xgrammar::Grammar::FromJSONSchema(spec.text);
+        break;
+      case GrammarSpec::Kind::kRegex:
+        (void)xgrammar::Grammar::FromRegex(spec.text);
+        break;
+      case GrammarSpec::Kind::kEbnf:
+        (void)xgrammar::Grammar::FromEBNF(spec.text);
+        break;
+      default:
+        break;
+      }
+    } catch (const std::bad_alloc &) {
+      throw;
+    } catch (const std::exception &e) {
+      throw GrammarCompileError(std::string("the structured-output constraint did not compile: ") +
+                                e.what());
+    }
+  }
+
+  // ---- The table of compiled grammars -----------------------------------------
+  //
+  // XGrammar keeps a cache of its own, but it cannot be asked whether it holds
+  // a grammar: the only way in is Compile*, and a miss compiles on the calling
+  // thread. So without this table every request would go through a lane first,
+  // and a request for a grammar compiled long ago would queue behind slow
+  // compiles (16 of the corpus's 147 patterns are long-lane). This table answers "was it
+  // compiled?" and holds the answer. Each entry is a handle to the object
+  // XGrammar's cache holds too, so an entry costs its key while both hold it.
+  // Least recently used first out, bounded by the same byte cap as XGrammar's
+  // cache (the grammar's MemorySizeBytes plus the key). Worst case, when the
+  // two caches have evicted different entries, the process holds twice the cap.
+  static std::string key_of(const GrammarSpec &spec) {
+    std::string k(1, static_cast<char>('0' + static_cast<int>(spec.kind)));
+    k += spec.text;
+    return k;
+  }
+  // What a request with `key` does. One lock for the table and the compiles in
+  // flight, so two requests never both lead, and none misses a compile that
+  // ended in between: a compile goes into the table before it leaves `flights`.
+  enum class Attached { kCompiled, kJoined, kLeads };
+  Attached attach(const std::string &key, xgrammar::CompiledGrammar *out, std::shared_ptr<InFlight> *flight) {
+    std::lock_guard<std::mutex> lk(done_mu);
+    if (const auto it = done_index.find(key); it != done_index.end()) {
+      done.splice(done.begin(), done, it->second); // most recently used first
+      *out = it->second->compiled;
+      return Attached::kCompiled;
+    }
+    if (const auto it = flights.find(key); it != flights.end()) {
+      *flight = it->second;
+      return Attached::kJoined;
+    }
+    auto f = std::make_shared<InFlight>();
+    f->key = key;
+    flights.emplace(std::string_view(f->key), f);
+    *flight = std::move(f);
+    return Attached::kLeads;
+  }
+  // Ends a flight: new requests no longer find it, and every joiner wakes.
+  void settle(const std::shared_ptr<InFlight> &flight, InFlight::State state,
+              const xgrammar::CompiledGrammar *compiled, std::string error) noexcept {
+    {
+      std::lock_guard<std::mutex> lk(done_mu);
+      const auto it = flights.find(flight->key);
+      if (it != flights.end() && it->second == flight) flights.erase(it);
+    }
+    {
+      std::lock_guard<std::mutex> lk(flight->mu);
+      if (compiled != nullptr) flight->compiled = *compiled;
+      flight->error = std::move(error);
+      flight->state = state;
+    }
+    flight->cv.notify_all();
+  }
+  void remember(const std::string &key, const xgrammar::CompiledGrammar &compiled) noexcept {
+    try {
+      const int64_t bytes = static_cast<int64_t>(compiled.MemorySizeBytes() + key.size());
+      if (cache_limit_bytes >= 0 && bytes > cache_limit_bytes) return;
+      std::lock_guard<std::mutex> lk(done_mu);
+      if (done_index.count(key) != 0) return;
+      done.push_front(Done{key, compiled, bytes});
+      done_index.emplace(std::string_view(done.front().key), done.begin());
+      done_bytes += bytes;
+      while (cache_limit_bytes >= 0 && done_bytes > cache_limit_bytes && done.size() > 1) {
+        done_bytes -= done.back().bytes;
+        done_index.erase(std::string_view(done.back().key));
+        done.pop_back();
+      }
+    } catch (...) {
+      // Out of memory for the table: the grammar is still returned, and the
+      // next request compiles it again (from XGrammar's cache, most likely).
+    }
+  }
+
+  struct Done {
+    std::string key;
+    xgrammar::CompiledGrammar compiled;
+    int64_t bytes;
+  };
+
   xgrammar::GrammarCompiler compiler;
+  const VocabProfile vocab;
+  const int64_t cache_limit_bytes;
+  std::mutex done_mu; // guards the table and `flights`; never held while compiling
+  std::unordered_map<std::string_view, std::shared_ptr<InFlight>> flights; // the key is InFlight::key
+  std::list<Done> done;
+  std::unordered_map<std::string_view, std::list<Done>::iterator> done_index;
+  int64_t done_bytes = 0;
+  std::atomic<uint64_t> cache_hits{0}, cache_misses{0}, joined{0};
+  std::atomic<uint64_t> refused_run_cost{0}, refused_compile_cost{0}, refused_text_size{0};
+  std::atomic<uint64_t> refused_unreadable{0}, refused_by_gate{0}, gate_errors{0};
+  std::atomic<int> waiting_for_place{0}; // Stats::waiting_for_place
+};
+
+// The duty of the request that compiles: to end its flight, once, whatever
+// happens to it. The compile's thread takes it over. Destroyed with the flight
+// still running (a throw, a refusal, a deadline in the queue), it abandons the
+// flight, so no joiner waits for a compile that will not come.
+class GrammarCompilerService::Lead {
+public:
+  Lead(std::shared_ptr<Impl> impl, std::shared_ptr<InFlight> flight) noexcept
+      : impl_(std::move(impl)), flight_(std::move(flight)) {}
+  Lead(Lead &&) noexcept = default;
+  Lead &operator=(Lead &&) = delete;
+  ~Lead() { abandon(); }
+  void compiled(const xgrammar::CompiledGrammar &grammar) noexcept {
+    if (!flight_) return;
+    impl_->remember(flight_->key, grammar);
+    end(InFlight::State::kCompiled, &grammar, {});
+  }
+  const std::shared_ptr<InFlight> &flight() const { return flight_; }
+  void rejected(std::string error) noexcept { end(InFlight::State::kRejected, nullptr, std::move(error)); }
+  void abandon() noexcept { end(InFlight::State::kAbandoned, nullptr, {}); }
+  void busy() noexcept { end(InFlight::State::kBusy, nullptr, {}); }
+
+private:
+  void end(InFlight::State state, const xgrammar::CompiledGrammar *grammar, std::string error) noexcept {
+    if (!flight_) return;
+    impl_->settle(flight_, state, grammar, std::move(error));
+    flight_.reset();
+  }
+  std::shared_ptr<Impl> impl_;
+  std::shared_ptr<InFlight> flight_; // null: ended, or moved from
 };
 
 GrammarCompilerService::GrammarCompilerService(std::shared_ptr<Impl> impl, int vocab_size,
                                                std::string describe,
                                                GrammarCompilerOptions options)
-    : impl_(std::move(impl)), vocab_size_(vocab_size),
-      describe_(std::move(describe) + "; " + options.describe()), options_(options) {}
+    : impl_(std::move(impl)), lanes_(std::make_shared<CompileLanes>(options.lanes())),
+      vocab_size_(vocab_size),
+      describe_(std::move(describe) + "; " + options.describe() + "; " + lanes_->describe() +
+                "; characters above ASCII are weighed by " + impl_->vocab.describe()),
+      options_(options) {}
+
+const VocabProfile &GrammarCompilerService::vocab_profile() const { return impl_->vocab; }
+
+GrammarCost GrammarCompilerService::estimate(const GrammarSpec &spec) const {
+  return grammar_spec_cost(spec, &impl_->vocab, options_.max_text_bytes);
+}
+
+GrammarCompilerService::Stats GrammarCompilerService::stats() const {
+  Stats s;
+  s.lanes = lanes_->stats();
+  s.cache_hits = impl_->cache_hits.load(std::memory_order_relaxed);
+  s.cache_misses = impl_->cache_misses.load(std::memory_order_relaxed);
+  s.joined = impl_->joined.load(std::memory_order_relaxed);
+  s.refused_run_cost = impl_->refused_run_cost.load(std::memory_order_relaxed);
+  s.refused_compile_cost = impl_->refused_compile_cost.load(std::memory_order_relaxed);
+  s.refused_text_size = impl_->refused_text_size.load(std::memory_order_relaxed);
+  s.refused_unreadable = impl_->refused_unreadable.load(std::memory_order_relaxed);
+  s.refused_by_gate = impl_->refused_by_gate.load(std::memory_order_relaxed);
+  s.gate_errors = impl_->gate_errors.load(std::memory_order_relaxed);
+  s.waiting_for_place = impl_->waiting_for_place.load(std::memory_order_relaxed);
+  return s;
+}
+
+std::string GrammarCompilerService::prometheus(const std::string &labels) const {
+  const Stats s = stats();
+  std::string o;
+  o.reserve(2048);
+  auto family = [&](const char *name, const char *type, const char *help) {
+    o += std::string("# HELP ") + name + " " + help + "\n# TYPE " + name + " " + type + "\n";
+  };
+  auto sample = [&](const char *name, const char *label, const char *value, uint64_t v) {
+    o += std::string(name) + "{" + label + "=\"" + value + "\"" + (labels.empty() ? "" : ",") + labels +
+         "} " + std::to_string(v) + "\n";
+  };
+  const auto u = [](int v) { return static_cast<uint64_t>(std::max(0, v)); };
+  family("tnd_grammar_compile_waiting", "gauge",
+         "Structured-output grammar compiles waiting for a compile slot, by lane.");
+  sample("tnd_grammar_compile_waiting", "lane", "short", u(s.lanes.short_waiting));
+  sample("tnd_grammar_compile_waiting", "lane", "long", u(s.lanes.long_waiting));
+  family("tnd_grammar_compile_running", "gauge",
+         "Grammar compiles running, by lane. recounted: short-lane compiles past their run limit, "
+         "which hold no slot.");
+  sample("tnd_grammar_compile_running", "lane", "short", u(s.lanes.counts.short_running));
+  sample("tnd_grammar_compile_running", "lane", "long", u(s.lanes.counts.long_running));
+  sample("tnd_grammar_compile_running", "lane", "recounted", u(s.lanes.counts.recounted_running));
+  family("tnd_grammar_compile_admitted_total", "counter",
+         "Grammar compiles that got a slot, by lane. Since process start.");
+  sample("tnd_grammar_compile_admitted_total", "lane", "short", s.lanes.short_admitted);
+  sample("tnd_grammar_compile_admitted_total", "lane", "long", s.lanes.long_admitted);
+  family("tnd_grammar_compile_refusals_total", "counter",
+         "Grammar compiles not run, by reason: run_cost and compile_cost are the two cost limits "
+         "(HTTP 400), text_size the two length limits, of a text and of a JSON schema (400), "
+         "unreadable a text the estimate could not read and XGrammar would have compiled (400), "
+         "queue_full_short a full short-lane queue (503), queue_full_long a full long-lane queue, a "
+         "request that would join a long compile past the share of the HTTP workers slow requests "
+         "get, or a long compile past that share that got no slot within the short run limit (503), "
+         "deadline a stated "
+         "deadline that passed "
+         "while waiting for a slot (503), "
+         "gate a refusal by the compile gate (the gate's status, 429 by default). Since process "
+         "start.");
+  sample("tnd_grammar_compile_refusals_total", "reason", "run_cost", s.refused_run_cost);
+  sample("tnd_grammar_compile_refusals_total", "reason", "compile_cost", s.refused_compile_cost);
+  sample("tnd_grammar_compile_refusals_total", "reason", "text_size", s.refused_text_size);
+  sample("tnd_grammar_compile_refusals_total", "reason", "unreadable", s.refused_unreadable);
+  sample("tnd_grammar_compile_refusals_total", "reason", "queue_full_short", s.lanes.short_queue_full);
+  sample("tnd_grammar_compile_refusals_total", "reason", "queue_full_long", s.lanes.long_queue_full);
+  sample("tnd_grammar_compile_refusals_total", "reason", "deadline", s.lanes.gave_up);
+  sample("tnd_grammar_compile_refusals_total", "reason", "gate", s.refused_by_gate);
+  family("tnd_grammar_compile_gate_errors_total", "counter",
+         "Calls of the compile gate that threw; the compile was admitted. Since process start.");
+  o += "tnd_grammar_compile_gate_errors_total" + (labels.empty() ? std::string() : "{" + labels + "}") + " " +
+       std::to_string(s.gate_errors) + "\n";
+  family("tnd_grammar_compile_recounts_total", "counter",
+         "Short-lane grammar compiles that ran past the short run limit and were recounted. Since "
+         "process start.");
+  o += "tnd_grammar_compile_recounts_total" + (labels.empty() ? std::string() : "{" + labels + "}") + " " +
+       std::to_string(s.lanes.recounted) + "\n";
+  family("tnd_grammar_compile_cache_lookups_total", "counter",
+         "Requests with a grammar, by whether this server had compiled it before (hit: no lane, no "
+         "slot; miss: it compiled the grammar; joined: it waited for the compile another request had "
+         "started). Since process start.");
+  sample("tnd_grammar_compile_cache_lookups_total", "result", "hit", s.cache_hits);
+  sample("tnd_grammar_compile_cache_lookups_total", "result", "miss", s.cache_misses);
+  sample("tnd_grammar_compile_cache_lookups_total", "result", "joined", s.joined);
+  return o;
+}
 
 int64_t GrammarCompilerService::cache_size_bytes() const {
   return impl_->compiler.GetCacheSizeBytes();
@@ -187,6 +450,7 @@ GrammarCompilerService::from_tokenizer_json(const std::string &path, int vocab_s
 
   // Hugging Face get_vocab(): the model's vocabulary, then the added tokens.
   std::vector<std::string> vocab(static_cast<size_t>(vocab_size));
+  tnd::HarmonyAnswerStart harmony;
   int64_t max_id = -1;
   size_t placed = 0;
   auto place = [&](int64_t id, const std::string &token) {
@@ -203,6 +467,8 @@ GrammarCompilerService::from_tokenizer_json(const std::string &path, int vocab_s
     throw std::runtime_error("structured output: " + path + " has no model.vocab");
   const json &mv = (*model)["vocab"];
   if (mv.is_object()) { // BPE, WordPiece, WordLevel: {token: id}
+    if (const auto f = mv.find("final"); f != mv.end() && f->is_number_integer())
+      harmony.final_channel = f->get<int32_t>();
     for (auto it = mv.begin(); it != mv.end(); ++it)
       if (it.value().is_number_integer())
         place(it.value().get<int64_t>(), it.key());
@@ -224,6 +490,10 @@ GrammarCompilerService::from_tokenizer_json(const std::string &path, int vocab_s
         continue;
       const int64_t id = t["id"].get<int64_t>();
       const bool special = t.value("special", false);
+      if (const auto c = t.find("content"); c != t.end() && c->is_string()) {
+        if (*c == "<|channel|>") harmony.channel = static_cast<int32_t>(id);
+        if (*c == "<|message|>") harmony.message = static_cast<int32_t>(id);
+      }
       // vLLM blanks every special token for its JSON compiler: an empty
       // string is a token no grammar can emit. Stop ids still end the output.
       place(id, special ? std::string() : t.value("content", std::string()));
@@ -259,28 +529,111 @@ GrammarCompilerService::from_tokenizer_json(const std::string &path, int vocab_s
                   (add_prefix_space ? "true" : "false") + ", stop ids";
   for (int32_t s : stops)
     d += " " + std::to_string(s);
-  return std::unique_ptr<GrammarCompilerService>(
+  std::unique_ptr<GrammarCompilerService> service(
       new GrammarCompilerService(std::make_shared<Impl>(ti, options), vocab_size, std::move(d),
                                  options));
+  if (harmony.channel >= 0 && harmony.final_channel >= 0 && harmony.message >= 0)
+    service->harmony_ = std::make_shared<const tnd::HarmonyAnswerStart>(harmony);
+  return service;
 }
 
-std::shared_ptr<tnd::GrammarState> GrammarCompilerService::compile(const GrammarSpec &spec,
-                                                                   uint64_t deadline_at_ns) {
-  // Before a compile slot and before any helper thread: a schema past a bound is
+namespace {
+
+// A hex escape that names no code point is refused before XGrammar reads it. The largest code
+// point, 10FFFF, has six hex digits:
+//   `\x` takes any number of hex digits; more than seven are refused.
+//   `\U` takes exactly eight; a value above 10FFFF is refused.
+// `\u` takes four digits and always fits.
+// Returns the reason when `text`, read as XGrammar reads a regex or an EBNF grammar (a backslash
+// takes the next character), holds such an escape, and nullptr when it holds none.
+constexpr const char *kOverlongHexEscape =
+    "a `\\x` escape has more than 7 hex digits; the largest code point, 10FFFF, has 6";
+constexpr const char *kCapitalUEscapeTooLarge =
+    "a `\\U` escape names a code point above 10FFFF, the largest one";
+
+const char *bad_hex_escape(const std::string &text) {
+  constexpr size_t kMaxHexDigits = 7; // seven digits are below 2^28
+  const auto hex_at = [&](size_t at) {
+    return at < text.size() && std::isxdigit(static_cast<unsigned char>(text[at])) != 0;
+  };
+  for (size_t i = 0; i + 1 < text.size(); ++i) {
+    if (text[i] != '\\') continue;
+    ++i; // the escaped character; the loop steps past it
+    if (text[i] == 'x') {
+      size_t digits = 0;
+      while (hex_at(i + 1 + digits)) ++digits;
+      if (digits > kMaxHexDigits) return kOverlongHexEscape;
+      i += digits;
+    } else if (text[i] == 'U') {
+      // XGrammar refuses fewer than eight digits itself.
+      uint32_t value = 0;
+      size_t digits = 0;
+      for (; digits < 8 && hex_at(i + 1 + digits); ++digits) {
+        const char c = text[i + 1 + digits];
+        value = value * 16 + static_cast<uint32_t>(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
+      }
+      if (digits == 8 && value > 0x10FFFF) return kCapitalUEscapeTooLarge;
+      i += digits;
+    }
+  }
+  return nullptr;
+}
+
+// The same check on every `pattern` and every `patternProperties` key of a JSON schema, read
+// from the parsed schema: JSON can write any character of a pattern or of the keyword as a
+// `\u` escape (`\u0078` is `x`), so the request text says nothing. The caller has bounded the
+// schema's depth and parsed it once already. Iterative.
+const char *schema_bad_hex_escape(const std::string &json_schema_text) {
+  const json root = json::parse(json_schema_text);
+  std::vector<const json *> todo{&root};
+  while (!todo.empty()) {
+    const json *node = todo.back();
+    todo.pop_back();
+    if (node->is_array()) {
+      for (const auto &e : *node) todo.push_back(&e);
+    } else if (node->is_object()) {
+      for (auto it = node->begin(); it != node->end(); ++it) {
+        if (it.key() == "pattern" && it.value().is_string())
+          if (const char *bad = bad_hex_escape(it.value().get_ref<const std::string &>())) return bad;
+        if (it.key() == "patternProperties" && it.value().is_object())
+          for (auto p = it.value().begin(); p != it.value().end(); ++p)
+            if (const char *bad = bad_hex_escape(p.key())) return bad;
+        todo.push_back(&it.value());
+      }
+    }
+  }
+  return nullptr;
+}
+
+} // namespace
+
+CompileLane GrammarCompilerService::compile_lane(const GrammarSpec &spec) const {
+  return classify(spec).lane;
+}
+
+GrammarCompilerService::Admission GrammarCompilerService::classify(const GrammarSpec &spec) const {
+  // Before a compile slot and before any compile thread: a schema past a bound is
   // refused without costing the next request its turn (openai_schema.h,
   // grammar_compiler.h).
   // Every JSON-schema path reaches here: response_format, structured_outputs
   // (object or string form) and the schema a forced tool choice builds.
+  SchemaWidth w; // the schema's width, zero for every other kind
   if (spec.kind == GrammarSpec::Kind::kJsonSchema) {
+    // Before any parse: every check below parses the whole text.
+    if (options_.max_schema_bytes > 0 && spec.text.size() > options_.max_schema_bytes) {
+      impl_->refused_text_size.fetch_add(1, std::memory_order_relaxed);
+      throw GrammarCompileError("the JSON schema is " + std::to_string(spec.text.size()) +
+                                " bytes long, and this server reads at most " +
+                                std::to_string(options_.max_schema_bytes) + " bytes of one JSON schema");
+    }
     if (json_nesting_depth(spec.text, kMaxSchemaJsonDepth) > kMaxSchemaJsonDepth)
       throw GrammarCompileError(
           "the JSON schema is nested too deeply: objects and arrays may nest at most " +
           std::to_string(kMaxSchemaJsonDepth) + " levels on this server");
     // Depth is bounded now, so the parse below cannot recurse deeply.
-    SchemaWidth w;
     try {
       w = schema_width(spec.text);
-    } catch (const std::exception &e) {
+    } catch (const json::exception &e) { // not std::exception: out of memory is not a bad schema
       throw GrammarCompileError(std::string("the JSON schema is not valid JSON: ") + e.what());
     }
     if (w.properties > kMaxSchemaProperties)
@@ -299,58 +652,381 @@ std::shared_ptr<tnd::GrammarState> GrammarCompilerService::compile(const Grammar
     const std::string dropped = unenforced_schema_keyword(spec.text);
     if (!dropped.empty())
       throw GrammarCompileError(dropped);
+    // A pattern's backslash is `\\` or `\u005c` in JSON text, so a schema whose text has no
+    // backslash at all has no escape to check; any other schema is checked on its parsed strings.
+    if (spec.text.find('\\') != std::string::npos)
+      if (const char *bad = schema_bad_hex_escape(spec.text))
+        throw GrammarCompileError(std::string("the JSON schema's pattern is not valid: ") + bad);
+  } else if (spec.kind == GrammarSpec::Kind::kRegex || spec.kind == GrammarSpec::Kind::kEbnf) {
+    // A choice list is not checked: choice_as_grammar escapes each backslash.
+    if (const char *bad = bad_hex_escape(spec.text))
+      throw GrammarCompileError(std::string(spec.kind == GrammarSpec::Kind::kRegex ? "the regular expression"
+                                                                                 : "the grammar") +
+                                " is not valid: " + bad);
   }
 
-  if (deadline_at_ns == 0) {
-    impl_->slots->acquire();
-    CompileSlotsHold held(impl_->slots, 1);
-    return impl_->build_locked(spec);
+  // What the compile will cost, read from the text (grammar_cost.h). A regex,
+  // a grammar or a `pattern` above the limit is refused here: XGrammar cannot
+  // be stopped once it starts.
+  const char *what = spec.kind == GrammarSpec::Kind::kRegex  ? "the regular expression"
+                     : spec.kind == GrammarSpec::Kind::kEbnf ? "the grammar"
+                                                             : "a `pattern` in the JSON schema";
+  GrammarCost cost;
+  try {
+    // A schema's patterns are read only until their sum passes a limit: the
+    // rest cannot change the refusal.
+    cost = grammar_spec_cost(spec, &impl_->vocab, options_.max_text_bytes, options_.max_run_cost,
+                             options_.max_compile_cost);
+  } catch (const json::exception &e) {
+    throw GrammarCompileError(std::string("the JSON schema is not valid JSON: ") + e.what());
   }
+  if (cost.longest_text != 0) {
+    impl_->refused_text_size.fetch_add(1, std::memory_order_relaxed);
+    throw GrammarCompileError(describe_size_refusal(what, cost.longest_text, options_.max_text_bytes));
+  }
+  // A wide schema compiles for long with no pattern in it. The two rates of the
+  // width bounds (grammar_compiler.h), as cost units, are part of the whole
+  // cost the limit sees.
+  // Before 2026-12-26 they were added after the check, so with
+  // max_compile_cost at 100 a schema of 200 optional properties (531 units)
+  // was admitted.
+  const double width_units =
+      w.properties * (347.0 / 1500.0) + w.optional_weight * (485.0 / kMaxSchemaOptionalWeight);
+  cost.units += width_units;
+  // An estimate that is not a finite number from 0 up shows nothing about the
+  // limit, and `NaN > limit` is false: it is refused while that limit is on.
+  // (The estimate saturates every sum; this holds if a later change does not.)
+  auto bad = [](double v) { return !std::isfinite(v) || v < 0; };
+  const bool bad_run = options_.max_run_cost > 0 && bad(cost.run_units);
+  if (bad_run || (options_.max_compile_cost > 0 && bad(cost.units))) {
+    (bad_run ? impl_->refused_run_cost : impl_->refused_compile_cost).fetch_add(1, std::memory_order_relaxed);
+    char value[64];
+    std::snprintf(value, sizeof value, "%g", bad_run ? cost.run_units : cost.units);
+    throw GrammarCompileError(std::string(what) + " was not compiled: its estimated compile cost came out as " +
+                              value +
+                              ", not a number from 0 up, so nothing shows it is under this server's limit");
+  }
+  const bool over_run = options_.max_run_cost > 0 && cost.run_units > options_.max_run_cost;
+  if (over_run || (options_.max_compile_cost > 0 && cost.units > options_.max_compile_cost)) {
+    (over_run ? impl_->refused_run_cost : impl_->refused_compile_cost).fetch_add(1, std::memory_order_relaxed);
+    if (!over_run && width_units > cost.units / 2) {
+      char buf[400];
+      std::snprintf(buf, sizeof buf,
+                    "the JSON schema is too costly to compile: its %lld object properties, the optional ones "
+                    "above all, bring the estimated cost to %.0f, and this server compiles at most %.0f. "
+                    "List more properties in `required`, or split the schema",
+                    static_cast<long long>(w.properties), cost.units, options_.max_compile_cost);
+      throw GrammarCompileError(buf);
+    }
+    throw GrammarCompileError(
+        describe_cost_refusal(what, cost, options_.max_run_cost, options_.max_compile_cost));
+  }
+  Admission a;
+  a.units = cost.units;
+  // A text the estimate could not read has no estimate, so nothing shows it
+  // is under a limit. While a limit is on it is never compiled: XGrammar
+  // parses it (milliseconds, a short slot) and compile() refuses it. Before
+  // 2026-12-25 it went to the long lane and compiled with no bound, and a
+  // client could make any costly pattern unreadable on purpose.
+  a.parse_only = !cost.readable && (options_.max_run_cost > 0 || options_.max_compile_cost > 0);
+  a.what = what;
+  a.lane = !a.parse_only && (!cost.readable || a.units >= options_.long_lane_cost) ? CompileLane::kLong
+                                                                                   : CompileLane::kShort;
+  return a;
+}
 
-  const auto deadline = to_time_point(deadline_at_ns);
-  if (std::chrono::steady_clock::now() >= deadline)
+void GrammarCompilerService::set_compile_gate(CompileGate gate) {
+  std::shared_ptr<const CompileGate> next;
+  if (gate.admit || gate.done) next = std::make_shared<const CompileGate>(std::move(gate));
+  std::lock_guard<std::mutex> lk(gate_mu_);
+  gate_ = std::move(next);
+}
+
+std::shared_ptr<const CompileGate> GrammarCompilerService::gate() const {
+  std::lock_guard<std::mutex> lk(gate_mu_);
+  return gate_;
+}
+
+std::shared_ptr<tnd::GrammarState> GrammarCompilerService::compile(const GrammarSpec &spec,
+                                                                   uint64_t deadline_at_ns, uint64_t owner,
+                                                                   int http_held) {
+  const std::string key = Impl::key_of(spec);
+  while (true) {
+    xgrammar::CompiledGrammar compiled{xgrammar::NullObj{}};
+    std::shared_ptr<InFlight> flight;
+    switch (impl_->attach(key, &compiled, &flight)) {
+    case Impl::Attached::kCompiled:
+      // Compiled before: no estimate, no lane, no slot, no thread. A compiled
+      // grammar passed every check when it was compiled, and the limits do not
+      // change while the process runs.
+      impl_->cache_hits.fetch_add(1, std::memory_order_relaxed);
+      return std::make_shared<tnd::GrammarState>(compiled);
+    case Impl::Attached::kLeads:
+      return compile_as_leader(spec, deadline_at_ns, owner, http_held, Lead(impl_, std::move(flight)));
+    case Impl::Attached::kJoined:
+      if (auto state = join(*flight, deadline_at_ns, http_held)) return state;
+      // The leader gave up for a reason of its own (a full queue, the gate's
+      // answer to its owner, no thread, no memory). Its reason is not this
+      // request's, so this one starts over: the first of the joiners leads.
+      break;
+    }
+  }
+}
+
+GrammarCompileBusy GrammarCompilerService::busy(CompileLane lane) const {
+  // Retry times. Short: a short compile is recounted after short_run_limit, so
+  // a short place frees by then. Long: the queue drains one compile per long
+  // slot at a time, each taking the mean time the long compiles that ended
+  // here held their slot.
+  // Before the first long compile ends the server has measured nothing, and it
+  // answers short_run_limit, however many compiles wait (UNMEASURED). A retry
+  // after that time finds room, or gets a measured answer once a long compile
+  // has ended. A burst fills the queue before any compile ends, so a guessed
+  // time per waiting compile would be multiplied by the whole queue.
+  const CompileLaneOptions &lo = lanes_->options();
+  const CompileLanes::Stats now = lanes_->stats();
+  const auto ms_up = [](std::chrono::nanoseconds t) { // whole milliseconds, rounded up, at least 1
+    return std::max<uint64_t>(1, static_cast<uint64_t>((t.count() + 999999) / 1000000));
+  };
+  const bool is_long = lane == CompileLane::kLong;
+  uint64_t retry_ms = ms_up(lo.short_run_limit);
+  if (is_long && now.long_run_mean.count() > 0)
+    retry_ms = ms_up(now.long_run_mean * (now.long_waiting + 1) / std::max(1, lo.long_slots));
+  const int compiles = is_long ? now.long_waiting : now.short_waiting;
+  const int joined = is_long ? now.long_seated : now.seated - now.long_seated;
+  std::string why = "too many requests are open on this server for one more to wait";
+  if (compiles + joined > 0)
+    why = std::to_string(compiles) + (is_long ? " slow" : "") + " grammar compiles are already waiting on this server" +
+          (joined > 0 ? ", and " + std::to_string(joined) + " requests for constraints that are being compiled" : "");
+  return GrammarCompileBusy("the structured-output constraint was not compiled: " + why + "; retry later", retry_ms);
+}
+
+std::shared_ptr<tnd::GrammarState> GrammarCompilerService::join(InFlight &flight, uint64_t deadline_at_ns,
+                                                                int http_held) {
+  const auto deadline = deadline_at_ns == 0 ? CompileLanes::kNoDeadline : to_time_point(deadline_at_ns);
+  // Declared before the lock, so given back after it: the lanes ask for a flight's
+  // deadline under their own lock, and never the other way round.
+  std::optional<CompileLanes::Seat> seat;
+  std::unique_lock<std::mutex> lk(flight.mu);
+  const auto wait_for = [&](const auto &ready) {
+    if (deadline == CompileLanes::kNoDeadline) {
+      flight.cv.wait(lk, ready);
+    } else if (!flight.cv.wait_until(lk, deadline, ready)) {
+      impl_->joined.fetch_add(1, std::memory_order_relaxed);
+      throw GrammarCompileTimeout("the structured-output constraint did not compile before this "
+                                  "request's stated deadline");
+    }
+  };
+  const auto ended = [&] { return flight.state != InFlight::State::kRunning; };
+  // The leader reads the text first (up to about 0.8 s at kDefaultMaxTextBytes),
+  // asks the gate, and takes its place. Only then does this request take a seat.
+  {
+    struct Counted {
+      std::atomic<int> &n;
+      explicit Counted(std::atomic<int> &c) : n(c) { n.fetch_add(1, std::memory_order_relaxed); }
+      ~Counted() { n.fetch_sub(1, std::memory_order_relaxed); }
+    } counted(impl_->waiting_for_place);
+    wait_for([&] { return ended() || flight.lane.has_value(); });
+  }
+  if (!ended()) {
+    const CompileLane lane = *flight.lane;
+    const auto lane_at = flight.lane_at;
+    lk.unlock();
+    seat.emplace(lanes_->take_seat(lane, http_held, lane_at));
+    if (!*seat) throw busy(lane);
+    lk.lock();
+    flight.give_up_at = std::max(flight.give_up_at, deadline);
+    wait_for(ended);
+  }
+  if (flight.state == InFlight::State::kAbandoned) return nullptr;
+  impl_->joined.fetch_add(1, std::memory_order_relaxed);
+  if (flight.state == InFlight::State::kBusy) {
+    // The compile's place passed its wait limit (rule 8): the server is as busy
+    // for this request as for the leader, so it does not start over.
+    const CompileLane lane = flight.lane.value_or(CompileLane::kLong);
+    lk.unlock(); // busy() takes the lanes' lock, which comes before this one
+    throw busy(lane);
+  }
+  if (flight.state == InFlight::State::kRejected) throw GrammarCompileError(flight.error);
+  const xgrammar::CompiledGrammar compiled = flight.compiled;
+  lk.unlock();
+  return std::make_shared<tnd::GrammarState>(compiled); // a matcher of its own
+}
+
+std::shared_ptr<tnd::GrammarState> GrammarCompilerService::compile_as_leader(const GrammarSpec &spec,
+                                                                             uint64_t deadline_at_ns,
+                                                                             uint64_t owner, int http_held,
+                                                                             Lead lead) {
+  Admission admission;
+  try {
+    admission = classify(spec); // throws the refusals
+  } catch (const GrammarCompileError &e) {
+    lead.rejected(e.what()); // the text is refused whoever sends it
+    throw;
+  }
+  impl_->cache_misses.fetch_add(1, std::memory_order_relaxed);
+
+  const bool has_deadline = deadline_at_ns != 0;
+  const auto deadline = has_deadline ? to_time_point(deadline_at_ns) : CompileLanes::kNoDeadline;
+  if (has_deadline && std::chrono::steady_clock::now() >= deadline)
     throw GrammarCompileTimeout("the structured-output constraint was not compiled: this "
                                 "request's stated deadline had already passed");
+  lead.flight()->keep_until(deadline);
 
-  // A stated deadline: the compile runs on a helper so this thread can stop
-  // waiting at the deadline. The helper holds the Impl alive by itself.
+  // The gate's `admit`: after the bounds, the estimate and the table of
+  // compiled grammars, before the compile takes a place. It may refuse (no
+  // place, no thread) or send the compile to the long lane.
+  const std::shared_ptr<const CompileGate> gate = this->gate();
+  CompileUsage usage;
+  usage.lane = admission.lane;
+  usage.owner = owner;
+  usage.cost_units = admission.units;
+  if (gate && gate->admit) {
+    CompileVerdict verdict;
+    try {
+      CompileRequest request;
+      request.lane = admission.lane;
+      request.owner = owner;
+      request.cost_units = admission.units;
+      verdict = gate->admit(request);
+    } catch (...) {
+      // A gate that throws must not stop structured output: the compile is admitted.
+      impl_->gate_errors.fetch_add(1, std::memory_order_relaxed);
+      verdict = CompileVerdict();
+    }
+    if (verdict.action == CompileVerdict::Action::kRefuse) {
+      impl_->refused_by_gate.fetch_add(1, std::memory_order_relaxed);
+      throw GrammarCompileRefused(verdict);
+    }
+    if (verdict.action == CompileVerdict::Action::kDemote) usage.lane = CompileLane::kLong;
+  }
+  const CompileLane lane = usage.lane;
+  // The gate's `done`: once for every compile `admit` did not refuse.
+  auto report = [impl = impl_, gate](const CompileUsage &u) noexcept {
+    if (!gate || !gate->done) return;
+    try {
+      gate->done(u);
+    } catch (...) {
+      impl->gate_errors.fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+
+  // A place in the lane's queue, before any thread exists for this compile. A
+  // full queue is answered now: a request that only waits must not cost a
+  // thread and hold an HTTP worker.
+  CompileLanes::Place place = lanes_->enter(lane, http_held);
+  if (!place) {
+    report(usage);
+    throw busy(lane);
+  }
+  // Now the requests that wait for this compile may take their seats. Before
+  // the place is counted their seats could fill the share of rule 8 and leave
+  // no room for the place they wait for.
+  lead.flight()->runs_in(lane);
+
+  // The compile runs on a thread of its own, so that this thread can stop
+  // waiting at the deadline and the compile's priority can be lowered: an
+  // unprivileged thread cannot raise its priority back, so an HTTP worker must
+  // never lower its own. The thread holds the Impl and the lanes alive.
   struct Job {
     std::mutex mu;
     std::condition_variable cv;
     bool done = false;
     bool lock_timed_out = false;
+    bool refused = false; // the place's wait limit passed (rule 8)
     std::shared_ptr<tnd::GrammarState> state;
     std::string error; // XGrammar rejected the grammar
   };
   auto job = std::make_shared<Job>();
-  std::thread([impl = impl_, job, spec, deadline] {
-    std::shared_ptr<tnd::GrammarState> state;
-    std::string error;
-    bool lock_timed_out = false;
-    {
-      if (!impl->slots->acquire_until(deadline)) {
-        lock_timed_out = true;
-      } else {
-        CompileSlotsHold held(impl->slots, 1);
-        try {
-          state = impl->build_locked(spec);
-        } catch (const std::exception &e) {
-          error = e.what();
+  // The thread owns the place through a shared_ptr: if std::thread throws, the
+  // lambda and the place die here and the queue is as it was.
+  auto held = std::make_shared<CompileLanes::Place>(std::move(place));
+  try {
+    // `lead` goes with the thread: when std::thread throws, it dies with the
+    // lambda and the joiners start over.
+    std::thread([impl = impl_, lanes = lanes_, job, spec, flight = lead.flight(), held, owner, units = admission.units,
+                 parse_only = admission.parse_only, what = admission.what, usage, report,
+                 lead = std::move(lead)]() mutable noexcept {
+      std::shared_ptr<tnd::GrammarState> state;
+      std::string error;
+      bool lock_timed_out = false, refused = false;
+      const auto entered = std::chrono::steady_clock::now();
+      auto got_slot = entered;
+      // Nothing may leave this thread as an exception: that would end the process.
+      try {
+        // Until nobody waits for this compile any more, whoever started it.
+        const auto give_up_at = [&flight] {
+          std::lock_guard<std::mutex> fl(flight->mu);
+          return flight->give_up_at;
+        };
+        CompileLanes::Ticket ticket = lanes->acquire(std::move(*held), give_up_at, owner, units);
+        got_slot = std::chrono::steady_clock::now();
+        if (ticket.refused()) {
+          refused = true;
+          lead.busy(); // every request that waits for it is refused as the leader is
+        } else if (!ticket) {
+          lock_timed_out = true;
+        } else {
+          usage.started = true;
+          ticket.bind_compile_thread();
+          if (!parse_only) {
+            const xgrammar::CompiledGrammar compiled = impl->compile_with_ticket(spec);
+            lead.compiled(compiled); // into the table, and to every joiner
+            state = std::make_shared<tnd::GrammarState>(compiled);
+          } else {
+            impl->parse_only(spec); // throws XGrammar's error for a text it rejects
+            impl->refused_unreadable.fetch_add(1, std::memory_order_relaxed);
+            error = std::string(what) +
+                    " was not compiled: this server could not read it to estimate what its compile "
+                    "costs (it uses a construct the estimate does not follow), and XGrammar cannot be "
+                    "stopped once it starts, so a constraint with no estimate is not compiled. Write "
+                    "it with plain groups, character classes and repeats";
+            lead.rejected(error);
+          }
         }
+      } catch (const GrammarCompileError &e) {
+        error = e.what();
+        lead.rejected(error);
+      } catch (const std::exception &e) { // out of memory: this request's bad luck
+        state.reset();
+        error = std::string("the structured-output constraint did not compile: ") + e.what();
+      } catch (...) {
+        state.reset();
+        error = "the structured-output constraint did not compile";
       }
-    }
-    std::lock_guard<std::mutex> jl(job->mu);
-    job->state = std::move(state);
-    job->error = std::move(error);
-    job->lock_timed_out = lock_timed_out;
-    job->done = true;
-    job->cv.notify_one();
-  }).detach();
+      lead.abandon(); // no-op when the flight has ended: a deadline in the queue, or no memory
+      // The ticket is gone: the slot is free. Now the gate hears what was used.
+      const auto ended = std::chrono::steady_clock::now();
+      usage.waited = got_slot - entered;
+      if (usage.started) usage.ran = ended - got_slot;
+      usage.compiled = state != nullptr;
+      report(usage);
+      std::lock_guard<std::mutex> jl(job->mu);
+      job->state = std::move(state);
+      job->error.swap(error);
+      job->lock_timed_out = lock_timed_out;
+      job->refused = refused;
+      job->done = true;
+      job->cv.notify_one();
+    }).detach();
+  } catch (const std::system_error &e) {
+    report(usage);
+    throw GrammarCompileBusy(std::string("the structured-output constraint was not compiled: this "
+                                         "server could not start a compile thread (") +
+                                 e.what() + ")",
+                             1000);
+  }
 
   std::unique_lock<std::mutex> jl(job->mu);
-  if (!job->cv.wait_until(jl, deadline, [&] { return job->done; }))
+  if (!has_deadline)
+    job->cv.wait(jl, [&] { return job->done; });
+  else if (!job->cv.wait_until(jl, deadline, [&] { return job->done; }))
     throw GrammarCompileTimeout("the structured-output constraint did not compile before this "
                                 "request's stated deadline");
+  if (job->refused) {
+    jl.unlock();
+    throw busy(lane); // rule 8: no slot within short_run_limit past the share
+  }
   if (job->lock_timed_out)
     throw GrammarCompileTimeout("the structured-output constraint did not compile before this "
                                 "request's stated deadline: every compile slot was busy");
@@ -360,11 +1036,11 @@ std::shared_ptr<tnd::GrammarState> GrammarCompilerService::compile(const Grammar
 }
 
 CompileSlotsHold GrammarCompilerService::hold_compile_slots_for_test(int n) {
-  if (n < 0 || n > impl_->slots->total)
-    n = impl_->slots->total;
-  for (int i = 0; i < n; ++i)
-    impl_->slots->acquire();
-  return CompileSlotsHold(impl_->slots, n);
+  const int total = lanes_->options().slots;
+  if (n < 0 || n > total)
+    n = total;
+  lanes_->block_slots(n);
+  return CompileSlotsHold(lanes_, n);
 }
 
 SchemaWidth schema_width(const std::string &text) {
@@ -1635,12 +2311,89 @@ GrammarCompilerOptions GrammarCompilerOptions::derive(unsigned hardware_threads)
   return o;
 }
 
+GrammarCompilerOptions GrammarCompilerOptions::with_environment(std::vector<std::string> *warnings) const {
+  GrammarCompilerOptions o = *this;
+  auto read = [&](const char *name, double largest, double *out) {
+    const char *v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return;
+    char *end = nullptr;
+    const double limit = std::strtod(v, &end);
+    if (end != v && *end == '\0' && limit >= 0 && limit <= largest) {
+      *out = limit;
+      return;
+    }
+    // An operator who mistyped a limit must not believe it took effect.
+    const std::string w = std::string("structured output: ") + name + "=" + v +
+                          " is not a number from 0 up; the value is ignored and the limit stays as derived";
+    if (warnings != nullptr)
+      warnings->push_back(w);
+    else
+      std::fprintf(stderr, "[tnd] WARNING: %s\n", w.c_str());
+  };
+  read(kMaxRunCostEnv, 1e300, &o.max_run_cost);
+  read(kMaxCompileCostEnv, 1e300, &o.max_compile_cost);
+  double bytes = static_cast<double>(o.max_text_bytes), schema_bytes = static_cast<double>(o.max_schema_bytes),
+         waiting_short = o.max_short_waiting, waiting_long = o.max_long_waiting;
+  read(kMaxTextBytesEnv, 1e15, &bytes);
+  read(kMaxSchemaBytesEnv, 1e15, &schema_bytes);
+  read(kMaxShortWaitingEnv, 1e9, &waiting_short);
+  read(kMaxLongWaitingEnv, 1e9, &waiting_long);
+  o.max_text_bytes = static_cast<size_t>(bytes);
+  o.max_schema_bytes = static_cast<size_t>(schema_bytes);
+  o.max_short_waiting = static_cast<int>(waiting_short);
+  o.max_long_waiting = static_cast<int>(waiting_long);
+  return o;
+}
+
+GrammarCompilerOptions GrammarCompilerOptions::within_http_workers(int64_t http_threads,
+                                                                   int64_t control_workers) const {
+  GrammarCompilerOptions o = *this;
+  const CompileLaneOptions l = lanes();
+  // To the lanes 0 means "no bound", so a bound is never held below 1; a bound
+  // a caller turned off stays off.
+  constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
+  o.http_workers = static_cast<int>(std::clamp<int64_t>(http_threads - std::max<int64_t>(0, control_workers), 1, kMaxInt));
+  // Short: the whole pool. A quick request holds its worker for milliseconds,
+  // as a request with no grammar does, and the pool itself never holds more
+  // open requests than its threads.
+  if (l.max_short_waiting > 0) o.max_short_waiting = static_cast<int>(std::clamp<int64_t>(http_threads, 1, kMaxInt));
+  // Long: the whole pool too. Rule 8 decides for slow requests: kCompileHttpShare
+  // of http_workers may wait with no time limit, and past that a long compile
+  // waits at most short_run_limit for a slot. A bound at the share would refuse
+  // at once the long compiles that rule 8 lets wait. Past the share a burst is
+  // served only as far as the long slots drain it within short_run_limit; the
+  // rest of the burst still gets a 503 (grammar_compile_lanes.h, rule 8).
+  if (l.max_long_waiting > 0) o.max_long_waiting = static_cast<int>(std::clamp<int64_t>(http_threads, 1, kMaxInt));
+  return o;
+}
+
+CompileLaneOptions GrammarCompilerOptions::lanes() const {
+  CompileLaneOptions l = CompileLaneOptions::derive(compile_slots);
+  // Rule 1 needs a slot that is never long: with two slots or more, an
+  // explicit long_slots is held to slots - 1.
+  if (long_slots >= 0) l.long_slots = std::max(1, std::min(long_slots, std::max(1, l.slots - 1)));
+  if (overrun_slots >= 0) l.overrun_slots = overrun_slots;
+  if (long_pass_limit >= 0) l.long_pass_limit = long_pass_limit;
+  if (max_short_waiting >= 0) l.max_short_waiting = max_short_waiting;
+  if (max_long_waiting >= 0) l.max_long_waiting = max_long_waiting;
+  l.http_workers = http_workers;
+  l.long_http_share = kCompileHttpShare;
+  l.short_run_limit = std::chrono::milliseconds(std::max(1, short_run_limit_ms));
+  return l;
+}
+
 std::string GrammarCompilerOptions::describe() const {
   std::string d = std::to_string(compile_slots) + " compile slot" +
                   (compile_slots == 1 ? "" : "s") + " of " + std::to_string(compile_threads) +
                   " thread" + (compile_threads == 1 ? "" : "s") + ", cache cap ";
   d += cache_limit_bytes < 0 ? std::string("none")
                              : std::to_string(cache_limit_bytes >> 20) + " MiB";
+  char cost[320];
+  std::snprintf(cost, sizeof cost,
+                ", compile cost limits %.0f for runs and %.0f in all, at most %zu bytes of one regex, "
+                "grammar or pattern and %zu of one JSON schema (0 = off), long lane from %.0f",
+                max_run_cost, max_compile_cost, max_text_bytes, max_schema_bytes, long_lane_cost);
+  d += cost;
   return d;
 }
 

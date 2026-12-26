@@ -1,0 +1,1 @@
+{"model": "m", "messages": [{"role": "user", "content": "x"}], "structured_outputs": {"regex": "[a-z]{1,3}-\\d+"}}

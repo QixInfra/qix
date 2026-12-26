@@ -229,7 +229,7 @@ STAGE_BUFFERS = 3
 # call of the step thread waits for it. One registration of 1 GiB stalled
 # another thread for up to 25 ms on an RTX 5080 PC; 64 MiB pieces for at most
 # 6.4 ms (plan §5.3). 256 MiB pieces took 0.15-2.5 s each on 4x B300 (run
-#, four tiers registering at once), with decode launch_prep at
+# four tiers registering at once), with decode launch_prep at
 # 11-18 ms against 0.9-1.5 ms on the rank that never armed.
 # So the pieces are 64 MiB, and their pages are faulted in before the call
 # (`_prefault`), outside the driver.
@@ -394,9 +394,20 @@ def read_cgroup_memory(root: str = "/sys/fs/cgroup") -> tuple[int, int]:
     (``memory.max``, ``memory.current``), then v1. ``/proc/meminfo`` reports the
     whole host inside a container, so the limit has to come from here: on a Vast
     B200 node MemAvailable read 1.7 TB under a 677 GiB limit, and a tier sized
-    from MemAvailable was OOM-killed while it pinned its memory (2026-11-16)."""
-    for lim_name, cur_name in (("memory.max", "memory.current"),
-                               ("memory/memory.limit_in_bytes", "memory/memory.usage_in_bytes")):
+    from MemAvailable was OOM-killed while it pinned its memory (2026-11-16).
+
+    "In use" leaves out the cgroup's inactive page cache (``inactive_file`` in
+    ``memory.stat``; v1 ``total_inactive_file``), the working-set rule kubelet
+    uses: the kernel reclaims those pages before it OOM-kills. ``memory.current``
+    counts them. On a Vast 1x H100 node it read 172.8 GiB of a 300.5 GiB limit
+    right after the weights were fetched, with 317 GB of buff/cache and 12 GB used
+    (`free`), so the tier got 67.7 GiB on a host with 429 GiB available, and the
+    cached share at 128 gpt-oss sessions fell from 82.6 % to 27.4 % against a
+    node with a 171.6 GiB tier (2026-12-21 against 2026-12-19)."""
+    for lim_name, cur_name, stat_name, stat_key in (
+            ("memory.max", "memory.current", "memory.stat", "inactive_file"),
+            ("memory/memory.limit_in_bytes", "memory/memory.usage_in_bytes",
+             "memory/memory.stat", "total_inactive_file")):
         try:
             with open(os.path.join(root, lim_name)) as f:
                 raw = f.read().strip()
@@ -409,8 +420,23 @@ def read_cgroup_memory(root: str = "/sys/fs/cgroup") -> tuple[int, int]:
             continue
         if limit <= 0 or limit >= 1 << 60:   # v1 writes a huge number for "no limit"
             return 0, 0
-        return limit, max(0, used)
+        reclaimable = _cgroup_stat_bytes(os.path.join(root, stat_name), stat_key)
+        return limit, max(0, used - reclaimable)
     return 0, 0
+
+
+def _cgroup_stat_bytes(path: str, key: str) -> int:
+    """One ``key value`` counter of a cgroup ``memory.stat`` file; 0 when the
+    file or the key is missing or unreadable."""
+    try:
+        with open(path) as f:
+            for line in f:
+                name, _, value = line.partition(" ")
+                if name == key:
+                    return max(0, int(value.strip()))
+    except (OSError, ValueError):
+        return 0
+    return 0
 
 
 def host_memory(meminfo: tuple[int, int] | None = None,
@@ -3825,7 +3851,7 @@ def build_host_tier(kv_cache, *, gib: float | None, max_copy_per_step=None,
     # the GPU pool cannot hold; the host room bounds both, and the session rule
     # below shrinks the size when the sessions need less. The pool multiple used
     # to cap the session bound as well, and that cost gpt-oss its c256 cell (run
-    #, 1x H100): 8 pools held 3.04 M tokens, the 256 sessions
+    # 1x H100): 8 pools held 3.04 M tokens, the 256 sessions
     # needed about 4.5 M, returning turns hit the cache 13.4 % of the time (85.6 %
     # at c64), and TND fell from +41 % to -16.5 % requests against vLLM while
     # 1.36 TB of RAM stayed free.

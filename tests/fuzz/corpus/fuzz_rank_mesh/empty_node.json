@@ -1,0 +1,1 @@
+{"schema_version": 1, "epoch_id": "eg-2026-09-20T00:00:00Z-node-0-init", "execution_groups": [{"group_id": "g", "tp_size": 1, "ep_size": 1, "ranks": [0]}], "nodes": [{"node_id": "node-0", "node_ip": "10.0.0.1", "local_workers": []}]}

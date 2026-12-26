@@ -147,6 +147,21 @@ TEST(ThinkSplitTemplate, AnyKwargIsATemplateVariable) {
               "Hello Hi");
 }
 
+// gpt-oss's template reads `reasoning_effort`. A client that sends only the
+// top-level field got medium effort before 2026-12-23 (seen on 1x H100).
+TEST(ThinkSplitTemplate, TopLevelReasoningEffortIsATemplateVariable) {
+    ChatTemplate ct("{{ reasoning_effort | default('medium') }} {{ messages[0].content }}");
+    EXPECT_EQ(ct.render(parse(body())).prompt, "medium Hi");
+    EXPECT_EQ(ct.render(parse(body(R"(,"reasoning_effort":"low")"))).prompt, "low Hi");
+    // The kwarg wins over the top-level field; null is "not sent".
+    EXPECT_EQ(ct.render(parse(body(R"(,"reasoning_effort":"low",)"
+                                   R"("chat_template_kwargs":{"reasoning_effort":"high"})")))
+                  .prompt,
+              "high Hi");
+    EXPECT_EQ(ct.render(parse(body(R"(,"reasoning_effort":null)"))).prompt, "medium Hi");
+    EXPECT_THROW(ct.render(parse(body(R"(,"reasoning_effort":3)"))), ChatRequestError);
+}
+
 TEST(ThinkSplitTemplate, AKwargTheServerSetsOrANonObjectIsRefused) {
     ChatTemplate ct(kQwen3Template);
     for (const char* k : {"messages", "tools", "add_generation_prompt", "bos_token", "eos_token"})

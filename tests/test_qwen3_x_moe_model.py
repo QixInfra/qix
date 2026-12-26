@@ -146,8 +146,8 @@ def test_unwrap_and_registry_resolve_the_text_tower(pair):
     assert get_model_class("Qwen3_5MoeForCausalLM") is TndQwen3XMoeForCausalLM
     assert isinstance(model, TndQwen3XMoeForCausalLM)
     assert model.kv_pool_layers == 1 and model.num_linear_layers == 3
-    # 3 layers x (conv window 128 x 4 x 2 B + recurrent 4 x 16 x 16 x 4 B + applied position 4 B)
-    assert linear_state_bytes_per_request(text_cfg) == 3 * (128 * 4 * 2 + 4 * 16 * 16 * 4 + 4)
+    # 3 layers x (conv window 128 x 4 x 2 B + recurrent 4 x 16 x 16 x 2 B + applied position 4 B)
+    assert linear_state_bytes_per_request(text_cfg) == 3 * (128 * 4 * 2 + 4 * 16 * 16 * 2 + 4)
     # the block pool prices the one full-attention layer only: K and V, 2 heads x 32, 16 slots
     spec = model.kv_cache_spec(16, dtype=torch.float32)
     assert spec.bytes_per_block(16) == 1 * 2 * 2 * 32 * 16 * 4

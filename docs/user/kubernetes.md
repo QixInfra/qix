@@ -5,13 +5,14 @@ This page runs the qix server on a Kubernetes cluster that has NVIDIA GPU nodes.
 - the Helm chart in `deploy/helm/qix/`;
 - the plain manifest `deploy/k8s/qix.yaml`, for `kubectl apply` without Helm.
 
-Both run the same thing: one Deployment with one pod, the container image `ghcr.io/iturintel/qix`, a
+Both run the same thing: one Deployment with one pod, the container image `ghcr.io/iturainfra/qix`, a
 PersistentVolumeClaim for the cache and a ClusterIP Service on port 8000. The manifest is what the chart
 renders with its default values and `model=Qwen/Qwen2.5-7B-Instruct`, without the labels and annotations only
 Helm adds and without the `helm test` pod.
 
-The pod pulls the public image `ghcr.io/iturintel/qix:0.1.3-cu12` (the tag is the chart's `appVersion` plus
-`-cu12`, and the `image:` line of the manifest). No login is needed. The image is about 10 GB compressed, so the
+The pod pulls the public image `ghcr.io/iturainfra/qix:0.1.4-cu12` (the tag is the chart's `appVersion` plus
+`-cu12`, and the `image:` line of the manifest). `0.1.4-cu12` is not published yet: until it is, add
+`--set image.tag=0.1.3-cu12` to the Helm command, or write `0.1.3-cu12` in the manifest's `image:` line. No login is needed. The image is about 10 GB compressed, so the
 first start spends minutes on the pull. For another release, set `image.tag`. The chart is not published to a
 chart repository; it is used from a copy of the repository (below).
 
@@ -49,7 +50,7 @@ need nothing extra.
 The chart and the manifest are files in the repository, so clone it first:
 
 ```bash
-git clone https://github.com/Iturintel/qix.git && cd qix
+git clone https://github.com/Iturainfra/qix.git && cd qix
 helm install qix deploy/helm/qix --set model=Qwen/Qwen2.5-7B-Instruct
 ```
 
@@ -195,7 +196,7 @@ chart and the manifest keep it inside the cluster:
 | `model` | `""` | Hugging Face id or a path in the container; required |
 | `gpus` | `1` | GPUs the pod asks for; `0` asks for none |
 | `replicaCount` | `1` | whole servers to run |
-| `image.repository` | `ghcr.io/iturintel/qix` | the image |
+| `image.repository` | `ghcr.io/iturainfra/qix` | the image |
 | `image.tag` | `""` | empty means `<appVersion>-cu12` |
 | `image.pullPolicy` | `IfNotPresent` | |
 | `imagePullSecrets` | `[]` | for a private registry mirror |

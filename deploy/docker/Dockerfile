@@ -88,9 +88,9 @@ ARG BUILD_DATE=""
 
 LABEL org.opencontainers.image.title="qix" \
       org.opencontainers.image.description="qix: an OpenAI-compatible LLM inference server for NVIDIA GPUs" \
-      org.opencontainers.image.url="https://github.com/Iturintel/qix" \
-      org.opencontainers.image.source="https://github.com/Iturintel/qix" \
-      org.opencontainers.image.documentation="https://iturintel.github.io/qix/container/" \
+      org.opencontainers.image.url="https://github.com/Iturainfra/qix" \
+      org.opencontainers.image.source="https://github.com/Iturainfra/qix" \
+      org.opencontainers.image.documentation="https://iturainfra.github.io/qix/container/" \
       org.opencontainers.image.vendor="Iturintel" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="${QIX_VERSION}" \
@@ -126,6 +126,17 @@ ENV PATH=/opt/qix/bin:${PATH} \
     QIX_CACHE_DIR=/cache/qix \
     HF_HOME=/cache/huggingface \
     PYTHONUNBUFFERED=1
+
+# What the NVIDIA container runtime checks before it starts the container. The CUDA 12.9 base image asks for
+# `cuda>=12.9` and lists driver exceptions for datacenter brands only, so on a GeForce or RTX card with a 570
+# driver (CUDA 12.8) `docker run --gpus all` refused to start. Everything in the image is the CUDA 12.8 build
+# (torch 2.8.0+cu128, the cu12 CUTLASS DSL), so 12.8 is the real floor; the toolkit's nvcc runs on a 12.8 driver
+# through CUDA minor-version compatibility.
+#
+# The runtime starts the container when any one of the space-separated terms holds. The base's own terms stay, so
+# a datacenter card on a 535 to 565 driver, which the base image accepts, still starts. `cuda>=12.8` alone would
+# refuse it.
+ENV NVIDIA_REQUIRE_CUDA="cuda>=12.8 ${NVIDIA_REQUIRE_CUDA}"
 
 # Numeric, so Kubernetes `runAsNonRoot` can check it without a runAsUser (uid 1000 is the user `qix` made above).
 USER 1000:1000

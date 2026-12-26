@@ -12,6 +12,8 @@
 #include <cstring>
 #include <gtest/gtest.h>
 
+#include <fstream>
+
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -679,6 +681,96 @@ TEST_F(HttpMetricsTest, WithNoEventsProviderTheDriverAndAFatalForwardWriteNoEven
   EXPECT_EQ(tnd_ph_calls(TND_KIND_EVENTS), calls0);
 }
 
+// The EVENTS queue families on GET /metrics (prom_render.h, render_events_prometheus). With no
+// EVENTS provider the page has none of them, before and after a request.
+TEST_F(HttpMetricsTest, TheMetricsPageHasNoEventQueueLineWithNoProvider) {
+  using tnd::plugin_host::EventBus;
+  EventBus::get().attach(nullptr, nullptr);
+  start_server();
+  auto c = client();
+  auto bare = c.Get("/metrics");
+  ASSERT_TRUE(bare);
+  ASSERT_EQ(bare->status, 200);
+  EXPECT_EQ(bare->body.find("tnd_events_"), std::string::npos) << "no provider: no new line";
+  auto ok0 = c.Post("/v1/chat/completions", chat_body(false), "application/json");
+  ASSERT_TRUE(ok0);
+  ASSERT_EQ(ok0->status, 200) << ok0->body;
+  auto bare2 = c.Get("/metrics");
+  ASSERT_TRUE(bare2);
+  EXPECT_EQ(bare2->body.find("tnd_events_"), std::string::npos);
+}
+
+// With a provider subscribed to USAGE and OPERATIONS the page ends with the five families, one
+// series for each of the two classes, and the families it had before all come first. The
+// counters follow one request: the driver writes three OPERATIONS records, the HTTP side one
+// usage record, and after the provider collects nothing waits.
+TEST_F(HttpMetricsTest, TheMetricsPageShowsTheEventQueuesOfASubscribedProvider) {
+  using tnd::plugin_host::EventBus;
+  struct Count {
+    std::atomic<size_t> got{0};
+    tnd_events_v1 table{};
+  } col;
+  col.table.struct_size = sizeof(col.table);
+  col.table.subscribe_mask = TND_EV_SUBSCRIBE(TND_EV_USAGE) | TND_EV_SUBSCRIBE(TND_EV_OPERATIONS);
+  col.table.no_loss_overflow = TND_EV_OVERFLOW_FAIL_CLOSED;
+  col.table.drain_period_steps = 1;
+  col.table.drain = [](void *p, const tnd_event *, size_t n, uint32_t, const uint64_t *, size_t) {
+    static_cast<Count *>(p)->got.fetch_add(n);
+  };
+  struct Detach {
+    ~Detach() { EventBus::get().attach(nullptr, nullptr); }
+  } detach;
+  EventBus::get().attach(&col.table, &col);
+  start_server();
+  auto c2 = client();
+  auto ok = c2.Post("/v1/chat/completions", chat_body(false), "application/json");
+  ASSERT_TRUE(ok);
+  ASSERT_EQ(ok->status, 200) << ok->body;
+  // The usage record is written when the HTTP worker drops the request, which may be just
+  // after the client has its answer. 2 s is a test wait, UNMEASURED.
+  for (int k = 0; k < 200 && EventBus::get().stats().cls[TND_EV_USAGE].written == 0; ++k)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+  auto with = c2.Get("/metrics");
+  ASSERT_TRUE(with);
+  ASSERT_EQ(with->status, 200);
+  const std::string &body = with->body;
+  const size_t first = body.find("# HELP tnd_events_written_total ");
+  ASSERT_NE(first, std::string::npos) << body;
+  EXPECT_NE(body.find("tnd_events_written_total{class=\"usage\"} 1\n"), std::string::npos) << body;
+  EXPECT_NE(body.find("tnd_events_lost_total{class=\"usage\"} 0\n"), std::string::npos);
+  EXPECT_NE(body.find("tnd_events_waiting{class=\"usage\"} 1\n"), std::string::npos);
+  EXPECT_NE(body.find("tnd_events_lost_total{class=\"operations\"} 0\n"), std::string::npos);
+  EXPECT_NE(body.find("tnd_events_seconds_since_collected{class=\"usage\"} "), std::string::npos);
+  EXPECT_NE(body.find("tnd_events_queue_size{class=\"usage\"} " +
+                      std::to_string(EventBus::get().share_capacity(TND_EV_USAGE)) + "\n"),
+            std::string::npos);
+  EXPECT_NE(body.find("tnd_events_queue_size{class=\"operations\"} " +
+                      std::to_string(EventBus::get().lossy_capacity()) + "\n"),
+            std::string::npos);
+  EXPECT_EQ(body.find("class=\"security\""), std::string::npos) << "not subscribed: no series";
+  // The driver wrote START, FIRST_TOKEN and FINISH for the one request.
+  EXPECT_NE(body.find("tnd_events_written_total{class=\"operations\"} 3\n"), std::string::npos) << body;
+  // The new families are the end of the page: every line from the first one on is theirs, and
+  // the families the page had before all come first.
+  for (size_t at = first; at < body.size();) {
+    const size_t nl = body.find('\n', at);
+    ASSERT_NE(nl, std::string::npos);
+    EXPECT_NE(body.substr(at, nl - at).find("tnd_events_"), std::string::npos)
+        << body.substr(at, nl - at);
+    at = nl + 1;
+  }
+  EXPECT_LT(body.find("tnd_forward_oom_total"), first);
+  EXPECT_LT(body.find("vllm:prompt_tokens_total"), first);
+
+  EXPECT_EQ(EventBus::get().pump(0), 4u) << "one usage record and three OPERATIONS records";
+  auto after = c2.Get("/metrics");
+  ASSERT_TRUE(after);
+  EXPECT_NE(after->body.find("tnd_events_waiting{class=\"usage\"} 0\n"), std::string::npos);
+  EXPECT_NE(after->body.find("tnd_events_waiting{class=\"operations\"} 0\n"), std::string::npos);
+  EXPECT_NE(after->body.find("tnd_events_written_total{class=\"usage\"} 1\n"), std::string::npos);
+}
+
 // Review of 2026-11-27: an identity provider and a USAGE subscriber
 // loaded together. Four contracts, each of which no other test holds:
 //   1. The USAGE share is exactly the formula on the values prepare_and_bind
@@ -1253,6 +1345,100 @@ TEST_F(HttpMetricsTest, AllFourSubmitSitesProduceExactlyOneSuccessEach) {
             4u);
 }
 
+// A request the server cannot read is a 400 with an OpenAI-style error on both
+// routes, streamed or not, and the server answers the next request.
+// None of these reaches the forward or the sampler.
+TEST_F(HttpMetricsTest, AMalformedRequestIsA400AndTheServerKeepsServing) {
+  start_server();
+  auto c = client();
+  const std::vector<const char *> extras = {
+      "\"max_tokens\":\"64\"",     "\"temperature\":1e39",       "\"repetition_penalty\":1e-40",
+      "\"min_p\":2",                "\"top_k\":1.5",              "\"min_tokens\":-1e30",
+      "\"seed\":\"x\"",             "\"stop\":[1]",               "\"stream\":\"yes\"",
+      "\"top_logprobs\":4294967297", "\"n\":\"2\"",               "\"model\":7",
+  };
+  int refused = 0;
+  for (const char *extra : extras) {
+    const std::vector<std::pair<const char *, std::string>> cases = {
+        {"/v1/chat/completions",
+         std::string("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],") + extra + "}"},
+        {"/v1/completions", std::string("{\"prompt\":\"hi\",") + extra + "}"},
+    };
+    for (const auto &[path, body] : cases) {
+      auto r = c.Post(path, body, "application/json");
+      ASSERT_TRUE(r != nullptr) << path << " " << body;
+      EXPECT_EQ(r->status, 400) << path << " " << body << ": " << r->body;
+      const auto j = nlohmann::json::parse(r->body);
+      EXPECT_EQ(j["error"]["type"], "invalid_request_error") << r->body;
+      ++refused;
+    }
+  }
+  for (const char *body : {"[1,2,3]", "{\"model\":\"m\"}", "{\"messages\":\"hi\"}",
+                           "{\"messages\":[{\"role\":\"user\",\"content\":7}]}",
+                           "{\"messages\":[{\"content\":\"hi\"}]}"}) {
+    auto r = c.Post("/v1/chat/completions", body, "application/json");
+    ASSERT_TRUE(r != nullptr) << body;
+    EXPECT_EQ(r->status, 400) << body << ": " << r->body;
+    ++refused;
+  }
+  EXPECT_EQ(counter(TerminalSlot::kFailed400), static_cast<uint64_t>(refused));
+  EXPECT_EQ(total_terminals(), static_cast<uint64_t>(refused)) << "a refused request ran";
+
+  auto ok = c.Post("/v1/chat/completions", chat_body(false), "application/json");
+  ASSERT_TRUE(ok != nullptr);
+  EXPECT_EQ(ok->status, 200) << ok->body;
+  auto ok2 = c.Post("/v1/completions", completion_body(true), "application/json");
+  ASSERT_TRUE(ok2 != nullptr);
+  EXPECT_EQ(ok2->status, 200) << ok2->body;
+}
+
+// A conversation that renders to no token is a 400.
+// The template here prints the contents and nothing else, as a checkpoint with
+// no chat template does. The fixture tokenizer pads
+// every prompt to 512 tokens and wraps it in two special ones, so this test
+// loads a copy with neither.
+TEST_F(HttpMetricsTest, AChatThatRendersToAnEmptyPromptIsA400) {
+  char dir_tmpl[] = "/tmp/tnd_empty_prompt_XXXXXX";
+  const char *dir = ::mkdtemp(dir_tmpl);
+  ASSERT_NE(dir, nullptr);
+  const std::string tok_path = std::string(dir) + "/tokenizer.json";
+  {
+    std::ifstream in(std::string(TND_TEST_TOKENIZER_DIR) + "/tokenizer.json");
+    nlohmann::json t = nlohmann::json::parse(in);
+    t["padding"] = nullptr;
+    t["truncation"] = nullptr;
+    t["post_processor"] = nullptr;
+    std::ofstream(tok_path) << t.dump();
+  }
+  tok_ = tnd::tokenize::Tokenizer::from_pretrained(dir, 1);
+  ::unlink(tok_path.c_str());
+  ::rmdir(dir);
+  ASSERT_NE(tok_, nullptr);
+  ASSERT_TRUE(tok_->encode("").empty());
+  tmpl_.reset(new ChatTemplate("{% for m in messages %}{{ m['content'] }}{% endfor %}", "", ""));
+  start_server();
+  auto c = client();
+  int refused = 0;
+  for (const char *body :
+       {"{\"messages\":[]}", "{\"messages\":[],\"stream\":true}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"\"}]}"}) {
+    auto r = c.Post("/v1/chat/completions", body, "application/json");
+    ASSERT_TRUE(r != nullptr) << body;
+    ASSERT_EQ(r->status, 400) << body << ": " << r->body;
+    const auto j = nlohmann::json::parse(r->body);
+    EXPECT_EQ(j["error"]["type"], "invalid_request_error") << r->body;
+    EXPECT_NE(j["error"]["message"].get<std::string>().find("empty prompt"), std::string::npos)
+        << r->body;
+    ++refused;
+  }
+  EXPECT_EQ(counter(TerminalSlot::kFailed400), static_cast<uint64_t>(refused));
+  EXPECT_EQ(total_terminals(), static_cast<uint64_t>(refused)) << "a refused request ran";
+  // The same template with text to print is served.
+  auto ok = c.Post("/v1/chat/completions", chat_body(false), "application/json");
+  ASSERT_TRUE(ok != nullptr);
+  EXPECT_EQ(ok->status, 200) << ok->body;
+}
+
 // a request whose prompt plus max_tokens exceeds the engine's
 // per-sequence capacity (max_blocks_per_seq x block_size; 256 x 16 = 4096
 // tokens here) gets HTTP 400 with an OpenAI-style error on all four submit
@@ -1488,13 +1674,19 @@ TEST_F(HttpMetricsTest, AHostWithNoMetricsGroupRecordsPrivatelyAndServesTheVllmF
            "# TYPE vllm:request_success_total counter",
        })
     EXPECT_NE(b.find(std::string(type_line) + "\n"), std::string::npos) << type_line;
-  // The seven request families plus step 9's three loop counters; no spec family (K = 0).
+  // The seven request families, step 9's three loop counters and vllm:cache_config_info; no spec
+  // family (K = 0).
   size_t vllm_types = 0;
   for (size_t at = b.find("# TYPE vllm:"); at != std::string::npos; at = b.find("# TYPE vllm:", at + 1))
     ++vllm_types;
-  EXPECT_EQ(vllm_types, 10u) << b;
+  EXPECT_EQ(vllm_types, 11u) << b;
   EXPECT_EQ(b.find("not recorded"), std::string::npos) << b;
   const std::string lbl = "{engine=\"0\",model_name=\"test-model\"} ";
+  // The block size and the pool size a router reads, from the engine's own configuration.
+  EXPECT_NE(b.find("vllm:cache_config_info{block_size=\"" + std::to_string(loop2.block_tokens()) +
+                   "\",engine=\"0\",num_gpu_blocks=\"128\"} 1\n"),
+            std::string::npos)
+      << b;
   EXPECT_NE(b.find("vllm:e2e_request_latency_seconds_count" + lbl + "1\n"), std::string::npos) << b;
   EXPECT_NE(b.find("vllm:num_requests_running" + lbl + "0\n"), std::string::npos) << b;
   EXPECT_NE(b.find("tnd_kv_blocks_total{model_name=\"test-model\"} 128\n"), std::string::npos) << b;
@@ -2466,25 +2658,25 @@ TEST_F(HttpMetricsTest, TheQueueCapCountsSessionsAtTheirRealLength) {
   }
   EXPECT_EQ(loop_->queue_cap(), 51) << "one conversation came back with 80 tokens, 5 blocks: 256 / 5";
 
-  // Combined with step 5a (per-request block check): requests without max_tokens
-  // (counted at max_blocks_per_seq = 256 blocks each) still wait up to the raised
-  // queue_cap (51), even though their nominal blocks pass the 256-block pool on
-  // the 2nd request; the 52nd unbounded request is refused with the block counts.
+  // A request without max_tokens counts as its prompt plus one block, not at its
+  // whole output room and not as one session: 3 tokens + 16 is 2 blocks. Counted
+  // as a session, a fresh server refused 80 of 256 such requests (1x
+  // RTX 5070). 128 of them fill the 256 blocks held; the 129th is refused.
   ServerSamplingParams unbounded;
   unbounded.max_new_tokens = 0;
   std::vector<std::shared_ptr<CollectingSink>> queued;
-  for (int i = 0; i < 51; ++i) {
+  for (int i = 0; i < 128; ++i) {
     auto s = std::make_shared<CollectingSink>();
     ASSERT_TRUE(loop_->submit({1, 2, 3}, unbounded, s).accepted)
-        << "unbounded request " << i << " below observed queue_cap(51) was refused";
+        << "unbounded request " << i << " fits the 256 blocks held and was refused";
     queued.push_back(s);
   }
   auto refused_s = std::make_shared<CollectingSink>();
   const SubmitResult over = loop_->submit({1, 2, 3}, unbounded, refused_s);
-  ASSERT_TRUE(over.refused) << "52nd unbounded request passes both queue_cap(51) and held_blocks(256)";
-  EXPECT_EQ(over.refusal.queue_cap, 51u);
+  ASSERT_TRUE(over.refused) << "128 x 2 + 2 = 258 blocks pass the 256 held";
+  EXPECT_EQ(over.refusal.queue_cap, 128u);
   EXPECT_EQ(over.refusal.blocks_held, 256u);
-  EXPECT_EQ(over.refusal.blocks_needed, 256u);
+  EXPECT_EQ(over.refusal.blocks_needed, 2u) << "the prompt plus one block";
 }
 
 // What one waiting request counts for in the pool check: its prompt and
@@ -3197,4 +3389,95 @@ TEST_F(HttpMetricsTest, AFinishedStreamKeepsTheConnectionOpen) {
     EXPECT_EQ(second.rfind("HTTP/1.1 200", 0), 0u) << s.first << "\n" << second;
     ::close(fd);
   }
+}
+
+// A served run with no EVENTS provider, for a before/after comparison of a change to the serve
+// path or to GET /metrics. It is in no gate (DISABLED_); run it by name:
+//   tnd_paged_core_tests --gtest_also_run_disabled_tests \
+//     --gtest_filter=HttpMetricsTest.DISABLED_ServedLoadWithNoEventsProvider
+// It serves TND_SERVED_LOAD_REQUESTS chat requests (default 2000) from 4 client threads, then
+// TND_SERVED_LOAD_SCRAPES metrics scrapes (default 500), and prints for each part the wall-clock
+// rate and, on macOS, the instructions the whole process retired per call (the in-process
+// clients included). The instruction count is the number to compare on a busy machine; the
+// wall-clock rate is only meaningful on a quiet one. It asserts only that every call answers 200.
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
+namespace {
+uint64_t process_instructions() {
+#ifdef __APPLE__
+  rusage_info_v4 ru{};
+  if (::proc_pid_rusage(::getpid(), RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t *>(&ru)) == 0)
+    return ru.ri_instructions;
+#endif
+  return 0;
+}
+int env_count(const char *name, int fallback) {
+  const char *v = ::getenv(name);
+  const int n = v != nullptr ? std::atoi(v) : 0;
+  return n > 0 ? n : fallback;
+}
+} // namespace
+
+TEST_F(HttpMetricsTest, DISABLED_ServedLoadWithNoEventsProvider) {
+  tnd::plugin_host::EventBus::get().attach(nullptr, nullptr);
+  start_server();
+  const int kClients = 4;
+  const int requests = env_count("TND_SERVED_LOAD_REQUESTS", 2000);
+  const int scrapes = env_count("TND_SERVED_LOAD_SCRAPES", 500);
+  using clock = std::chrono::steady_clock;
+  const auto seconds = [](clock::time_point a, clock::time_point b) {
+    return std::chrono::duration<double>(b - a).count();
+  };
+  {
+    // Warm up: the first requests pay for lazy setup that is no part of the steady rate.
+    auto c = client();
+    for (int i = 0; i < 20; ++i) {
+      auto r = c.Post("/v1/chat/completions", chat_body(false), "application/json");
+      ASSERT_TRUE(r);
+      ASSERT_EQ(r->status, 200) << r->body;
+    }
+    auto m = c.Get("/metrics");
+    ASSERT_TRUE(m);
+    ASSERT_EQ(m->status, 200);
+    ASSERT_EQ(m->body.find("tnd_events_"), std::string::npos);
+  }
+
+  std::atomic<int> next{0};
+  std::atomic<int> bad{0};
+  const uint64_t i0 = process_instructions();
+  const auto t0 = clock::now();
+  std::vector<std::thread> threads;
+  for (int k = 0; k < kClients; ++k)
+    threads.emplace_back([&] {
+      auto c = client();
+      while (next.fetch_add(1) < requests) {
+        auto r = c.Post("/v1/chat/completions", chat_body(false), "application/json");
+        if (!r || r->status != 200) bad.fetch_add(1);
+      }
+    });
+  for (auto &t : threads) t.join();
+  const auto t1 = clock::now();
+  const uint64_t i1 = process_instructions();
+  ASSERT_EQ(bad.load(), 0);
+
+  auto c = client();
+  size_t page_bytes = 0;
+  for (int i = 0; i < scrapes; ++i) {
+    auto m = c.Get("/metrics");
+    ASSERT_TRUE(m);
+    ASSERT_EQ(m->status, 200);
+    page_bytes = m->body.size();
+  }
+  const auto t2 = clock::now();
+  const uint64_t i2 = process_instructions();
+
+  std::printf("[SERVED-LOAD] requests=%d clients=%d seconds=%.3f requests_per_second=%.1f "
+              "instructions_per_request=%.0f\n",
+              requests, kClients, seconds(t0, t1), requests / seconds(t0, t1),
+              static_cast<double>(i1 - i0) / requests);
+  std::printf("[SERVED-LOAD] scrapes=%d seconds=%.3f scrapes_per_second=%.1f "
+              "instructions_per_scrape=%.0f page_bytes=%zu\n",
+              scrapes, seconds(t1, t2), scrapes / seconds(t1, t2),
+              static_cast<double>(i2 - i1) / scrapes, page_bytes);
 }

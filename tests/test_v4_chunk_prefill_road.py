@@ -30,7 +30,7 @@ What is pinned, on the CPU twin (fp32, toy V4 with CSA ratio 4, HCA ratio
     ``sample_indices[row] = end - 1``);
   * through the runner, a chunk 2+ reduces one head row, with or without MTP,
     and its last row equals the stack's full head (under MTP since
-    , part 2).
+    part 2).
 """
 from __future__ import annotations
 
@@ -321,7 +321,7 @@ class LastRowHeadTest(unittest.TestCase):
 
     def test_with_mtp_the_runner_heads_the_last_row_only(self):
         """Under MTP the runner passes ``last_only`` too (part 2 of
-        ): the main head reduces one row
+        ): the main head reduces one row,
         and the chunk's last row equals the last row of the stack's full MTP
         form. The rows before it are never sampled, as without MTP."""
         a, b = self._mtp_after_first_chunk(), self._mtp_after_first_chunk()

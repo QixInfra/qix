@@ -20,7 +20,7 @@ gpus: 1
 replicaCount: 1
 
 image:
-  repository: ghcr.io/iturintel/qix
+  repository: ghcr.io/iturainfra/qix
   # Empty means "<Chart.appVersion>-cu12".
   tag: ""
   pullPolicy: IfNotPresent
